@@ -64,6 +64,7 @@ function syncRunProject() {
 
 const STEPS_KEY = 'vlog_ui_run_steps';
 const SESSION_KEY = 'vlog_ui_run_session';
+const USE_TRANSCRIPTS_KEY = 'vlog_ui_run_use_transcripts';
 
 const RUN_STEPS = [
   { key: 'compress' },
@@ -103,10 +104,34 @@ function loadStepSelection() {
   } catch { return {}; }
 }
 
-function saveStepSelection(checks, useTranscripts) {
+function saveStepSelection(checks) {
   try {
-    localStorage.setItem(STEPS_KEY, JSON.stringify({ steps: checks, use_transcripts: useTranscripts }));
+    localStorage.setItem(STEPS_KEY, JSON.stringify({ steps: checks }));
   } catch { /* ignore */ }
+}
+
+/**
+ * The project config owns the use_transcripts default. Only a choice the user
+ * explicitly made with the checkbox is remembered, scoped to its project, so
+ * an old browser value cannot silently override a later project config.
+ */
+function explicitUseTranscripts() {
+  try {
+    const raw = localStorage.getItem(USE_TRANSCRIPTS_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (!parsed || parsed.project !== currentProject() || typeof parsed.value !== 'boolean') return null;
+    return parsed.value;
+  } catch { return null; }
+}
+
+function saveUseTranscriptsChoice(value) {
+  try {
+    localStorage.setItem(USE_TRANSCRIPTS_KEY, JSON.stringify({ project: currentProject(), value: !!value }));
+  } catch { /* ignore */ }
+}
+
+function defaultUseTranscripts() {
+  return state.config?.plan?.use_transcripts !== false;
 }
 
 /**
@@ -162,7 +187,7 @@ function renderRun() {
   const sessionDay = typeof session?.day === 'string' ? session.day : '';
   if (sessionDay && !_runActive) _lastRunDay = sessionDay;
   const sessionAllDays = Boolean(session?.all_days);
-  const savedUseTrans = saved.use_transcripts !== false;
+  const savedUseTrans = explicitUseTranscripts() ?? defaultUseTranscripts();
 
   const stepChecks = RUN_STEPS.map(s => {
     const checked = _customRun ? savedSteps[s.key] !== false : !_guidedSkippedSteps.has(s.key);
@@ -256,7 +281,7 @@ function renderRun() {
     transcribe.checked = false;
     const checks = {};
     pane.querySelectorAll('.run-step-cb').forEach(cb => { checks[cb.dataset.step] = cb.checked; });
-    saveStepSelection(checks, $('run-use-transcripts')?.checked ?? true);
+    saveStepSelection(checks);
     saveRunSession();
     return refreshRunPreview({ silent: true });
   };
@@ -269,7 +294,7 @@ function renderRun() {
       document.querySelectorAll('.run-step-cb').forEach(c => {
         checks[c.dataset.step] = c.checked;
       });
-      saveStepSelection(checks, $('run-use-transcripts')?.checked ?? true);
+      saveStepSelection(checks);
       saveRunSession();
       const customSteps = $('run-custom-steps');
       if (customSteps) customSteps.open = true;
@@ -286,7 +311,8 @@ function renderRun() {
       document.querySelectorAll('.run-step-cb').forEach(c => {
         checks[c.dataset.step] = c.checked;
       });
-      saveStepSelection(checks, useTransCb.checked);
+      saveStepSelection(checks);
+      saveUseTranscriptsChoice(useTransCb.checked);
       refreshRunPreview({ silent: true });
     });
   }
@@ -307,7 +333,7 @@ function renderRun() {
     _customRun = false;
     _guidedSkippedSteps = new Set();
     pane.querySelectorAll('.run-step-cb').forEach(cb => { cb.checked = true; });
-    saveStepSelection(Object.fromEntries(RUN_STEPS.map(step => [step.key, true])), $('run-use-transcripts')?.checked ?? true);
+    saveStepSelection(Object.fromEntries(RUN_STEPS.map(step => [step.key, true])));
     clearRunSession();
     saveRunSession();
     togglePlanSubOptions();
@@ -487,7 +513,7 @@ function updateRunStartButtonState() {
   updateRunGuide();
 }
 
-function collectRunOptions() {
+function collectRunOptions({ includeUseTranscripts = false } = {}) {
   const checkedSteps = [...document.querySelectorAll('.run-step-cb:checked')].map(cb => cb.dataset.step);
   // Unit callers and small embedded forms may not render the Run page shell;
   // in that case their checked boxes are the explicit custom selection.
@@ -496,9 +522,14 @@ function collectRunOptions() {
   const options = {
     day_label: ($('run-day')?.value.trim() || state.currentDay || 'day1'),
     steps,
-    use_transcripts: $('run-use-transcripts')?.checked ?? true,
     overwrite: !!$('run-overwrite')?.checked,
   };
+  // The start request omits the field until the user toggles the checkbox so
+  // the backend project config wins. Preview always includes the effective
+  // value to keep its estimate consistent with the page.
+  if (includeUseTranscripts || explicitUseTranscripts() !== null) {
+    options.use_transcripts = $('run-use-transcripts')?.checked ?? defaultUseTranscripts();
+  }
   if ($('run-all-days')?.checked) {
     options.all_days = true;
   }
@@ -520,7 +551,7 @@ async function refreshRunPreview({ silent = false } = {}) {
   const container = $('run-preview');
   if (!container) return null;
   const project = currentProject();
-  const options = collectRunOptions();
+  const options = collectRunOptions({ includeUseTranscripts: true });
   const ac = beginLatest('run-preview');
   _lastRunPreview = null;
   _previewFailed = false;
@@ -623,7 +654,10 @@ async function startRun(stageSteps) {
   }
   try {
     if (options.steps.some(step => ['plan', 'voiceover', 'plan_voiceover', 'analyze', 'compress'].includes(step))) {
-      const previewResponse = await api('POST', '/api/run/preview', options);
+      // Previews reflect the checkbox; the start payload deliberately keeps
+      // the field absent until the user made an explicit choice.
+      const previewOptions = { ...options, use_transcripts: $('run-use-transcripts')?.checked ?? defaultUseTranscripts() };
+      const previewResponse = await api('POST', '/api/run/preview', previewOptions);
       if (!stillCurrent()) return;
       const preview = previewResponse?.preview || null;
       if (needsPlanOverwriteConfirmation(preview, options)) {
