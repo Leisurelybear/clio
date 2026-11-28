@@ -62,7 +62,7 @@ from clio.log import format_duration, timed
 from clio.processing_state import ProcessingState
 from clio.progress import ProgressReporter
 from clio.prompt_overrides import resolve_prompt_template
-from clio.prompts import ANALYZE_PROMPT, TRANSCRIPT_CONTEXT, WINDOW_SUMMARY_PROMPT
+from clio.prompts import ANALYZE_PROMPT, ANALYZE_TRANSCRIPT_CONTEXT, WINDOW_SUMMARY_PROMPT
 from clio.scene import SCENE_DETECT_VERSION, detect_scene_boundaries, slice_scene_boundaries
 from clio.schema import add_schema_version
 from clio.tasks._helpers import (
@@ -317,10 +317,10 @@ def _analysis_lineage_components(
     if transcript_context:
         try:
             transcript_prompt = resolve_prompt_template(
-                "transcript_context", TRANSCRIPT_CONTEXT, config, task_prompts=task_prompts
+                "analyze_transcript_context", ANALYZE_TRANSCRIPT_CONTEXT, config, task_prompts=task_prompts
             )
         except (OSError, UnicodeDecodeError, ValueError):
-            transcript_prompt = TRANSCRIPT_CONTEXT
+            transcript_prompt = ANALYZE_TRANSCRIPT_CONTEXT
 
     window_data: dict[str, object] = {
         "max_analyze_duration_min": getattr(config.analyze, "max_analyze_duration_min", 0),
@@ -425,7 +425,9 @@ def _legacy_analysis_lineage_fingerprint(
         "context": _prompt_context_parts(config, context_override),
         "transcript_context": transcript_context,
         "transcript_prompt": (
-            resolve_prompt_template("transcript_context", TRANSCRIPT_CONTEXT, config) if transcript_context else ""
+            resolve_prompt_template("analyze_transcript_context", ANALYZE_TRANSCRIPT_CONTEXT, config)
+            if transcript_context
+            else ""
         ),
     }
     if multi_window:
@@ -827,7 +829,7 @@ def _window_one_call(
     if transcript_context and start_sec is not None and end_sec is not None:
         window_transcript_context = slice_transcript_context(transcript_context, start_sec, end_sec)
     try:
-        return analyze_video(
+        analysis = analyze_video(
             str(compressed),
             config,
             progress_callback=lambda msg: None,
@@ -847,6 +849,14 @@ def _window_one_call(
         if cancel_event is not None and cancel_event.is_set():
             raise InterruptedError(t("task.analyze.cancelled")) from exc
         raise
+    if window_transcript_context:
+        # Persist the exact window-local slice that was injected into the
+        # prompt, so the written JSON can be audited against the analysis.
+        try:
+            analysis["transcript_context"] = json.loads(window_transcript_context)
+        except (TypeError, ValueError):
+            analysis["transcript_context"] = window_transcript_context
+    return analysis
 
 
 def _complete_sparse_window(

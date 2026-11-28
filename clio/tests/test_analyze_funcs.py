@@ -449,7 +449,8 @@ def test_analyze_video_includes_transcript_context(monkeypatch):
     analyze_video("clip.mp4", cfg, transcript_context='{"segments":[{"text":"你好"}]}')
 
     prompt = provider.analyze_video.call_args.args[1]
-    assert "语音转录参考" in prompt
+    assert "以下是本窗口内的语音转写，用于辅助理解画面" in prompt
+    assert "语音转录参考" not in prompt
     assert "你好" in prompt
 
 

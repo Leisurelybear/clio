@@ -37,6 +37,45 @@ from clio.config.models import (
 from clio.ui.routes.config_routes import _validate_no_foreign_fields
 
 
+class TestCompressDefaults:
+    def test_dataclass_defaults_follow_model_sampling(self):
+        cfg = AppConfig(global_cfg=GlobalConfig(), project_cfg=ProjectConfig())
+
+        assert cfg.compress.fps == 3
+        assert cfg.compress.max_width == 1280
+
+    def test_fresh_v2_config_without_compress_uses_new_defaults(self, tmp_path: Path):
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text("config_version: V2\n", encoding="utf-8")
+
+        cfg = load_config(config_path, project_dir=tmp_path)
+
+        assert cfg.compress.fps == 3
+        assert cfg.compress.max_width == 1280
+
+    def test_v1_migration_pins_previous_compress_defaults(self, tmp_path: Path):
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text(
+            yaml.dump(
+                {
+                    "paths": {"input_dir": "./in", "output_dir": "./out"},
+                    "proxy": {"enabled": False},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        _migrate_v1_to_v2(config_path)
+
+        global_raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        project_raw = yaml.safe_load((tmp_path / "project.yaml").read_text(encoding="utf-8"))
+        assert global_raw["compress"]["fps"] == 15
+        assert project_raw["compress"]["max_width"] == 640
+        cfg = load_config(config_path, project_dir=tmp_path)
+        assert cfg.compress.fps == 15
+        assert cfg.compress.max_width == 640
+
+
 class TestV1ToV2Migration:
     def test_migrates_v1_to_split(self, tmp_path: Path):
         cfg_path = tmp_path / "config.yaml"
@@ -158,6 +197,7 @@ class TestV1ToV2Migration:
             "target_size_mb": 10,
             "min_video_kbps": 1000,
             "max_video_kbps": 5000,
+            "max_width": 640,  # legacy default pinned for migrated projects
         }
         assert cfg_path.with_suffix(".yaml.bak").is_file()
 
@@ -434,7 +474,7 @@ class TestCombinedWrappers:
 
     def test_app_config_no_project(self):
         cfg = AppConfig(global_cfg=GlobalConfig())
-        assert cfg.compress.fps == 15
+        assert cfg.compress.fps == 3
         assert cfg.compress.target_size_mb == 5
 
     def test_global_only_fields_not_affected_by_project(self):
@@ -696,7 +736,7 @@ class TestGlobalDefaultTasks:
         cfg = load_config(config_path, project_dir=tmp_path)
 
         assert cfg.compress.target_size_mb == 6
-        assert cfg.compress.max_width == 640
+        assert cfg.compress.max_width == 1280
         assert project_path.read_text(encoding="utf-8") == original
 
 

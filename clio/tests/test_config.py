@@ -628,7 +628,7 @@ class TestLoadConfig:
 
         cfg = load_config(cfg_path)
 
-        assert cfg.compress.fps == 15
+        assert cfg.compress.fps == 3
         assert cfg.compress.remove_audio is True
         assert cfg_path.read_text(encoding="utf-8") == original
 
@@ -677,7 +677,7 @@ class TestLoadConfig:
         cfg = load_config(target)
         assert target.is_file()
         assert "ai:" in target.read_text(encoding="utf-8")
-        assert cfg.compress.fps == 15
+        assert cfg.compress.fps == 3
         assert cfg.proxy.enabled is False
         assert not target.with_suffix(".yaml.bak").exists()
 

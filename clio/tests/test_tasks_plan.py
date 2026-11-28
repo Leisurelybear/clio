@@ -6,7 +6,7 @@ import json
 import threading
 from pathlib import Path
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -888,6 +888,45 @@ def test_plan_receives_current_entity_consistency_report(cfg: AppConfig) -> None
         result = run_plan_vlog(cfg, day_label="day1", overwrite=True)
 
     assert result is not None
+    consistency = captured["consistency"]
+    assert isinstance(consistency, dict)
+    assert consistency["entities"][0]["canonical_name"] == "Harbor"
+
+
+def test_file_scoped_consistency_report_reaches_plan_inputs(cfg: AppConfig) -> None:
+    from clio.tasks.consistency import run_entity_consistency
+    from clio.tasks.plan import run_plan_vlog
+
+    _write_text(cfg, "001_A.json", "A", 1)
+    _write_text(cfg, "002_B.json", "B", 2)
+    provider = MagicMock()
+    provider.provider_id = "deepseek"
+    report_payload = json.dumps(
+        {
+            "entities": [{"canonical_name": "Harbor", "kind": "location", "aliases": [], "clips": ["001"]}],
+            "duplicate_scenes": [],
+        }
+    )
+    with (
+        patch("clio.tasks.consistency.get_task_provider", return_value=(provider, "deepseek-chat")),
+        patch("clio.tasks.consistency.provider_use"),
+        patch("clio.tasks.consistency._call_ai", return_value=report_payload),
+    ):
+        report = run_entity_consistency(cfg, day_label="day1", files=["A.mp4"])
+
+    assert report is not None
+    captured: dict[str, object] = {}
+
+    def _fake(clips, config, day_label="day1", **kwargs):
+        captured["clips"] = [clip.get("index") for clip in clips]
+        captured["consistency"] = kwargs.get("entity_consistency")
+        return _fake_plan_payload(clips, config, day_label, **kwargs)
+
+    with patch("clio.tasks.plan.plan_daily_vlog", side_effect=_fake):
+        result = run_plan_vlog(cfg, day_label="day1", files=["A.mp4"], overwrite=True)
+
+    assert result is not None
+    assert captured["clips"] == ["001"]
     consistency = captured["consistency"]
     assert isinstance(consistency, dict)
     assert consistency["entities"][0]["canonical_name"] == "Harbor"

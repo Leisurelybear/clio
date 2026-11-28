@@ -9,6 +9,7 @@ import pytest
 from clio.prompt_overrides import PROMPT_PLACEHOLDERS, validate_prompt_template
 from clio.prompts import (
     ANALYZE_PROMPT,
+    ANALYZE_TRANSCRIPT_CONTEXT,
     PLAN_OUTLINE_PROMPT,
     PLAN_PROMPT,
     PLAN_REVIEW_PROMPT,
@@ -272,6 +273,12 @@ def test_transcript_context_matches_placeholder_contract():
     validate_prompt_template("transcript_context", TRANSCRIPT_CONTEXT)
 
 
+def test_analyze_transcript_context_is_window_scoped():
+    assert "以下是本窗口内的语音转写，用于辅助理解画面" in ANALYZE_TRANSCRIPT_CONTEXT
+    assert "{transcripts_json}" in ANALYZE_TRANSCRIPT_CONTEXT
+    validate_prompt_template("analyze_transcript_context", ANALYZE_TRANSCRIPT_CONTEXT)
+
+
 def test_placeholder_contract_lists_all_formatted_prompts():
     formatted_tasks = {
         "voiceover",
@@ -286,6 +293,7 @@ def test_placeholder_contract_lists_all_formatted_prompts():
         "refine_script",
         "refine_script_fix",
         "transcript_context",
+        "analyze_transcript_context",
     }
     for task in formatted_tasks:
         assert task in PROMPT_PLACEHOLDERS

@@ -222,7 +222,8 @@ class GlobalAIConfig:
 @dataclass
 class GlobalCompressConfig:
     codec: str = "libx264"
-    fps: int = 15
+    # Match the model's ~3 fps sampling; higher rates waste bitrate (Q-13).
+    fps: int = 3
     remove_audio: bool = False
     crf: int = 32
 
@@ -272,7 +273,8 @@ class ProjectAIConfig:
 @dataclass
 class ProjectCompressConfig:
     target_size_mb: float = 5.0
-    max_width: int = 640
+    # Wide enough for sign text in high-resolution analysis (Q-13).
+    max_width: int = 1280
     min_video_kbps: int = 800
     max_video_kbps: int = 8000
 
@@ -409,7 +411,7 @@ class CombinedCompressConfig:
 
     @property
     def max_width(self) -> int:
-        return self._project.max_width if self._project else 640
+        return self._project.max_width if self._project else ProjectCompressConfig().max_width
 
     @property
     def min_video_kbps(self) -> int:

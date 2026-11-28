@@ -171,7 +171,7 @@ paths:
 
 compress:
   # codec: libx264 | libx265
-  fps: 15                              # default (balanced); tiers: 5 long clips, 15 default, 30 fast motion
+  fps: 3                               # default matches model sampling (~3 fps); tiers: 5 long clips, 3 default, 30 fast motion
   codec: libx264
   crf: 32
   remove_audio: false
