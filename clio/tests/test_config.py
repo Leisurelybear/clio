@@ -1079,3 +1079,64 @@ def test_ui_config_rejects_unknown_language(tmp_path: Path):
 
     with pytest.raises(ValueError, match=r"ui\.language"):
         load_config(config_path)
+
+
+def test_null_yaml_sections_load_with_defaults(tmp_path: Path):
+    """A `section:` with no value must behave like a missing section."""
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "config_version: V2\npaths:\nproxy:\nserver:\nnaming:\nui:\nai:\ncompress:\nwhisper:\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "project.yaml").write_text(
+        "paths:\nai:\ncompress:\nwhisper:\nanalyze:\nscript:\nplan:\nexport:\npreview:\n",
+        encoding="utf-8",
+    )
+
+    cfg = load_config(config_path, project_dir=tmp_path)
+
+    assert cfg.paths.ffmpeg == ""
+    assert cfg.paths.logs_dir == (tmp_path / "logs").resolve()
+    assert cfg.compress.codec == "libx264"
+    assert cfg.compress.target_size_mb == 5.0
+    assert cfg.whisper.model_size == "medium"
+    assert cfg.analyze.compressed_subdir == "compressed"
+    assert cfg.preview.subtitles.mode == "auto"
+
+
+def test_non_mapping_yaml_sections_load_with_defaults(tmp_path: Path):
+    """Bad section types must not crash the loader; defaults still apply."""
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "config_version: V2\n"
+        "paths: broken\n"
+        "proxy: 42\n"
+        "server: [1, 2]\n"
+        "naming: nope\n"
+        "ui: broken\n"
+        "ai: {}\n"
+        "compress: 42\n"
+        "whisper: [1, 2]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "project.yaml").write_text(
+        "paths: broken\n"
+        "ai: {}\n"
+        "compress: nope\n"
+        "whisper: []\n"
+        "analyze: bad\n"
+        "script: bad\n"
+        "plan: bad\n"
+        "export: bad\n"
+        "preview: bad\n",
+        encoding="utf-8",
+    )
+
+    cfg = load_config(config_path, project_dir=tmp_path)
+
+    assert cfg.paths.ffmpeg == ""
+    assert cfg.compress.codec == "libx264"
+    assert cfg.compress.target_size_mb == 5.0
+    assert cfg.whisper.model_size == "medium"
+    assert cfg.analyze.compressed_subdir == "compressed"
+    assert cfg.preview.subtitles.mode == "auto"

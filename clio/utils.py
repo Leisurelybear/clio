@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import random
 import re
@@ -1025,6 +1026,8 @@ def probe_media_details(video_path: Path, ffprobe: str) -> dict[str, Any]:
 
 
 _MAX_STDERR_TAIL = 200
+_STDERR_DRAIN_TIMEOUT_SEC = 5.0
+logger = logging.getLogger("clio.utils")
 
 
 def run_ffmpeg(
@@ -1039,22 +1042,37 @@ def run_ffmpeg(
     stderr_lines: list[str] = []
     time_pat = re.compile(r"time=(\d+):(\d+):(\d+\.\d+)")
     cancel_flag = [False]
+    callback_error_logged = False
 
     def _reader() -> None:
+        nonlocal callback_error_logged
         assert process.stderr is not None
-        for line in process.stderr:
-            if "error" in line.lower() or "warning" in line.lower():
-                print(line, end="")
-            if len(stderr_lines) >= _MAX_STDERR_TAIL:
-                stderr_lines.pop(0)
-            stderr_lines.append(line)
-            if progress_callback:
-                m = time_pat.search(line)
-                if m:
-                    h, mi, s = int(m.group(1)), int(m.group(2)), float(m.group(3))
-                    progress_callback(h * 3600 + mi * 60 + s)
+        try:
+            # Drain to EOF: an early `break` would leave ffmpeg blocked on a
+            # full pipe. The caller bounds this loop and closes stderr on
+            # shutdown if the child never closes its end.
+            for line in process.stderr:
+                if "error" in line.lower() or "warning" in line.lower():
+                    print(line, end="")
+                if len(stderr_lines) >= _MAX_STDERR_TAIL:
+                    stderr_lines.pop(0)
+                stderr_lines.append(line)
+                if progress_callback:
+                    m = time_pat.search(line)
+                    if m:
+                        h, mi, s = int(m.group(1)), int(m.group(2)), float(m.group(3))
+                        try:
+                            progress_callback(h * 3600 + mi * 60 + s)
+                        except Exception:
+                            # A broken callback must never kill the pipe reader.
+                            if not callback_error_logged:
+                                callback_error_logged = True
+                                logger.exception("ffmpeg progress callback failed")
+        except (OSError, ValueError):
+            # stderr may be closed by the bounded drain below during shutdown.
+            pass
 
-    reader = threading.Thread(target=_reader, daemon=True)
+    reader = threading.Thread(target=_reader, daemon=True, name="ffmpeg-stderr-reader")
     reader.start()
     try:
         while True:
@@ -1067,7 +1085,18 @@ def run_ffmpeg(
                 break
             except subprocess.TimeoutExpired:
                 pass
-        reader.join(timeout=5)
+        # Keep draining after the process exits, without blocking shutdown.
+        drain_deadline = time.monotonic() + _STDERR_DRAIN_TIMEOUT_SEC
+        while reader.is_alive() and time.monotonic() < drain_deadline:
+            if cancel_event and cancel_event.is_set():
+                cancel_flag[0] = True
+                process.terminate()
+                raise InterruptedError(t("utils.ffmpeg.cancelled"))
+            reader.join(timeout=0.2)
+        if reader.is_alive() and process.stderr is not None:
+            with suppress(OSError, ValueError):
+                process.stderr.close()
+            reader.join(timeout=1)
     except BaseException:
         if process.poll() is None:
             process.terminate()
