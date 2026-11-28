@@ -205,6 +205,18 @@ def target_path_for_cut_bak(bak: Path) -> Path | None:
     return bak.with_name(target_name)
 
 
+def _restore_cut_backups(backups: list[Path]) -> None:
+    """Put stale-artifact backups back under their original names (best effort)."""
+    for backup in backups:
+        target = target_path_for_cut_bak(backup)
+        if target is None or not backup.is_file():
+            continue
+        with contextlib.suppress(OSError):
+            if target.exists():
+                target.unlink()
+            backup.replace(target)
+
+
 def list_orphaned_cut_backups(project_output_dir: Path) -> list[dict[str, str]]:
     """Find leftover *.clio_bak under output/cuts (interrupted re-cut).
 
@@ -833,6 +845,8 @@ def run_cut_all(
     if overwrite:
         expected_names, preserved_positions = _cut_artifact_plan(seq)
         stale_backups = _move_stale_cut_artifacts(out_root, expected_names, preserved_positions)
+    cancelled = False
+    result: list[dict] = []
     try:
         comp_dir = config.compressed_dir
         project_selection = _project_selection_stems(config)
@@ -852,6 +866,7 @@ def run_cut_all(
             for i, seg in enumerate(seq, start=1):
                 if cancel_event and cancel_event.is_set():
                     print(t("task.cut.cancelled", {"index": i}))
+                    cancelled = True
                     break
                 t0 = time.monotonic()
                 clip = _process_cut_segment(
@@ -900,7 +915,15 @@ def run_cut_all(
         write_text_atomic(manifest_path, "\n".join(lines) + "\n")
         print(f"  -> manifest: {manifest_path.name}")
         print(t("task.cut.done", {"count": len(clips), "path": out_root}))
-        return clips
-    finally:
-        for backup in stale_backups:
-            backup.unlink(missing_ok=True)
+        result = clips
+    except BaseException:
+        # A failed/cancelled re-cut must leave the archived old clips intact.
+        _restore_cut_backups(stale_backups)
+        raise
+    else:
+        if cancelled:
+            _restore_cut_backups(stale_backups)
+        else:
+            for backup in stale_backups:
+                backup.unlink(missing_ok=True)
+    return result

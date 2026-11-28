@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import contextlib
 import threading
+from typing import Any
 
 import httpx
 
 from clio.ai.base import AIResponse, StructuredOutput, TokenUsage, normalize_response_reason
+from clio.ai.client import build_client, is_loopback_url
 from clio.config import ProviderConfig, ProxyConfig
 from clio.i18n import t
 from clio.ratelimit import make_rate_limiter, wait_for_rate_limit
@@ -17,6 +20,43 @@ def _usage_count(value: object) -> int:
 
 _DEFAULT_BASE_URL = "https://api.openai.com/v1"
 _OLLAMA_BASE_URL = "http://localhost:11434/v1"
+
+
+def _post_cancellable(
+    client: httpx.Client,
+    url: str,
+    *,
+    headers: dict[str, str],
+    payload: dict,
+    cancel_event: threading.Event,
+) -> httpx.Response:
+    """POST with a streaming read in a worker thread so cancel is prompt.
+
+    A blocking ``client.post`` cannot be interrupted until ``timeout_sec``
+    elapses.  Streaming puts the read in a worker; cancelling closes the client
+    transport, which unblocks the pending read immediately.
+    """
+    outcome: dict[str, Any] = {}
+
+    def send() -> None:
+        try:
+            with client.stream("POST", url, headers=headers, json=payload) as response:
+                response.read()
+                outcome["response"] = response
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the calling thread
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=send, name="clio-openai-request", daemon=True)
+    worker.start()
+    while worker.is_alive():
+        if cancel_event.wait(0.05):
+            with contextlib.suppress(Exception):
+                client.close()
+            raise InterruptedError(t("utils.retry.cancelled", {"what": url}))
+    worker.join(timeout=0.1)
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["response"]
 
 
 class OpenAICompatProvider:
@@ -34,10 +74,11 @@ class OpenAICompatProvider:
         self._api_key = cfg.api_key
         default_base = _OLLAMA_BASE_URL if cfg.type == "ollama" else _DEFAULT_BASE_URL
         self._base_url = (cfg.base_url or default_base).rstrip("/")
-        client_kwargs: dict = {"timeout": float(cfg.timeout_sec)}
-        if proxy.enabled and proxy.url:
-            client_kwargs["proxy"] = proxy.url
-        self._client = httpx.Client(**client_kwargs)
+        self._client = build_client(
+            proxy,
+            timeout=float(cfg.timeout_sec),
+            loopback=is_loopback_url(self._base_url),
+        )
         self._rl = make_rate_limiter(cfg.requests_per_minute)
         self._retry_attempts = max(1, cfg.retry_attempts + 1)
         self._max_tokens = cfg.max_tokens
@@ -101,19 +142,18 @@ class OpenAICompatProvider:
             headers = {"Content-Type": "application/json"}
             if self._api_key:
                 headers["Authorization"] = f"Bearer {self._api_key}"
-            response = self._client.post(
-                f"{self._base_url}/chat/completions",
-                headers=headers,
-                json=payload,
-            )
+            url = f"{self._base_url}/chat/completions"
+
+            def post(body: dict) -> httpx.Response:
+                if cancel_event is None:
+                    return self._client.post(url, headers=headers, json=body)
+                return _post_cancellable(self._client, url, headers=headers, payload=body, cancel_event=cancel_event)
+
+            response = post(payload)
             if response_format is not None and self._structured_output_unsupported(response):
                 self._structured_output_disabled = True
                 retry_payload = {key: value for key, value in payload.items() if key != "response_format"}
-                response = self._client.post(
-                    f"{self._base_url}/chat/completions",
-                    headers=headers,
-                    json=retry_payload,
-                )
+                response = post(retry_payload)
             sc = response.status_code
             if sc == 429 or sc >= 500:
                 raise httpx.HTTPStatusError(f"status {sc}", request=response.request, response=response)

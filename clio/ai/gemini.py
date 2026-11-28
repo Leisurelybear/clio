@@ -13,6 +13,7 @@ from google import genai
 from google.genai import types
 
 from clio.ai.base import AIResponse, StructuredOutput, TokenUsage, is_truncated_response, normalize_response_reason
+from clio.ai.client import build_transports, resolve_http_settings
 from clio.config import ProviderConfig, ProxyConfig
 from clio.i18n import t
 from clio.prompts import TRUNCATED_RETRY_PROMPT
@@ -121,10 +122,9 @@ class GeminiProvider:
         if not cfg.api_key:
             env_name = mask_if_looks_like_key(cfg.api_key_env) or t("ai.env_not_set")
             raise ValueError(t("ai.gemini_missing_key", {"provider": cfg.name, "env": env_name}))
-        http_options_kwargs: dict = {"timeout": max(1, int(float(cfg.timeout_sec) * 1000))}
-        if proxy.enabled and proxy.url:
-            http_options_kwargs["client_args"] = {"transport": httpx.HTTPTransport(proxy=proxy.url)}
-            http_options_kwargs["async_client_args"] = {"transport": httpx.AsyncHTTPTransport(proxy=proxy.url)}
+        settings = resolve_http_settings(proxy, timeout=float(cfg.timeout_sec))
+        http_options_kwargs: dict = {"timeout": max(1, int((settings.timeout or 0) * 1000))}
+        http_options_kwargs.update(build_transports(proxy))
         http_options = types.HttpOptions(**http_options_kwargs)
         self._client = genai.Client(api_key=cfg.api_key, http_options=http_options)
         self._rl = make_rate_limiter(cfg.requests_per_minute)

@@ -294,7 +294,7 @@ class TestStaleCutArtifacts:
 
     @patch("clio.tasks.cut.cut_one")
     @patch("clio.tasks.cut.resolve_binary")
-    def test_failed_overwrite_removes_stale_artifacts(self, mock_resolve, mock_cut, cfg):
+    def test_failed_overwrite_restores_stale_artifacts(self, mock_resolve, mock_cut, cfg):
         _write_plan(cfg, seq=[{"index": "001", "title": "New", "use_timeline": "00:00-00:10"}])
         (cfg.compressed_dir / "001_src.mp4").write_bytes(b"\x00")
         out = cfg.paths.output_dir / "cuts" / "day1"
@@ -314,14 +314,56 @@ class TestStaleCutArtifacts:
 
             run_cut_all(cfg, "day1", source="compressed", overwrite=True)
 
-        assert not stale_video.exists()
-        assert not stale_text.exists()
+        assert stale_video.read_bytes() == b"old-video"
+        assert stale_text.read_text(encoding="utf-8") == "{}"
         assert not stale_video.with_name(stale_video.name + ".clio_bak").exists()
         assert not stale_text.with_name(stale_text.name + ".clio_bak").exists()
 
     @patch("clio.tasks.cut.cut_one")
     @patch("clio.tasks.cut.resolve_binary")
-    def test_cancelled_overwrite_removes_stale_artifacts(self, mock_resolve, mock_cut, cfg):
+    def test_second_cut_failure_restores_all_old_clips(self, mock_resolve, mock_cut, cfg):
+        from clio.tasks.cut import CUT_BAK_SUFFIX
+
+        _write_plan(
+            cfg,
+            seq=[
+                {"index": "001", "title": "First", "use_timeline": "00:00-00:10"},
+                {"index": "002", "title": "Second", "use_timeline": "00:00-00:10"},
+            ],
+        )
+        (cfg.compressed_dir / "001_src.mp4").write_bytes(b"\x00")
+        (cfg.compressed_dir / "002_src.mp4").write_bytes(b"\x00")
+        out = cfg.paths.output_dir / "cuts" / "day1"
+        out.mkdir(parents=True)
+        old_clips = {
+            "001_Old_seg_001.mp4": b"old-one",
+            "002_Old_seg_002.mp4": b"old-two",
+        }
+        for name, content in old_clips.items():
+            (out / name).write_bytes(content)
+        mock_resolve.return_value = "ffmpeg"
+
+        def fake_cut(_video_path, output_path, *_args, **_kwargs):
+            if "002" in str(_video_path):
+                raise RuntimeError("second cut failed")
+            output_path.write_bytes(b"new-one")
+
+        mock_cut.side_effect = fake_cut
+        with (
+            patch("clio.utils.get_duration_sec", return_value=100.0),
+            pytest.raises(RuntimeError, match="second cut failed"),
+        ):
+            from clio.tasks.cut import run_cut_all
+
+            run_cut_all(cfg, "day1", source="compressed", overwrite=True)
+
+        for name, content in old_clips.items():
+            assert (out / name).read_bytes() == content
+            assert not (out / f"{name}{CUT_BAK_SUFFIX}").exists()
+
+    @patch("clio.tasks.cut.cut_one")
+    @patch("clio.tasks.cut.resolve_binary")
+    def test_cancelled_overwrite_restores_stale_artifacts(self, mock_resolve, mock_cut, cfg):
         _write_plan(cfg, seq=[{"index": "001", "title": "New", "use_timeline": "00:00-00:10"}])
         (cfg.compressed_dir / "001_src.mp4").write_bytes(b"\x00")
         out = cfg.paths.output_dir / "cuts" / "day1"
@@ -338,7 +380,7 @@ class TestStaleCutArtifacts:
 
         assert result == []
         mock_cut.assert_not_called()
-        assert not stale_video.exists()
+        assert stale_video.read_bytes() == b"old-video"
         assert not stale_video.with_name(stale_video.name + ".clio_bak").exists()
 
     @patch("clio.tasks.cut.cut_one")

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import httpx
 
+from clio.ai.client import proxy_context
 from clio.asr.base import ProviderCapabilities, TranscriptSegment
 from clio.asr.factory import register_provider
 from clio.asr.retry import request_with_retry
@@ -48,19 +49,23 @@ class AliyunASRProvider:
         if not api_key:
             raise RuntimeError(t("asr.api_key_missing"))
 
-        file_url = dashscope_upload(
-            audio_path,
-            progress_callback=progress_callback,
-            cancel_event=cancel_event,
-            api_key=api_key,
-        )
-        if progress_callback:
-            progress_callback(6)
+        # ASR requests use module-level httpx calls; the shared proxy context
+        # gives them the same configured-proxy policy as AI providers.
+        with proxy_context(self._config):
+            file_url = dashscope_upload(
+                audio_path,
+                progress_callback=progress_callback,
+                cancel_event=cancel_event,
+                api_key=api_key,
+                config=self._config,
+            )
+            if progress_callback:
+                progress_callback(6)
 
-        task_id = self._submit_task(file_url, language, api_key, cancel_event=cancel_event)
-        result = self._poll_task(task_id, api_key, progress_callback, cancel_event)
+            task_id = self._submit_task(file_url, language, api_key, cancel_event=cancel_event)
+            result = self._poll_task(task_id, api_key, progress_callback, cancel_event)
 
-        segments = self._parse_result(result, cancel_event=cancel_event)
+            segments = self._parse_result(result, cancel_event=cancel_event)
         if progress_callback:
             progress_callback(100)
         return segments

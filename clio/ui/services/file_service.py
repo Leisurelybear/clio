@@ -30,6 +30,8 @@ from clio.config.loader import _filter_project_only
 from clio.identity import SEGMENT_SUFFIX_RE
 from clio.utils import path_write_lock
 from clio.vmeta import VideoIndex, VideoMeta
+from clio.yaml_io import YAMLError as RoundTripYAMLError
+from clio.yaml_io import dump_yaml_document, load_yaml_document
 
 logger = logging.getLogger(__name__)
 
@@ -282,8 +284,7 @@ def _create_project_yaml(proj_dir: Path, config_path: Path | None, proj_out: Pat
     if target.is_file():
         return target  # already exists
     try:
-        with open(config_path, encoding="utf-8") as f:
-            raw = yaml.safe_load(f) or {}
+        raw = load_yaml_document(config_path)
         if not isinstance(raw, dict):
             raise TypeError("global config root must be a mapping")
         paths = raw.get("paths", {})
@@ -300,12 +301,21 @@ def _create_project_yaml(proj_dir: Path, config_path: Path | None, proj_out: Pat
         _inject_provider_defaults(raw)
         _inject_whisper_defaults(raw)
         # Strip global-only fields (providers, ffmpeg paths, codec params, etc.)
-        # to prevent API key metadata from leaking into project.yaml
-        raw = _filter_project_only(raw)
-        yml = yaml.dump(raw, allow_unicode=True, default_flow_style=False, sort_keys=False, indent=2)
+        # to prevent API key metadata from leaking into project.yaml.  Delete
+        # in place so the global template's comments survive on kept keys.
+        project_only = _filter_project_only(raw)
+        for section in list(raw):
+            if section not in project_only:
+                del raw[section]
+        for section, kept in project_only.items():
+            if isinstance(raw.get(section), dict):
+                for key in list(raw[section]):
+                    if key not in kept:
+                        del raw[section][key]
+        yml = dump_yaml_document(raw)
         _save_atomic(target, yml.encode("utf-8"))
         return target
-    except (OSError, yaml.YAMLError, TypeError, ValueError):
+    except (OSError, yaml.YAMLError, RoundTripYAMLError, TypeError, ValueError):
         return None
 
 
@@ -350,15 +360,13 @@ def _migrate_project_configs(projects_root: Path) -> tuple[int, list[str]]:
         if not proj_yaml.is_file():
             continue
         try:
-            with open(proj_yaml, encoding="utf-8") as f:
-                raw = yaml.safe_load(f) or {}
-            before = yaml.dump(raw, allow_unicode=True, sort_keys=False)
+            raw = load_yaml_document(proj_yaml)
+            before = dump_yaml_document(raw)
             _inject_provider_defaults(raw)
             _inject_whisper_defaults(raw)
-            after = yaml.dump(raw, allow_unicode=True, sort_keys=False)
+            after = dump_yaml_document(raw)
             if before != after:
-                yml = yaml.dump(raw, allow_unicode=True, default_flow_style=False, sort_keys=False, indent=2)
-                _save_atomic(proj_yaml, yml.encode("utf-8"))
+                _save_atomic(proj_yaml, after.encode("utf-8"))
                 updated += 1
         except Exception as e:  # noqa: BLE001 - one broken project must not stop the batch migration
             errors.append(f"{proj_dir.name}: {e}")

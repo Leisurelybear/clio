@@ -16,10 +16,9 @@ All functions take explicit parameters instead of relying on closure variables.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
-import os
-import shutil
 import threading
 from pathlib import Path
 from typing import Any
@@ -168,23 +167,31 @@ def _read_registry(registry_file: Path) -> dict[str, Any]:
     """Load projects.json or raise if the on-disk file is corrupt (GAP-P2-02).
 
     A missing file is treated as empty. A present but unparseable file is
-    copied to a ``.corrupt.*`` sidecar and must not be rewritten from defaults.
+    copied once to ``projects-corrupt-<sha256>`` and must not be rewritten
+    from defaults.  The content hash keeps repeated reads (and concurrent
+    readers) from piling up duplicate quarantines.
     """
     if not registry_file.is_file():
         return {"projects": []}
 
-    def quarantine() -> None:
-        target = registry_file.with_name(registry_file.name + f".corrupt.{os.urandom(4).hex()}")
-        with contextlib.suppress(OSError):
-            shutil.copy2(registry_file, target)
+    def quarantine(content: bytes) -> None:
+        digest = hashlib.sha256(content).hexdigest()
+        target = registry_file.with_name(f"projects-corrupt-{digest}")
+        with _REGISTRY_LOCK:
+            if target.exists():
+                return
+            with contextlib.suppress(OSError):
+                target.write_bytes(content)
 
+    raw = b""
     try:
-        reg = json.loads(registry_file.read_text(encoding="utf-8"))
+        raw = registry_file.read_bytes()
+        reg = json.loads(raw.decode("utf-8"))
     except (json.JSONDecodeError, OSError, UnicodeError) as exc:
-        quarantine()
+        quarantine(raw)
         raise ValueError(t("api.projects_json_corrupted")) from exc
     if not isinstance(reg, dict):
-        quarantine()
+        quarantine(raw)
         raise ValueError(t("api.projects_json_invalid"))
     return reg
 

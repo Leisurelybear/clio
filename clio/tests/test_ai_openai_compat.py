@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import contextlib
+import http.server
 import threading
+import time
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -127,6 +130,47 @@ class TestClose:
             p = OpenAICompatProvider(_make_cfg(), ProxyConfig(enabled=False, url=""))
             p.close()
             mock_client.close.assert_called_once()
+
+
+class TestCancellableRequest:
+    def test_cancel_interrupts_request_that_never_returns(self):
+        """O-07: cancel must not wait for timeout_sec on a hung provider."""
+        release = threading.Event()
+
+        class HangingHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                release.wait(10)
+                with contextlib.suppress(OSError):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"choices":[]}')
+
+            def log_message(self, *_args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HangingHandler)
+        server.daemon_threads = True
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        provider = None
+        try:
+            from clio.ai.openai_compat import OpenAICompatProvider
+
+            cfg = _make_cfg(base_url=f"http://127.0.0.1:{server.server_port}")
+            provider = OpenAICompatProvider(cfg, ProxyConfig(enabled=False, url=""))
+            cancel = threading.Event()
+            threading.Timer(0.2, cancel.set).start()
+            started = time.monotonic()
+            with pytest.raises(InterruptedError):
+                provider.generate_text("hello", "deepseek-chat", cancel_event=cancel)
+            assert time.monotonic() - started < 2.0
+        finally:
+            release.set()
+            if provider is not None:
+                provider.close()
+            server.shutdown()
+            server.server_close()
 
 
 class TestGenerateText:

@@ -50,12 +50,14 @@ from clio.ui.services.file_service import (
     _save_atomic,
 )
 from clio.ui.services.project_service import _project_output_dir, _registry_path, _registry_project_paths
+from clio.yaml_io import YAMLError as RoundTripYAMLError
+from clio.yaml_io import sync_yaml_document
 
 if TYPE_CHECKING:
     from clio.ui.handler_protocol import HandlerProtocol
 
-_YAML_READ_ERRORS = (OSError, UnicodeDecodeError, yaml.YAMLError, TypeError, ValueError)
-_YAML_WRITE_ERRORS = (yaml.YAMLError, TypeError, ValueError)
+_YAML_READ_ERRORS = (OSError, UnicodeDecodeError, yaml.YAMLError, RoundTripYAMLError, TypeError, ValueError)
+_YAML_WRITE_ERRORS = (yaml.YAMLError, RoundTripYAMLError, TypeError, ValueError)
 _PROVIDER_TYPES = {"gemini", "openai", "openai_compat", "ollama"}
 _DEFAULT_PROVIDERS = frozenset({"gemini", "openai", "deepseek"})
 
@@ -210,7 +212,7 @@ def handle_put_config_raw(handler: HandlerProtocol, qs: dict[str, Any], obj: dic
         warnings = _config_compress_advice(handler, qs, overlay=obj)
         _strip_derived_advice(obj)
         try:
-            yml = yaml.dump(obj, allow_unicode=True, default_flow_style=False, sort_keys=False, indent=2)
+            yml = sync_yaml_document(target_path, obj)
         except _YAML_WRITE_ERRORS as e:
             return handler._send_json({"ok": False, "error": f"YAML serialization failed: {e}"}, 400)
         orig_backup = target_path.read_bytes() if target_path.is_file() else None
@@ -240,7 +242,7 @@ def handle_put_config_raw(handler: HandlerProtocol, qs: dict[str, Any], obj: dic
         return handler._send_json({"ok": False, "error": error}, 400)
     _strip_provider_api_keys(coerced)
     try:
-        yml = yaml.dump(coerced, allow_unicode=True, default_flow_style=False, sort_keys=False, indent=2)
+        yml = sync_yaml_document(config_path, coerced)
     except _YAML_WRITE_ERRORS as e:
         return handler._send_json({"ok": False, "error": f"YAML serialization failed: {e}"}, 400)
     tmp_path: Path | None = None
@@ -640,7 +642,7 @@ def handle_put_config_global(handler: HandlerProtocol, qs: dict[str, Any], obj: 
         return handler._send_json({"ok": False, "error": error}, 400)
     _strip_provider_api_keys(coerced)
     try:
-        yml = yaml.dump(coerced, allow_unicode=True, default_flow_style=False, sort_keys=False, indent=2)
+        yml = sync_yaml_document(config_path, coerced)
     except _YAML_WRITE_ERRORS as e:
         return handler._send_json({"ok": False, "error": f"YAML serialization failed: {e}"}, 400)
     tmp_path: Path | None = None
@@ -686,7 +688,7 @@ def handle_put_config_project(handler: HandlerProtocol, qs: dict[str, Any], obj:
     warnings = _config_compress_advice(handler, qs, overlay=obj)
     _strip_derived_advice(obj)
     try:
-        yml = yaml.dump(obj, allow_unicode=True, default_flow_style=False, sort_keys=False, indent=2)
+        yml = sync_yaml_document(proj_yaml, obj)
     except _YAML_WRITE_ERRORS as e:
         return handler._send_json({"ok": False, "error": f"YAML serialization failed: {e}"}, 400)
     orig_backup = proj_yaml.read_bytes() if proj_yaml.is_file() else None
@@ -904,7 +906,7 @@ def _write_global_config_raw(handler: HandlerProtocol, raw: dict[str, Any]) -> t
         return False, "config_path not available"
     _strip_provider_api_keys(raw)
     try:
-        yml = yaml.dump(raw, allow_unicode=True, default_flow_style=False, sort_keys=False, indent=2)
+        yml = sync_yaml_document(config_path, raw)
     except _YAML_WRITE_ERRORS as e:
         return False, f"YAML serialization failed: {e}"
     tmp_path: Path | None = None
@@ -957,9 +959,7 @@ def _rename_provider_in_projects(
                         task["provider"] = new_name
                         changed = True
             if changed:
-                updated = yaml.dump(
-                    raw, allow_unicode=True, default_flow_style=False, sort_keys=False, indent=2
-                ).encode("utf-8")
+                updated = sync_yaml_document(project_yaml, raw).encode("utf-8")
                 _save_atomic(project_yaml, updated)
                 backups.append((project_yaml, original))
     except (OSError, UnicodeError, yaml.YAMLError, TypeError, ValueError) as exc:
