@@ -57,6 +57,31 @@ def _is_safe_basename(name: str) -> bool:
     return not any(ord(c) < 0x20 or ord(c) == 0x7F for c in name)
 
 
+def _configured_subdir(cfg: Any, section: str, field: str, default: str) -> str:
+    """Return a safe output-relative subdir from *cfg*, falling back to *default*."""
+    section_cfg = getattr(cfg, section, None)
+    raw = getattr(section_cfg, field, None) if section_cfg is not None else None
+    if not isinstance(raw, str):
+        return default
+    return _normalized_relative_subdir(raw) or default
+
+
+def _artifact_dir(
+    proj_out: Path,
+    cfg: Any,
+    *,
+    path_attr: str,
+    section: str,
+    field: str,
+    default: str,
+) -> Path:
+    """Resolve one artifact directory under *proj_out* from the effective config."""
+    configured = getattr(cfg, path_attr, None)
+    if isinstance(configured, Path):
+        return configured
+    return proj_out / _configured_subdir(cfg, section, field, default)
+
+
 def _find_texts_dirs(output_dir: Path, *, preferred_subdir: str | None = None) -> list[Path]:
     """Return texts* subdirectories (configured name first, then texts / texts - *)."""
     if not output_dir or not output_dir.is_dir():
@@ -612,24 +637,51 @@ def send_video_range(handler, path: Path) -> None:
             pass
 
 
-def resolve_texts(basename: str, proj_out: Path | None, output_dir: Path) -> Path | None:
+def resolve_texts(
+    basename: str,
+    proj_out: Path | None,
+    output_dir: Path,
+    config: Any | None = None,
+) -> Path | None:
     if not _is_safe_basename(basename):
         return None
     base = proj_out or output_dir
-    for d in _find_texts_dirs(base):
+    configured = _artifact_dir(
+        base, config, path_attr="texts_dir", section="analyze", field="texts_subdir", default="texts"
+    )
+    candidates: list[Path] = []
+    for d in (
+        configured,
+        *_find_texts_dirs(base, preferred_subdir=_configured_subdir(config, "analyze", "texts_subdir", "texts")),
+    ):
+        if d.is_dir() and d not in candidates:
+            candidates.append(d)
+    for d in candidates:
         p = d / basename
         if p.is_file():
             return p
     return None
 
 
-def resolve_in(subdir: str, basename: str, proj_out: Path | None, output_dir: Path) -> Path | None:
+def resolve_in(
+    subdir: str,
+    basename: str,
+    proj_out: Path | None,
+    output_dir: Path,
+    config: Any | None = None,
+) -> Path | None:
     if not _is_safe_basename(basename):
         return None
     if subdir == "texts":
-        return resolve_texts(basename, proj_out, output_dir)
+        return resolve_texts(basename, proj_out, output_dir, config)
     base = proj_out or output_dir
-    d = base / subdir
+    if subdir == "scripts":
+        d = _artifact_dir(
+            base, config, path_attr="scripts_dir", section="script", field="scripts_subdir", default="scripts"
+        )
+    else:
+        # Other subdirs (covers, plans, ...) are fixed protocol values.
+        d = base / subdir
     if not d.is_dir():
         return None
     p = d / basename

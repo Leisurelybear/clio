@@ -95,6 +95,7 @@ class _RequestHandler(BaseHTTPRequestHandler, HandlerProtocol):
     _video_range_sender: ClassVar[Callable[..., None]]
     _texts_resolver: ClassVar[Callable[..., Path | None]]
     _file_resolver: ClassVar[Callable[..., Path | None]]
+    _current_project_dir: Path
     _project_states: dict[str, _ServerState]
     _config_cache: ClassVar[ConfigCache]
     _task_manager: ClassVar[TaskManager | None]
@@ -441,16 +442,25 @@ class _RequestHandler(BaseHTTPRequestHandler, HandlerProtocol):
 
     def _get_project_output(self, qs_or_proj_dir: dict | Path) -> Path:
         proj_dir = self._resolve_project_dir(qs_or_proj_dir) if isinstance(qs_or_proj_dir, dict) else qs_or_proj_dir
+        # Handlers are per-request, so remember which project this request is
+        # serving; artifact resolvers need its config for custom subdir names.
+        self._current_project_dir = proj_dir
         return self.__class__._project_output_resolver(proj_dir)
 
     def _send_video_range(self, path: Path) -> None:
         self.__class__._video_range_sender(self, path)
 
+    def _artifact_config(self) -> AppConfig | None:
+        """Effective config for the project resolved by this request."""
+        return self._get_config(getattr(self, "_current_project_dir", None))
+
     def _resolve_texts(self, basename: str, proj_out: Path | None = None) -> Path | None:
-        return self.__class__._texts_resolver(basename, proj_out, self.__class__.output_dir)
+        return self.__class__._texts_resolver(basename, proj_out, self.__class__.output_dir, self._artifact_config())
 
     def _resolve_in(self, subdir: str, basename: str, proj_out: Path | None = None) -> Path | None:
-        return self.__class__._file_resolver(subdir, basename, proj_out, self.__class__.output_dir)
+        return self.__class__._file_resolver(
+            subdir, basename, proj_out, self.__class__.output_dir, self._artifact_config()
+        )
 
     # ---- HTTP method dispatchers ----
 
@@ -602,8 +612,8 @@ def build_handler_class(
     project_resolver: Callable[[dict, Path, Path | None], Path],
     project_output_resolver: Callable[[Path], Path],
     video_range_sender: Callable[[BaseHTTPRequestHandler, Path], None],
-    texts_resolver: Callable[[str, Path | None, Path], Path | None],
-    file_resolver: Callable[[str, str, Path | None, Path], Path | None],
+    texts_resolver: Callable[[str, Path | None, Path, AppConfig | None], Path | None],
+    file_resolver: Callable[[str, str, Path | None, Path, AppConfig | None], Path | None],
 ) -> type[BaseHTTPRequestHandler]:
     output_dir = config.paths.output_dir
     project_dir = config.project_dir or Path.cwd()

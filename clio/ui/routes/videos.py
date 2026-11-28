@@ -19,6 +19,8 @@ from clio.index import ArtifactIndex
 from clio.tasks._helpers import _path_key, _stem_variants
 from clio.tasks._video_loader import load_selected_videos, save_selected_videos
 from clio.ui.services.file_service import (
+    _artifact_dir,
+    _configured_subdir,
     _find_compressed_for_original,
     _find_original_for_compressed,
     _find_texts_dirs,
@@ -224,8 +226,8 @@ def handle_get_videos(handler: HandlerProtocol, qs: dict[str, Any]) -> None:
     source = qs.get("source", ["compressed"])[0]
     if source not in ("compressed", "original"):
         return handler._send_json({"ok": False, "error": "source must be compressed|original"}, 400)
-    comp_dir = proj_out / "compressed"
     cfg = handler._get_config(proj_dir)
+    comp_dir = _compressed_dir(proj_out, cfg)
     cache_key = (str(proj_dir.resolve()), str(proj_out.resolve()), source)
     selected_ordered = _load_videos_json_selection(proj_dir)
     selected_set = _selection_path_set(selected_ordered)
@@ -273,34 +275,50 @@ def _file_fingerprint(path: Path) -> tuple[Any, ...]:
         return ("missing", str(path))
 
 
+def _compressed_dir(proj_out: Path, cfg: Any) -> Path:
+    """Resolve the compressed artifact directory from the effective config."""
+    return _artifact_dir(
+        proj_out,
+        cfg,
+        path_attr="compressed_dir",
+        section="analyze",
+        field="compressed_subdir",
+        default="compressed",
+    )
+
+
+def _safe_config(handler: HandlerProtocol, proj_dir: Path) -> Any | None:
+    """Config for artifact resolution; a broken config must not block media reads."""
+    try:
+        return handler._get_config(proj_dir)
+    except Exception:  # noqa: BLE001 - fall back to default directory names
+        return None
+
+
 def _artifact_dirs(cfg: Any, proj_out: Path) -> tuple[Path, Path, Path]:
     """Resolve texts/scripts/transcripts dirs from AppConfig with safe fallbacks."""
-
-    def _path_attr(name: str) -> Path | None:
-        val = getattr(cfg, name, None)
-        return val if isinstance(val, Path) else None
-
-    def _subdir(section: Any, name: str, default: str) -> str:
-        val = getattr(section, name, None) if section is not None else None
-        if isinstance(val, str) and val.strip():
-            leaf = Path(val).name
-            if leaf and leaf not in (".", ".."):
-                return leaf
-        return default
-
-    texts = _path_attr("texts_dir") or (proj_out / _subdir(getattr(cfg, "analyze", None), "texts_subdir", "texts"))
-    scripts = _path_attr("scripts_dir") or (
-        proj_out / _subdir(getattr(cfg, "script", None), "scripts_subdir", "scripts")
+    texts = _artifact_dir(
+        proj_out, cfg, path_attr="texts_dir", section="analyze", field="texts_subdir", default="texts"
     )
-    transcripts = _path_attr("transcripts_dir") or (
-        proj_out / _subdir(getattr(cfg, "whisper", None), "transcripts_subdir", "transcripts")
+    scripts = _artifact_dir(
+        proj_out, cfg, path_attr="scripts_dir", section="script", field="scripts_subdir", default="scripts"
+    )
+    transcripts = _artifact_dir(
+        proj_out, cfg, path_attr="transcripts_dir", section="whisper", field="transcripts_subdir", default="transcripts"
     )
     return texts, scripts, transcripts
 
 
 def _videos_cache_signature(proj_dir: Path, proj_out: Path, comp_dir: Path, cfg: Any) -> tuple[Any, ...]:
     texts_dir, scripts_dir, transcripts_dir = _artifact_dirs(cfg, proj_out)
-    text_dirs = tuple(_find_texts_dirs(proj_out, preferred_subdir=texts_dir.name))
+    text_dirs = tuple(
+        _find_texts_dirs(
+            proj_out,
+            preferred_subdir=_configured_subdir(cfg, "analyze", "texts_subdir", "texts"),
+        )
+    )
+    if texts_dir not in text_dirs:
+        text_dirs += (texts_dir,)
     videos_json = proj_dir / "videos.json"
     selected_videos = load_selected_videos(proj_dir)
     selected_fingerprints: list[tuple[str, tuple[Any, ...]]] = []
@@ -795,8 +813,8 @@ def handle_get_video(handler: HandlerProtocol, qs: dict[str, Any]) -> None:
         if not _is_safe_basename(fname):
             return handler.send_error(HTTPStatus.FORBIDDEN)
         try:
-            vp = validate_within_root(proj_out / "compressed" / fname, proj_out)
-        except ValueError:
+            vp = validate_within_root(_compressed_dir(proj_out, _safe_config(handler, proj_dir)) / fname, proj_out)
+        except (OSError, ValueError):
             return handler.send_error(HTTPStatus.FORBIDDEN)
     if not vp.is_file() or vp.suffix.lower() not in VIDEO_EXTS:
         return handler.send_error(HTTPStatus.NOT_FOUND)
@@ -811,7 +829,7 @@ def handle_get_vmeta(handler: HandlerProtocol, qs: dict[str, Any], stem: str) ->
         return handler._send_json({"ok": False, "error": "forbidden"}, 403)
     proj_dir = handler._resolve_project_dir(qs)
     proj_out = handler._get_project_output(proj_dir)
-    comp_dir = proj_out / "compressed"
+    comp_dir = _compressed_dir(proj_out, _safe_config(handler, proj_dir))
 
     for p in sorted(comp_dir.glob(f"{stem}.*")):
         if p.is_file() and p.suffix.lower() in VIDEO_EXTS:
@@ -831,6 +849,7 @@ def _resolve_info_target(
     proj_out: Path,
     source: str,
     fname: str,
+    cfg: Any | None,
 ) -> Path | None:
     """Resolve a video list row to a concrete path, mirroring /api/video rules."""
     if source == "original":
@@ -851,7 +870,7 @@ def _resolve_info_target(
     if not _is_safe_basename(fname):
         return None
     try:
-        cand = validate_within_root(proj_out / "compressed" / fname, proj_out)
+        cand = validate_within_root(_compressed_dir(proj_out, cfg) / fname, proj_out)
     except (OSError, ValueError):
         return None
     if cand.suffix.lower() not in VIDEO_EXTS:
@@ -896,11 +915,12 @@ def handle_get_video_info(handler: HandlerProtocol, qs: dict[str, Any]) -> None:
     """Handle GET /api/video/info — stat + .vmeta + cached ffprobe details."""
     proj_dir = handler._resolve_project_dir(qs)
     proj_out = handler._get_project_output(proj_dir)
-    comp_dir = proj_out / "compressed"
+    cfg = _safe_config(handler, proj_dir)
+    comp_dir = _compressed_dir(proj_out, cfg)
     source = "original" if (qs.get("source", ["compressed"])[0] or "") == "original" else "compressed"
     fname = qs.get("file", [""])[0] or ""
 
-    target = _resolve_info_target(qs, proj_dir, proj_out, source, fname)
+    target = _resolve_info_target(qs, proj_dir, proj_out, source, fname, cfg)
     if target is None:
         return handler._send_json({"ok": False, "error": "not found"}, 404)
 
@@ -929,9 +949,10 @@ def handle_get_video_info(handler: HandlerProtocol, qs: dict[str, Any]) -> None:
     probe_error: str | None = None
     if st is not None:
         try:
-            cfg = handler._get_config(proj_dir)
+            if cfg is None:
+                raise AttributeError("config unavailable")
             ffprobe = resolve_binary(cfg.paths.ffprobe, "ffprobe")
-        except _MEDIA_PROBE_ERRORS:
+        except (*_MEDIA_PROBE_ERRORS, AttributeError):
             ffprobe = None
         if ffprobe:
             try:
