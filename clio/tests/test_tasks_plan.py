@@ -79,6 +79,38 @@ def _write_text(
     return path
 
 
+def test_archived_analysis_indices_are_not_replanned(cfg: AppConfig):
+    """R-04: old-number analysis of a recompressed source must not enter the plan."""
+    from clio.tasks.plan import _collect_plan_clips
+    from clio.vmeta import VideoMeta
+
+    source = _project_dir(cfg) / "trip.mp4"
+    source.write_bytes(b"original")
+    current = cfg.compressed_dir / "002_trip.mp4"
+    current.write_bytes(b"compressed")
+    meta = VideoMeta.build(source, current, 10.0, 10.0)
+    meta.archived_indices = [1]
+    meta.write(current)
+
+    old = cfg.texts_dir / "001_Old_Trip.json"
+    old.write_text(
+        json.dumps({"index": 1, "title": "Old", "source_file": "trip.mp4", "day_label": "day1"}),
+        encoding="utf-8",
+    )
+    fresh = cfg.texts_dir / "002_New_Trip.json"
+    fresh.write_text(
+        json.dumps({"index": 2, "title": "New", "source_file": "trip.mp4", "day_label": "day1"}),
+        encoding="utf-8",
+    )
+
+    clips, _skipped, cancelled = _collect_plan_clips(
+        cfg, "day1", None, filter_by_day=False, cancel_event=None, report=False
+    )
+    assert cancelled is False
+    assert [clip["index"] for clip in clips] == ["002"]
+    assert [clip["title"] for clip in clips] == ["New"]
+
+
 def _write_existing_plan(cfg: AppConfig, day_label: str = "day1") -> None:
     plan = {
         "day_title": "Full day",

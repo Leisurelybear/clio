@@ -443,6 +443,45 @@ class TestRunTranscribeAll:
         assert mock_extract.call_args.args[0] == a
         mock_transcribe.assert_called_once()
 
+    def test_cancel_during_transcribe_is_not_a_file_error(self, cfg, tmp_path):
+        """R-07: cancelling mid-ASR must not create an 'error' transcript state."""
+        import threading
+
+        from clio.tasks._video_loader import save_selected_videos
+        from clio.tasks.transcribe import run_transcribe_all
+
+        output = tmp_path / "output"
+        compressed = output / "compressed"
+        compressed.mkdir(parents=True)
+        (compressed / "001_GL010683.mp4").touch()
+        inp = tmp_path / "input"
+        inp.mkdir()
+        original = inp / "GL010683.mp4"
+        original.touch()
+        save_selected_videos(inp, [original])
+        cfg.project_dir = inp
+        cfg.paths.output_dir = output
+        cfg.transcripts_dir = output / "transcripts"
+        wav = tmp_path / "fake.wav"
+        wav.touch()
+        cancel_event = threading.Event()
+
+        def _cancelled_transcribe(*a, **kw):
+            cancel_event.set()
+            raise InterruptedError("cancelled")
+
+        with (
+            patch("clio.tasks.transcribe.resolve_binary", return_value="ffmpeg"),
+            patch("clio.tasks.transcribe._extract_audio", return_value=wav),
+            patch("clio.tasks.transcribe.transcribe_audio", _cancelled_transcribe),
+        ):
+            result = run_transcribe_all(cfg, MagicMock(), cancel_event=cancel_event)
+
+        assert result == 0
+        assert not list(cfg.transcripts_dir.glob("*_transcript.json"))
+        state = json.loads((output / ".processing.json").read_text(encoding="utf-8"))
+        assert "error" not in str(state), state
+
 
 class TestRunTranscribeOne:
     def test_cloud_engine_does_not_require_local_whisper(self, cfg, tmp_path):

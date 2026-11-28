@@ -194,6 +194,30 @@ class TestFileTokenUsageStore:
         result = store._read_raw()
         assert result["total"]["total_tokens"] == 42
 
+    def test_concurrent_instances_share_file_lock(self, tmp_path):
+        """R-10: concurrent writes from separate instances must all be counted."""
+        import threading
+
+        stores = [FileTokenUsageStore(str(tmp_path)) for _ in range(6)]
+        assert len({id(store._lock) for store in stores}) == 1
+        usage = TokenUsage(prompt_tokens=2, completion_tokens=3, total_tokens=5)
+        barrier = threading.Barrier(len(stores))
+
+        def _record(store: FileTokenUsageStore) -> None:
+            barrier.wait()
+            store.record("video_analyze", "gemini", usage)
+
+        threads = [threading.Thread(target=_record, args=(store,)) for store in stores]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        stats = stores[0].get_stats()
+        assert stats["total"]["total_tokens"] == 30
+        assert stats["by_model"]["gemini"]["calls"] == 6
+        assert len(stats["history"]) == 6
+
 
 def test_estimate_cost_usd_uses_split_prices():
     assert estimate_cost_usd(1_000_000, 500_000, 2.0, 4.0) == 4.0

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import hashlib
 import json
 import os
 import threading
@@ -29,6 +30,19 @@ class _SharedState:
 _STATE_DATA: weakref.WeakValueDictionary[str, _SharedState] = weakref.WeakValueDictionary()
 
 
+def file_state_key(source: str | Path) -> str:
+    """Return the persisted state key for one source file.
+
+    ``Path`` inputs are keyed by a hash of the resolved absolute path so two
+    same-named videos in different directories stay independent. Plain strings
+    remain legacy filename keys and are still read from existing state files.
+    """
+    if isinstance(source, Path):
+        digest = hashlib.sha256(os.path.normcase(str(source.resolve())).encode("utf-8")).hexdigest()
+        return f"path:{digest[:20]}"
+    return str(source)
+
+
 def _flush_all_states() -> None:
     for state in list(_STATE_INSTANCES):
         state.flush()
@@ -49,7 +63,10 @@ class ProcessingState:
     Schema:
       version   — 1
       steps     — ordered step list
-      files     — {original_stem: {step: status|null}}
+      files     — {state_key: {step: status|null}}
+
+    New keys are ``path:<sha256 of absolute path>``; legacy filename keys
+    written by older versions are still read and migrated on first use.
     """
 
     def __init__(
@@ -147,12 +164,19 @@ class ProcessingState:
             if self._dirty:
                 self._flush_locked()
 
-    def mark(self, file_stem: str, step: str, status: str) -> None:
+    def mark(self, source: str | Path, step: str, status: str) -> None:
+        key = file_state_key(source)
         with self._lock:
             files = self._data.setdefault("files", {})
-            if file_stem not in files:
-                files[file_stem] = {s: None for s in _STEPS}
-            files[file_stem][step] = status
+            if key not in files:
+                files[key] = {s: None for s in _STEPS}
+                if isinstance(source, Path):
+                    # Legacy state files used the bare filename/stem. Carry
+                    # their step statuses forward instead of losing history.
+                    legacy = files.get(source.name) or files.get(source.stem)
+                    if isinstance(legacy, dict):
+                        files[key].update({name: value for name, value in legacy.items() if name in _STEPS})
+            files[key][step] = status
             self._dirty = True
             self._pending_flushes += 1
             if self._should_flush_now_locked():

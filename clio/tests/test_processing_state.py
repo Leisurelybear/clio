@@ -3,7 +3,7 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
-from clio.processing_state import ProcessingState
+from clio.processing_state import ProcessingState, file_state_key
 
 
 class TestProcessingState:
@@ -120,3 +120,30 @@ class TestProcessingState:
         assert len(saved) == 4
         assert all(entry["compress"] is None for entry in saved.values())
         assert saved["source-0"]["analyze"] == "done"
+
+    def test_same_named_files_in_different_dirs_are_independent(self, tmp_path: Path):
+        """R-10: absolute paths, not filenames, identify processing state."""
+        state = ProcessingState(tmp_path, flush_interval_sec=0)
+        a = tmp_path / "a" / "clip.mp4"
+        b = tmp_path / "b" / "clip.mp4"
+        state.mark(a, "compress", "done")
+        state.mark(b, "compress", "error")
+        files = state.get_state()["files"]
+        assert len(files) == 2
+        assert files[file_state_key(a)]["compress"] == "done"
+        assert files[file_state_key(b)]["compress"] == "error"
+
+    def test_legacy_filename_keys_are_migrated(self, tmp_path: Path):
+        import json
+
+        (tmp_path / ".processing.json").write_text(
+            json.dumps({"version": 1, "steps": [], "files": {"clip.mp4": {"compress": "done", "analyze": "done"}}}),
+            encoding="utf-8",
+        )
+        state = ProcessingState(tmp_path, flush_interval_sec=0)
+        source = tmp_path / "trip" / "clip.mp4"
+        state.mark(source, "transcribe", "done")
+        files = state.get_state()["files"]
+        assert files[file_state_key(source)]["compress"] == "done"
+        assert files[file_state_key(source)]["analyze"] == "done"
+        assert files[file_state_key(source)]["transcribe"] == "done"

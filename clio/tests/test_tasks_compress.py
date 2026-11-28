@@ -268,6 +268,38 @@ class TestRunCompressAll:
         run_compress_all(cfg)
         assert call_count[0] == 2, "source changed -> must re-compress"
 
+    def test_recompress_archives_superseded_index(self, monkeypatch, tmp_path: Path):
+        """R-04: a recompress records the old slot so old analysis is not re-planned."""
+        from clio.vmeta import VideoMeta
+
+        cfg = _cfg(tmp_path)
+        src = _add_video(cfg, "trip.mp4")
+        monkeypatch.setattr("clio.tasks.compress.resolve_binary", lambda *a: "ffmpeg")
+        monkeypatch.setattr("clio.tasks.compress.get_duration_sec", lambda *a, **kw: 10.0)
+        monkeypatch.setattr("clio.tasks.compress._safe_duration", lambda *a, **kw: 10.0)
+
+        def _mock_compress(inp, outp, c, **kw):
+            outp.write_bytes(b"\x00" * 60_000)
+            return outp
+
+        monkeypatch.setattr("clio.tasks.compress.compress_video", _mock_compress)
+        cfg.analyze.skip_existing = False
+        first = run_compress_all(cfg)
+        assert [rec.index for rec in first] == [1]
+
+        time.sleep(1.1)
+        src.write_bytes(b"\x00" * 2000)
+        os.utime(src, (src.stat().st_atime, src.stat().st_mtime + 2))
+        cfg.analyze.skip_existing = True
+        monkeypatch.setattr("clio.tasks.compress._next_index", lambda *a: 2)
+        second = run_compress_all(cfg)
+
+        assert [rec.index for rec in second] == [2]
+        assert not (cfg.compressed_dir / "001_trip.mp4").exists()
+        new_meta = VideoMeta.read(second[0].compressed_path)
+        assert new_meta is not None
+        assert new_meta.archived_indices == [1]
+
     def test_recompress_when_settings_change(self, monkeypatch, tmp_path: Path):
         """Changing compress settings must re-compress, not reuse the old output."""
         cfg = _cfg(tmp_path)
@@ -742,9 +774,9 @@ class TestRunCompressAll:
 
         monkeypatch.setattr("clio.tasks.compress.get_duration_sec", _probe)
 
-        with pytest.raises(RuntimeError, match="磁盘满"):
-            run_compress_all(cfg)
+        result = run_compress_all(cfg)
 
+        assert len(result.failures) == 1 and "磁盘满" in result.failures[0]
         assert old.exists(), "old artifact retained when replacement fails"
         assert old.with_suffix(".vmeta").exists()
 
@@ -862,3 +894,34 @@ class TestCaptureTimeOrdering:
         assert call_count[0] == 1, "second run must reuse the tiny completed artifact"
         assert [r.stem for r in second] == ["001_tiny"]
         assert sorted(p.name for p in cfg.compressed_dir.glob("*.mp4")) == ["001_tiny.mp4"]
+
+    def test_one_bad_file_does_not_abort_batch(self, monkeypatch, tmp_path: Path):
+        """R-09: isolate per-file failures, still index the successful outputs."""
+        cfg = _cfg(tmp_path)
+        for name in ("a.mp4", "bad.mp4", "c.mp4"):
+            _add_video(cfg, name)
+        monkeypatch.setattr("clio.tasks.compress.resolve_binary", lambda *a: "ffmpeg")
+        monkeypatch.setattr("clio.tasks.compress.get_duration_sec", lambda *a, **kw: 10.0)
+        monkeypatch.setattr("clio.tasks.compress._safe_duration", lambda *a, **kw: 10.0)
+        monkeypatch.setattr("clio.tasks.compress._next_index", lambda *a: 1)
+
+        def _mock_compress(inp, outp, c, **kw):
+            if inp.stem == "bad":
+                raise RuntimeError("broken source")
+            outp.write_bytes(b"\x00" * 60_000)
+            return outp
+
+        monkeypatch.setattr("clio.tasks.compress.compress_video", _mock_compress)
+        cfg.analyze.skip_existing = False
+        result = run_compress_all(cfg)
+
+        assert [r.stem for r in result] == ["001_a", "002_c"]
+        assert len(result.failures) == 1 and "bad.mp4" in result.failures[0]
+        assert (cfg.compressed_dir / "001_a.vmeta").is_file()
+        assert (cfg.compressed_dir / "002_c.vmeta").is_file()
+        from clio.vmeta import VideoIndex
+
+        assert (cfg.compressed_dir / "a.vindex").is_file()
+        assert (cfg.compressed_dir / "c.vindex").is_file()
+        assert VideoIndex.read("a", cfg.compressed_dir) is not None
+        assert not (cfg.compressed_dir / "bad.mp4").exists()

@@ -16,7 +16,12 @@ from clio.i18n import t
 from clio.log import timed
 from clio.processing_state import ProcessingState
 from clio.progress import ProgressReporter
-from clio.tasks._helpers import _eta_line, _matches_selected_artifact, _selection_from_files
+from clio.tasks._helpers import (
+    _analysis_source_path,
+    _eta_line,
+    _matches_selected_artifact,
+    _selection_from_files,
+)
 from clio.utils import format_index, resolve_binary, run_ffmpeg
 
 
@@ -129,10 +134,10 @@ def run_label_videos(
             data = json.loads(json_file.read_text(encoding="utf-8"))
             idx = _label_index(data, json_file, config.naming.index_width)
             compressed = _find_compressed_video(config.compressed_dir, idx)
-            orig_stem = Path(data.get("source_file") or data.get("compressed_file") or json_file.stem).stem
+            source_path = _analysis_source_path(data, json_file)
             if not compressed or not compressed.exists():
                 print(t("task.label.skip_no_compressed", {"index": idx}))
-                state.mark(orig_stem, "label", "skipped")
+                state.mark(source_path, "label", "skipped")
                 if tracker:
                     tracker.next(message=t("task.label.skip_no_compressed_tracker", {"index": idx}))
                 continue
@@ -140,7 +145,7 @@ def run_label_videos(
             out = labeled_dir / f"{json_file.stem}_labeled.mp4"
             if not overwrite and config.analyze.skip_existing and out.exists():
                 print(t("task.label.skip_exists", {"name": out.name}))
-                state.mark(orig_stem, "label", "skipped")
+                state.mark(source_path, "label", "skipped")
                 if tracker:
                     tracker.next(message=t("task.label.skip_exists_tracker", {"name": out.name}))
                 continue
@@ -156,7 +161,7 @@ def run_label_videos(
                         tracker.log(warning)
             if font_path is None:
                 print(t("task.label.skip_font", {"name": json_file.stem}))
-                state.mark(orig_stem, "label", "skipped")
+                state.mark(source_path, "label", "skipped")
                 if tracker:
                     tracker.next(message=t("task.label.skip_font_tracker", {"name": json_file.stem}))
                 continue
@@ -169,11 +174,11 @@ def run_label_videos(
             vf = build_label_drawtext_vf(label, font_path)
             try:
                 run_ffmpeg(["-i", str(compressed), "-vf", vf, "-an", "-y", str(out)], ffmpeg, cancel_event=cancel_event)
-                state.mark(orig_stem, "label", "done")
+                state.mark(source_path, "label", "done")
             except Exception:
                 if out.exists():
                     out.unlink(missing_ok=True)
-                state.mark(orig_stem, "label", "error")
+                state.mark(source_path, "label", "error")
                 raise
             elapsed_total += time.monotonic() - t0
             completed += 1

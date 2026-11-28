@@ -517,7 +517,7 @@ def _record_cut_skip(
 ) -> None:
     print(message)
     if video_path is not None:
-        state.mark(_cut_source_stem(video_path, source), "cut", "skipped")
+        state.mark(video_path, "cut", "skipped")
     if tracker is not None:
         tracker.next(message=tracker_message)
 
@@ -756,9 +756,9 @@ def _process_cut_segment(
             )
 
         replace_file_safely(clip_path, _write_clip)
-        state.mark(_cut_source_stem(video_path, source), "cut", "done")
+        state.mark(video_path, "cut", "done")
     except Exception:
-        state.mark(_cut_source_stem(video_path, source), "cut", "error")
+        state.mark(video_path, "cut", "error")
         raise
 
     text_file = _write_cut_sidecar(

@@ -353,6 +353,65 @@ def test_build_day_labels_uses_local_creation_date(monkeypatch, tmp_path: Path):
     assert labels[str(second.resolve())] == "day2"
 
 
+def test_build_day_labels_uses_configured_timezone(monkeypatch, tmp_path: Path):
+    """R-05: day boundaries follow analyze.timezone, not the host clock."""
+    from clio.tasks.analyze import _build_day_labels
+
+    cfg = _cfg(tmp_path)
+    cfg.analyze.timezone = "+08:00"
+    original = tmp_path / "clip.mp4"
+    original.write_bytes(b"video")
+
+    def fake_probe(cmd, **kwargs):
+        return type(
+            "ProbeResult",
+            (),
+            {"stdout": json.dumps({"format": {"tags": {"creation_time": "2026-11-08T23:30:00Z"}}})},
+        )()
+
+    monkeypatch.setattr("clio.tasks.analyze.resolve_binary", lambda *args: "ffprobe")
+    monkeypatch.setattr("clio.tasks.analyze.run_probe", fake_probe)
+    labels = _build_day_labels(cfg, [(tmp_path / "001_clip.mp4", original, "001")])
+    assert labels[str(original.resolve())] == "day1"
+
+
+def test_adding_earlier_day_refreshes_all_analysis_labels(monkeypatch, tmp_path: Path):
+    """R-05: adding day1 after day2/day3 must relabel the existing analysis."""
+    cfg = _cfg(tmp_path)
+    dates: dict[str, str] = {}
+
+    def fake_probe(cmd, **kwargs):
+        source = Path(cmd[-1])
+        created = dates.get(source.name, "2026-11-08T12:00:00Z")
+        return type("ProbeResult", (), {"stdout": json.dumps({"format": {"tags": {"creation_time": created}}})})()
+
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr("clio.tasks.analyze.run_probe", fake_probe)
+    monkeypatch.setattr("clio.tasks.analyze.get_duration_sec", lambda *args: 60.0)
+    monkeypatch.setattr(
+        "clio.tasks.analyze.analyze_video",
+        lambda *args, **kwargs: {"title": "Story", "summary": "s", "location": "x"},
+    )
+    second = _add_original(cfg, "20261109_090000.mp4")
+    third = _add_original(cfg, "20261110_090000.mp4")
+    dates[second.name] = "2026-11-09T09:00:00Z"
+    dates[third.name] = "2026-11-10T09:00:00Z"
+    (cfg.compressed_dir / f"001_{second.stem}.mp4").write_bytes(b"video")
+    (cfg.compressed_dir / f"002_{third.stem}.mp4").write_bytes(b"video")
+
+    run_analyze_all(cfg)
+    labels = {p.name: json.loads(p.read_text(encoding="utf-8"))["day_label"] for p in cfg.texts_dir.glob("*.json")}
+    assert sorted(labels.values()) == ["day1", "day2"]
+
+    first = _add_original(cfg, "20261108_090000.mp4")
+    dates[first.name] = "2026-11-08T09:00:00Z"
+    (cfg.compressed_dir / f"003_{first.stem}.mp4").write_bytes(b"video")
+
+    run_analyze_all(cfg)
+    labels = {p.name: json.loads(p.read_text(encoding="utf-8"))["day_label"] for p in cfg.texts_dir.glob("*.json")}
+    assert sorted(labels.values()) == ["day1", "day2", "day3"]
+
+
 def test_selected_analysis_keeps_project_day_mapping(monkeypatch, tmp_path: Path):
     cfg = _cfg(tmp_path)
     first = _add_original(cfg, "20261108_120000.mp4")
@@ -627,7 +686,7 @@ class TestRunAnalyzeAll:
         assert len(records) == 1
         assert analyze_called is False
 
-    def test_cached_day_label_is_filled_only_when_empty(self, monkeypatch, tmp_path: Path):
+    def test_cached_day_label_is_refreshed_every_run(self, monkeypatch, tmp_path: Path):
         cfg = _cfg(tmp_path)
         _add_original(cfg, "GL010695.mp4")
         (cfg.compressed_dir / "001_GL010695.mp4").write_bytes(b"video")
@@ -645,7 +704,7 @@ class TestRunAnalyzeAll:
 
         run_analyze_all(cfg)
         stamped = json.loads(existing_json.read_text(encoding="utf-8"))
-        assert stamped["day_label"] == "custom-day"
+        assert stamped["day_label"] == "day1"
         assert stamped["_lineage"] == existing_data["_lineage"]
         assert stamped["_lineage_components"] == existing_data["_lineage_components"]
 
@@ -1083,6 +1142,43 @@ class TestRunAnalyzeAll:
             run_analyze_all(cfg, overwrite=True, strict=True)
 
         assert existing.exists()
+
+    def test_title_change_keeps_user_edited_voiceover(self, monkeypatch, tmp_path: Path):
+        """R-08: a renamed analysis must carry its user-edited voiceover along."""
+        from clio.tasks.plan import _read_voiceover as read_plan_voiceover
+
+        cfg = _cfg(tmp_path)
+        _add_original(cfg, "GL010695.mp4")
+        comp = cfg.compressed_dir / "001_GL010695.mp4"
+        comp.write_bytes(b"\x00" * 100)
+        cfg.scripts_dir = tmp_path / "output" / "scripts"
+        cfg.scripts_dir.mkdir(parents=True, exist_ok=True)
+        cfg.texts_dir.joinpath("001_Old.json").write_text(
+            json.dumps({"title": "Old", "source_file": "GL010695.mp4", **_cache_fields(cfg, comp)}),
+            encoding="utf-8",
+        )
+        voiceover = {
+            "voiceover": "user keeps this line",
+            "_user_edited": True,
+        }
+        (cfg.scripts_dir / "001_Old_voiceover.json").write_text(json.dumps(voiceover), encoding="utf-8")
+
+        _common_mocks(monkeypatch)
+        monkeypatch.setattr("clio.tasks.analyze.get_duration_sec", lambda *a: 60.0)
+        monkeypatch.setattr(
+            "clio.tasks.analyze.analyze_video",
+            lambda *a, **kw: {"title": "New", "summary": "new", "location": "X"},
+        )
+
+        run_analyze_all(cfg, overwrite=True)
+
+        new_json = cfg.texts_dir / "001_New.json"
+        assert new_json.is_file()
+        assert json.loads((cfg.scripts_dir / "001_New_voiceover.json").read_text(encoding="utf-8"))["voiceover"] == (
+            "user keeps this line"
+        )
+        assert read_plan_voiceover(cfg, new_json) == "user keeps this line"
+        assert list(cfg.scripts_dir.glob("001_Old_voiceover.json.bak.*"))
 
     def test_multi_window_merges_and_writes_one_json(self, monkeypatch, tmp_path: Path):
         cfg = _cfg(tmp_path)

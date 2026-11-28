@@ -31,6 +31,18 @@ from clio.vmeta import VMETA_EXT, SegmentEntry, VideoIndex, VideoMeta
 _PROBE_FAILURES = (OSError, subprocess.SubprocessError, TypeError, ValueError)
 
 
+class CompressResult(list[ClipRecord]):
+    """Successful compression records plus per-file failures (R-09)."""
+
+    def __init__(self, records: list[ClipRecord] | None = None, *, failures: list[str] | None = None) -> None:
+        super().__init__(records or [])
+        self.failures: list[str] = list(failures or [])
+        # Mirrors AnalyzeResult so strict pipeline runs still report incomplete
+        # work even though one bad source no longer aborts the whole batch.
+        self.failed = len(self.failures)
+        self.failure_details = "; ".join(self.failures[:5])
+
+
 def _safe_duration(path: Path, ffprobe: str) -> float:
     try:
         return get_duration_sec(path, ffprobe)
@@ -181,6 +193,28 @@ def _prune_stale_siblings(
                 continue
             refreshed.setdefault(key, []).append((idx, path, meta))
     existing_map.update(refreshed)
+
+
+def _archived_indices_for_source(
+    source: Path,
+    use_idx: int,
+    existing_map: dict[str, list[tuple[int, Path, VideoMeta | None]]],
+) -> list[int]:
+    """Old numeric slots of the same source that a new encode replaces."""
+    resolved = str(source.resolve())
+    archived: set[int] = set()
+    for key in (f"src:{resolved}", f"stem:{source.stem}"):
+        for idx, _path, meta in existing_map.get(key, ()):
+            if idx == use_idx:
+                continue
+            if meta is not None and meta.source_path:
+                try:
+                    if Path(meta.source_path).resolve() != Path(resolved):
+                        continue
+                except OSError:
+                    continue
+            archived.add(idx)
+    return sorted(archived)
 
 
 def _find_existing_slot(
@@ -389,7 +423,7 @@ def _compress_and_record(
             use_out.unlink(missing_ok=True)
         raise
     elapsed = time.monotonic() - t0
-    state.mark(original.stem, "compress", "done")
+    state.mark(original, "compress", "done")
 
     # Always write non-split identity for new compresses.
     src_dur = _safe_duration(original, ffprobe)
@@ -402,6 +436,9 @@ def _compress_and_record(
         compress_settings=_compress_settings_fingerprint(config),
         split_info=None,
     )
+    # Record the superseded slots before pruning their compressed files so
+    # analysis artifacts under those numbers can be filtered from planning.
+    meta.archived_indices = _archived_indices_for_source(source, use_idx, existing_map)
     meta.write(use_out)
 
     _prune_stale_siblings(source, use_out, existing_map, config, force=force_compress)
@@ -434,7 +471,7 @@ def run_compress_all(
     files: list[str] | None = None,
     overwrite: bool = False,
     **kwargs: Any,
-) -> list[ClipRecord]:
+) -> CompressResult:
     resolve_binary(config.paths.ffmpeg, "ffmpeg")  # fail fast if missing
     ffprobe = resolve_binary(config.paths.ffprobe, "ffprobe")
 
@@ -455,61 +492,79 @@ def run_compress_all(
     # Phase 3: assign indices and compress each
     next_idx = _next_index(config.compressed_dir, config.naming.index_width)
     records: list[ClipRecord] = []
+    failures: list[str] = []
     state = ProcessingState(config.paths.output_dir)
     comp_label = t("task.compress.phase_title", {"count": len(items)})
-    with timed(comp_label):
-        completed = 0
-        elapsed_total = 0.0
-        for i, (original, source) in enumerate(items, start=1):
-            label_name = source.name if source == original else f"{original.name} → {source.name}"
-
-            # Reuse existing compressed file if it is fresh and still matches.
-            # Force/rerun mode re-compresses but keeps the existing numeric slot.
-            if not force_compress:
-                use_idx, use_out, _use_meta, reject_reason = _find_reusable(source, existing_map, config, ffprobe)
-                if use_idx is not None and use_out is not None:
-                    if tracker:
-                        tracker.update(
-                            phase="compress",
-                            current=i,
-                            total=len(items),
-                            message=t("task.compress.progress", {"name": source.name}),
+    try:
+        with timed(comp_label):
+            completed = 0
+            elapsed_total = 0.0
+            for i, (original, source) in enumerate(items, start=1):
+                label_name = source.name if source == original else f"{original.name} → {source.name}"
+                try:
+                    # Reuse existing compressed file if it is fresh and still matches.
+                    # Force/rerun mode re-compresses but keeps the existing numeric slot.
+                    if not force_compress:
+                        use_idx, use_out, _use_meta, reject_reason = _find_reusable(
+                            source, existing_map, config, ffprobe
                         )
-                        tracker.log(t("task.compress.skip_log", {"label": label_name, "name": use_out.name}))
-                    state.mark(original.stem, "compress", "skipped")
-                    print(t("task.compress.skip_exists", {"label": label_name, "name": use_out.name}))
-                    records.append(
-                        ClipRecord(index=use_idx, stem=use_out.stem, source_path=original, compressed_path=use_out)
+                        if use_idx is not None and use_out is not None:
+                            if tracker:
+                                tracker.update(
+                                    phase="compress",
+                                    current=i,
+                                    total=len(items),
+                                    message=t("task.compress.progress", {"name": source.name}),
+                                )
+                                tracker.log(t("task.compress.skip_log", {"label": label_name, "name": use_out.name}))
+                            state.mark(original, "compress", "skipped")
+                            print(t("task.compress.skip_exists", {"label": label_name, "name": use_out.name}))
+                            records.append(
+                                ClipRecord(
+                                    index=use_idx, stem=use_out.stem, source_path=original, compressed_path=use_out
+                                )
+                            )
+                            continue
+                    else:
+                        reject_reason = t("task.compress.reject_overwrite")
+
+                    # Leftover *_segNN files do NOT satisfy whole-file compress; continue to create
+                    # a new non-segment compressed file so the project can migrate forward.
+                    record, elapsed = _compress_and_record(
+                        original,
+                        source,
+                        config=config,
+                        ffprobe=ffprobe,
+                        existing_map=existing_map,
+                        unverifiable=unverifiable,
+                        tracker=tracker,
+                        state=state,
+                        cancel_event=cancel_event,
+                        force_compress=force_compress,
+                        reject_reason=reject_reason,
+                        next_idx=next_idx,
+                        completed=completed,
+                        index=i,
+                        total=len(items),
+                        label_name=label_name,
+                        elapsed_total=elapsed_total,
                     )
+                except (InterruptedError, KeyboardInterrupt):
+                    # Cancellation is not a per-file failure: stop the batch but
+                    # still commit indexes for files already completed.
+                    raise
+                except Exception as e:  # noqa: BLE001 - one bad source must not abort the batch (R-09)
+                    detail = f"{source.name}: {e}"
+                    failures.append(detail)
+                    print(f"[compress] failed: {detail}")
+                    if tracker:
+                        tracker.log(f"[compress] failed: {detail}")
+                    state.mark(original, "compress", "error")
                     continue
-            else:
-                reject_reason = t("task.compress.reject_overwrite")
-
-            # Leftover *_segNN files do NOT satisfy whole-file compress; continue to create
-            # a new non-segment compressed file so the project can migrate forward.
-            record, elapsed = _compress_and_record(
-                original,
-                source,
-                config=config,
-                ffprobe=ffprobe,
-                existing_map=existing_map,
-                unverifiable=unverifiable,
-                tracker=tracker,
-                state=state,
-                cancel_event=cancel_event,
-                force_compress=force_compress,
-                reject_reason=reject_reason,
-                next_idx=next_idx,
-                completed=completed,
-                index=i,
-                total=len(items),
-                label_name=label_name,
-                elapsed_total=elapsed_total,
-            )
-            records.append(record)
-            elapsed_total += elapsed
-            completed += 1
-
-    # 写 .vindex（每个原始文件一个，汇总所有分段）
-    _write_vindex(records, config, ffprobe)
-    return records
+                records.append(record)
+                elapsed_total += elapsed
+                completed += 1
+    finally:
+        # 写 .vindex（每个原始文件一个，汇总所有分段）
+        _write_vindex(records, config, ffprobe)
+    return CompressResult(records, failures=failures)

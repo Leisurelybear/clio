@@ -30,6 +30,7 @@ from clio.resources import find_resource
 from clio.schema import add_schema_version
 from clio.tasks._helpers import (
     MediaSelection,
+    _analysis_source_path,
     _matches_selected_artifact,
     _project_selection_stems,
     _selection_from_files,
@@ -214,14 +215,15 @@ def _process_one_script(
 
     data = json.loads(json_file.read_text(encoding="utf-8"))
     data["index"] = data.get("index", json_file.stem[:3])
-    orig_stem = Path(data.get("source_file") or json_file.stem).stem
+    source_path = _analysis_source_path(data, json_file)
+    orig_stem = source_path.stem
     out, md_out = _voiceover_output_paths(json_file, config)
     if not overwrite and config.analyze.skip_existing and out.exists():
         current = _voiceover_lineage_fingerprint(config, data, template, task_prompts, context_override)
         existing = read_reusable_artifact(out, current, allow_legacy=True)
         if isinstance(existing, dict):
             if existing.get("_lineage") == current:
-                state.mark(orig_stem, "voiceover", "skipped")
+                state.mark(source_path, "voiceover", "skipped")
                 if tracker:
                     tracker.next(message=t("task.scripts.skip_next", {"name": json_file.stem}))
                     tracker.log(t("task.scripts.skip_exists_log", {"name": json_file.stem}))
@@ -231,7 +233,7 @@ def _process_one_script(
                 # stamping a fresh marker so only input/prompt changes skip.
                 existing["_lineage"] = current
                 write_json_atomic(out, existing)
-                state.mark(orig_stem, "voiceover", "skipped")
+                state.mark(source_path, "voiceover", "skipped")
                 if tracker:
                     tracker.next(message=t("task.scripts.skip_next", {"name": json_file.stem}))
                     tracker.log(t("task.scripts.skip_exists_log", {"name": json_file.stem}))
@@ -267,7 +269,7 @@ def _process_one_script(
     if cancel_event and cancel_event.is_set():
         return "cancelled"
     if _guard_late_user_edit([out, md_out], artifact_snapshot):
-        state.mark(orig_stem, "voiceover", "skipped")
+        state.mark(source_path, "voiceover", "skipped")
         if tracker:
             tracker.log(t("task.artifact.late_user_edit_preserved", {"items": out.name}))
         return False
@@ -277,7 +279,7 @@ def _process_one_script(
     if protected_overwrite:
         backup_artifacts([out, md_out])
     write_json_atomic(out, script)
-    state.mark(orig_stem, "voiceover", "done")
+    state.mark(source_path, "voiceover", "done")
     if tracker:
         tracker.log(t("task.scripts.done_log", {"name": orig_stem}))
 
