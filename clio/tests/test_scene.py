@@ -12,6 +12,7 @@ from clio.scene import (
     format_scene_timestamp,
     normalize_scene_boundaries,
     parse_scene_timestamps,
+    refine_boundary,
     scene_ranges,
     slice_scene_boundaries,
 )
@@ -101,6 +102,62 @@ def test_detect_scene_boundaries_invokes_ffmpeg_and_parses_output(monkeypatch):
     command = seen["command"]
     assert isinstance(command, list)
     assert "select='gt(scene,0.35)'" in command[command.index("-vf") + 1]
+
+
+class _CommunicatingProcess:
+    def __init__(self, stderr: str, returncode: int = 0) -> None:
+        self._stderr = stderr
+        self.returncode = returncode
+        self.command: list[str] | None = None
+
+    def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+        return "", self._stderr
+
+    def poll(self) -> int:
+        return self.returncode
+
+    def terminate(self) -> None:
+        return None
+
+    def kill(self) -> None:
+        return None
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self.returncode
+
+
+def test_refine_boundary_redetects_exact_cut_inside_window(monkeypatch):
+    # -ss 9.5s: showinfo pts_time is relative to the seek point (0.5s here).
+    process = _CommunicatingProcess("pts_time:0.5\n")
+    seen: dict[str, list[str]] = {}
+
+    def fake_popen(command, **kwargs):
+        seen["command"] = command
+        return process
+
+    monkeypatch.setattr("clio.scene.resolve_binary", lambda configured, fallback: "/ffmpeg")
+    monkeypatch.setattr("clio.scene.popen_subprocess", fake_popen)
+    monkeypatch.setattr("clio.scene.register_process", lambda proc: None)
+    monkeypatch.setattr("clio.scene.unregister_process", lambda proc: None)
+
+    result = refine_boundary("clip.mp4", 10.0, window=0.5, ffmpeg="/ffmpeg")
+
+    assert result == pytest.approx(10.0)
+    command = seen["command"]
+    assert command[command.index("-ss") + 1] == "9.500"
+    assert "fps=" not in command[command.index("-vf") + 1]
+
+
+def test_refine_boundary_degrades_when_no_cut_is_found(monkeypatch):
+    monkeypatch.setattr("clio.scene.resolve_binary", lambda configured, fallback: "/ffmpeg")
+    monkeypatch.setattr(
+        "clio.scene.popen_subprocess",
+        lambda *args, **kwargs: _CommunicatingProcess(""),
+    )
+    monkeypatch.setattr("clio.scene.register_process", lambda proc: None)
+    monkeypatch.setattr("clio.scene.unregister_process", lambda proc: None)
+
+    assert refine_boundary("clip.mp4", 10.0) is None
 
 
 def test_detect_scene_boundaries_degrades_on_ffmpeg_failure(monkeypatch):

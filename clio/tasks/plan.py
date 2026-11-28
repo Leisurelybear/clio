@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from clio.ai.token_usage import FileTokenUsageStore
-from clio.analyze import plan_daily_vlog
+from clio.analyze import plan_daily_vlog, plan_validation_issues
 from clio.artifact_guard import (
     ArtifactOverwriteConfirmationRequired,
     artifact_requires_overwrite_confirmation,
@@ -21,7 +21,7 @@ from clio.artifact_guard import (
     read_reusable_artifact,
 )
 from clio.config import AppConfig
-from clio.cut_snap import snap_plan_ranges
+from clio.cut_snap import _normalize_index, snap_plan_ranges
 from clio.gpmf import load_telemetry_summary
 from clio.i18n import t
 from clio.identity import SEGMENT_SUFFIX_RE, MediaIdentity, legacy_segment_offset_sec, load_identity
@@ -851,9 +851,41 @@ def run_plan_vlog(
             entity_consistency=consistency_report,
             cancel_event=cancel_event,
         )
-    snapped_count = snap_plan_ranges(plan, clips, transcripts_map)
+    sequence = plan.get("sequence")
+    pre_snap_timelines = (
+        [segment.get("use_timeline") for segment in sequence if isinstance(segment, dict)]
+        if isinstance(sequence, list)
+        else []
+    )
+    video_paths: dict[str, str] = {}
+    for clip in clips:
+        if not isinstance(clip, dict):
+            continue
+        video = clip.get("_compressed_path") or clip.get("_original_path")
+        if video:
+            video_paths[_normalize_index(clip.get("index"))] = str(video)
+    snapped_count = snap_plan_ranges(
+        plan,
+        clips,
+        transcripts_map,
+        video_paths=video_paths,
+        ffmpeg=str(getattr(config.paths, "ffmpeg", "") or ""),
+    )
     if snapped_count:
-        print(t("task.plan.snap_summary", {"count": snapped_count}))
+        # Snapping is post-processing: re-check ranges and same-source overlap
+        # against the full clip set, and roll back if it broke either.
+        issues = plan_validation_issues(plan, clips, 0.0)
+        if issues:
+            for segment, original in zip(
+                (item for item in plan.get("sequence", []) if isinstance(item, dict)),
+                pre_snap_timelines,
+                strict=False,
+            ):
+                segment["use_timeline"] = original
+            print(t("task.plan.snap_postcheck_failed", {"errors": "；".join(issues)}))
+            snapped_count = 0
+        else:
+            print(t("task.plan.snap_summary", {"count": snapped_count}))
     return _finalize_plan(
         config,
         plan,

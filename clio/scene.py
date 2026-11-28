@@ -181,6 +181,84 @@ def detect_scene_boundaries(
         unregister_process(process)
 
 
+def refine_boundary(
+    video_path: str | Path,
+    t: float,
+    window: float = 0.5,
+    *,
+    ffmpeg: str = "",
+    threshold: float = SCENE_THRESHOLD,
+    timeout_sec: float = _SCENE_TIMEOUT_SEC,
+) -> float | None:
+    """Re-detect one cut at full frame rate inside +/- ``window`` around ``t``.
+
+    Coarse detection samples at :data:`SCENE_SAMPLE_FPS`, so a reported cut can
+    be up to one sample late. This helper decodes every frame in a short window
+    without the ``fps`` filter and returns the closest exact source timestamp.
+    ``None`` means no precise cut was found and the coarse value should stand.
+    """
+    center = _finite_seconds(t)
+    if center is None or center < 0:
+        return None
+    half_window = max(0.01, float(window))
+    start = max(0.0, center - half_window)
+    end = center + half_window
+    try:
+        binary = resolve_binary(ffmpeg, "ffmpeg") if ffmpeg else resolve_binary("", "ffmpeg")
+    except (OSError, RuntimeError):
+        return None
+    filter_chain = f"select='gt(scene,{max(0.0, min(1.0, float(threshold)))})',showinfo"
+    cmd = [
+        binary,
+        "-hide_banner",
+        "-nostdin",
+        "-nostats",
+        "-ss",
+        f"{start:.3f}",
+        "-i",
+        str(video_path),
+        "-t",
+        f"{end - start:.3f}",
+        "-an",
+        "-vf",
+        filter_chain,
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        process = popen_subprocess(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    register_process(process)
+    try:
+        # showinfo timestamps are relative to the input seek point.
+        _, stderr = process.communicate(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        _terminate_process(process)
+        return None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        _terminate_process(process)
+        return None
+    finally:
+        unregister_process(process)
+    if process.returncode != 0:
+        return None
+    candidates = [
+        start + float(match.group(1))
+        for match in _PTS_TIME_RE.finditer(stderr or "")
+        if start - _EPSILON <= start + float(match.group(1)) <= end + _EPSILON
+    ]
+    if not candidates:
+        return None
+    return min(candidates, key=lambda value: abs(value - center))
+
+
 def slice_scene_boundaries(boundaries: Sequence[float], start_sec: float, end_sec: float) -> list[float]:
     """Convert global boundaries to a window-local list."""
     start = _finite_seconds(start_sec)

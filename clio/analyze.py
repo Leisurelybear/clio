@@ -23,9 +23,10 @@ from clio.ai.structured import (
     WINDOW_SUMMARY_OUTPUT,
 )
 from clio.ai.token_usage import estimate_cost_usd
+from clio.analyze_windows import analysis_window_time_issues
 from clio.config import AppConfig
 from clio.config.models import resolve_model_prices
-from clio.cut import parse_time_range
+from clio.cut import _to_seconds, parse_time_range
 from clio.i18n import t
 from clio.log import format_size, timed
 from clio.plan_input import (
@@ -35,6 +36,7 @@ from clio.plan_input import (
     should_shortlist_plan_clips,
 )
 from clio.plan_pacing import (
+    BROLL_MAX_SEC,
     MAX_REPORTED_SHORT_SEGMENTS,
     MIN_SEGMENT_SEC,
     MIN_TOTAL_DURATION_RATIO,
@@ -769,12 +771,37 @@ def _plan_pacing_issues(result: dict, target_duration_sec: float) -> list[str]:
     return issues
 
 
+PLAN_DURATION_TOLERANCE_MIN_SEC = 10.0
+PLAN_DURATION_TOLERANCE_RATIO = 0.25
+PLAN_SEGMENT_MAX_SEC = 60.0
+
+
+def _plan_duration_tolerance(target_duration_sec: float) -> float:
+    return max(PLAN_DURATION_TOLERANCE_MIN_SEC, target_duration_sec * PLAN_DURATION_TOLERANCE_RATIO)
+
+
+def _consistency_span(raw: Any) -> tuple[float, float] | None:
+    if not isinstance(raw, dict):
+        return None
+    try:
+        start = _to_seconds(str(raw.get("start") or ""))
+        end = _to_seconds(str(raw.get("end") or ""))
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(start) and math.isfinite(end) and 0 <= start < end):
+        return None
+    return start, end
+
+
 def _plan_validation_issues(
     result: dict,
     clips: list[dict],
     target_duration_sec: float,
+    *,
+    entity_consistency: dict | None = None,
+    include_pacing: bool = True,
 ) -> list[str]:
-    sequence = result.get("sequence", [])
+    sequence = [segment for segment in result.get("sequence", []) if isinstance(segment, dict)]
     if not sequence:
         return [t("analyze.plan_issue_empty_sequence")]
 
@@ -813,7 +840,95 @@ def _plan_validation_issues(
                 )
         ranges_by_index[index].append((position, start, end))
 
+    durations = segment_durations(sequence)
+    if include_pacing and target_duration_sec > 0:
+        total = sum(durations)
+        tolerance = _plan_duration_tolerance(target_duration_sec)
+        if abs(total - target_duration_sec) > tolerance:
+            issues.append(
+                t(
+                    "analyze.plan_issue_duration_deviation",
+                    {
+                        "total": f"{total:.1f}",
+                        "target": f"{target_duration_sec:.1f}",
+                        "tolerance": f"{tolerance:.1f}",
+                    },
+                )
+            )
+        segment_floor = min(MIN_SEGMENT_SEC, max(BROLL_MAX_SEC + 1.0, target_duration_sec * 0.1))
+        for position, duration in enumerate(durations, start=1):
+            if position > 1 and BROLL_MAX_SEC < duration < segment_floor:
+                issues.append(
+                    t(
+                        "analyze.plan_issue_short_segment",
+                        {"position": position, "duration": f"{duration:.1f}", "min": f"{segment_floor:.0f}"},
+                    )
+                )
+            if duration > max(PLAN_SEGMENT_MAX_SEC, target_duration_sec * 0.5):
+                issues.append(
+                    t(
+                        "analyze.plan_issue_long_segment",
+                        {"position": position, "duration": f"{duration:.1f}", "max": f"{PLAN_SEGMENT_MAX_SEC:.0f}"},
+                    )
+                )
+
+    if isinstance(entity_consistency, dict):
+        duplicate_groups = entity_consistency.get("duplicate_scenes")
+        if isinstance(duplicate_groups, list):
+            for group in duplicate_groups:
+                if not isinstance(group, dict):
+                    continue
+                name = str(group.get("canonical_name") or "duplicate scene")
+                matched_positions: list[int] = []
+                matched_indexes: set[int | str] = set()
+                for raw_clip in group.get("clips") or []:
+                    if not isinstance(raw_clip, dict):
+                        continue
+                    span = _consistency_span(raw_clip)
+                    if span is None:
+                        continue
+                    index = _plan_index_key(raw_clip.get("index"))
+                    for position, start, end in ranges_by_index.get(index, []):
+                        if max(start, span[0]) < min(end, span[1]) - 0.05:
+                            matched_positions.append(position)
+                            matched_indexes.add(index)
+                            if end - start > (span[1] - span[0]) * 2 + 5:
+                                issues.append(
+                                    t(
+                                        "analyze.plan_issue_consistency_long",
+                                        {"position": position, "name": name},
+                                    )
+                                )
+                if len(matched_indexes) >= 2:
+                    issues.append(
+                        t(
+                            "analyze.plan_issue_duplicate_scene",
+                            {
+                                "name": name,
+                                "positions": ", ".join(str(position) for position in sorted(set(matched_positions))),
+                            },
+                        )
+                    )
+
     return list(dict.fromkeys(issues))
+
+
+def plan_validation_issues(
+    result: dict,
+    clips: list[dict],
+    target_duration_sec: float,
+    *,
+    entity_consistency: dict | None = None,
+    include_pacing: bool = True,
+) -> list[str]:
+    """Public entry point for post-processing checks (e.g. after snapping)."""
+    return _plan_validation_issues(
+        result,
+        clips,
+        target_duration_sec,
+        entity_consistency=entity_consistency,
+        include_pacing=include_pacing,
+    )
 
 
 def _select_transcript_segments(
@@ -1022,15 +1137,34 @@ def _build_plan_transcript_info(
     return info
 
 
+def _segment_score(segment: dict) -> float:
+    value = segment.get("score", 0)
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        score = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return score if math.isfinite(score) else 0.0
+
+
 def _cap_plan_segments(valid: list[dict], limit: int) -> list[dict]:
-    """Keep both story edges when a sequence exceeds its segment budget."""
+    """Keep the story edges and spend any remaining budget on top-scored beats."""
     if limit <= 0 or len(valid) <= limit:
         return valid
-    head_count = (limit + 1) // 2
-    tail_count = limit - head_count
-    head = valid[:head_count]
-    tail = valid[-tail_count:] if tail_count else []
-    return head + tail
+    if limit == 1:
+        return valid[:1]
+    head, tail = valid[0], valid[-1]
+    if limit == 2:
+        return [head, tail]
+    middle = list(enumerate(valid[1:-1], start=1))
+    keep = min(limit - 2, len(middle))
+    ranked = sorted(
+        middle,
+        key=lambda entry: (-_segment_score(entry[1]), entry[0]),
+    )[:keep]
+    chosen = [segment for _, segment in sorted(ranked, key=lambda entry: entry[0])]
+    return [head, *chosen, tail]
 
 
 def _validate_plan_ranges(
@@ -1103,6 +1237,17 @@ def _validate_plan_ranges(
         result["total_estimated_sec"] = round(total, 2)
     result["sequence"] = valid
     return result
+
+
+def validate_plan_ranges(
+    result: dict,
+    clips: list[dict],
+    max_clips: int,
+    target_duration_sec: float,
+    max_segments: int = 0,
+) -> dict:
+    """Public entry point for range validation used after plan post-processing."""
+    return _validate_plan_ranges(result, clips, max_clips, target_duration_sec, max_segments)
 
 
 def _validation_retry_prompt(
@@ -1237,6 +1382,22 @@ def analyze_video(
             **_usage_meta(config, TaskName.VIDEO_ANALYZE),
         )
 
+    window_duration = None
+    if video_start_sec is not None and video_end_sec is not None:
+        try:
+            candidate_duration = float(video_end_sec) - float(video_start_sec)
+        except (TypeError, ValueError):
+            candidate_duration = 0.0
+        if math.isfinite(candidate_duration) and candidate_duration > 0:
+            window_duration = candidate_duration
+
+    def validate_window_analysis(data: dict, source: str, *, issues: list[str] | None = None) -> dict:
+        normalized = _validate_analysis(data, source, issues=issues)
+        if window_duration is not None:
+            for issue in analysis_window_time_issues(normalized, window_duration):
+                _record_validation_issue(issues, issue)
+        return normalized
+
     with provider_use(provider, acquire=lambda: get_video_provider(config, TaskName.VIDEO_ANALYZE)[0]) as provider:
         text = call_analyze(prompt)
         # Check cancel_event after AI call but before validation
@@ -1246,7 +1407,7 @@ def analyze_video(
             text,
             video_path,
             prompt=prompt,
-            validate=_validate_analysis,
+            validate=validate_window_analysis,
             retry=call_analyze,
             analysis=True,
         )
@@ -1655,9 +1816,18 @@ def _validate_plan_candidate(
     target_duration_sec: float,
     max_clips: int,
     max_segments: int,
+    entity_consistency: dict | None = None,
 ) -> tuple[dict, list[str]]:
     result = _filter_plan_indices(_validate_plan(candidate, day_label), selected_clips)
-    issues = _plan_validation_issues(result, selected_validation_clips, target_duration_sec)
+    issues = _plan_validation_issues(
+        result,
+        selected_validation_clips,
+        target_duration_sec,
+        entity_consistency=entity_consistency,
+        # Duration/pacing problems stay advisory here so the pacing repair
+        # pass can run; plan_validation_issues() reports them when asked.
+        include_pacing=False,
+    )
     if not issues:
         result = _validate_plan_ranges(
             result,
@@ -1666,7 +1836,13 @@ def _validate_plan_candidate(
             target_duration_sec,
             max_segments,
         )
-        issues = _plan_validation_issues(result, selected_validation_clips, target_duration_sec)
+        issues = _plan_validation_issues(
+            result,
+            selected_validation_clips,
+            target_duration_sec,
+            entity_consistency=entity_consistency,
+            include_pacing=False,
+        )
     return result, issues
 
 
@@ -1791,6 +1967,7 @@ def plan_daily_vlog(
             target_duration_sec=target_duration_sec,
             max_clips=max_clips,
             max_segments=max_segments,
+            entity_consistency=entity_consistency,
         )
         if problems or not repaired.get("sequence"):
             return None
@@ -1937,6 +2114,7 @@ def plan_daily_vlog(
             target_duration_sec=target_duration_sec,
             max_clips=max_clips,
             max_segments=max_segments,
+            entity_consistency=entity_consistency,
         )
         review_issues = [*draft_issues, *_plan_pacing_issues(draft, target_duration_sec)]
 
@@ -1965,6 +2143,7 @@ def plan_daily_vlog(
                 target_duration_sec=target_duration_sec,
                 max_clips=max_clips,
                 max_segments=max_segments,
+                entity_consistency=entity_consistency,
             )
             if not issues:
                 valid_plan = result

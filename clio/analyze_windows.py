@@ -153,7 +153,62 @@ def slice_transcript_context(transcript_context: str, start_sec: float, end_sec:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
-def shift_analysis_times(analysis: dict, offset_sec: float) -> dict:
+WINDOW_TIME_TOLERANCE_SEC = 0.05
+
+
+def analysis_window_time_issues(analysis: dict, window_duration_sec: float) -> list[str]:
+    """Report timestamps that are not local to the analysis window.
+
+    Models must return times relative to the window start: >= 0, <= the window
+    duration, with ``start <= end``. Catching reversed or absolute times here
+    prevents the window offset from being applied twice.
+    """
+    duration = float(window_duration_sec)
+    if not isfinite(duration) or duration <= 0:
+        return []
+    issues: list[str] = []
+
+    def check_time(path: str, value: Any) -> None:
+        seconds = _parse_ts(value)
+        if seconds is None or not isfinite(seconds):
+            return
+        if seconds < -WINDOW_TIME_TOLERANCE_SEC or seconds > duration + WINDOW_TIME_TOLERANCE_SEC:
+            issues.append(f"{path}={seconds:.2f}s outside window [0, {duration:.2f}]")
+
+    def visit(obj: Any, path: str) -> None:
+        if isinstance(obj, dict):
+            start = _parse_ts(obj.get("start"))
+            end = _parse_ts(obj.get("end"))
+            if start is not None and end is not None and start > end + WINDOW_TIME_TOLERANCE_SEC:
+                issues.append(f"{path}: start {start:.2f}s > end {end:.2f}s")
+            for key, value in obj.items():
+                if key in ("start", "end") or key in _TIME_KEYS:
+                    check_time(f"{path}.{key}", value)
+                else:
+                    visit(value, f"{path}.{key}" if path else key)
+        elif isinstance(obj, list):
+            for index, item in enumerate(obj):
+                visit(item, f"{path}[{index}]")
+
+    visit(analysis, "analysis")
+    return list(dict.fromkeys(issues))
+
+
+def shift_analysis_times(
+    analysis: dict,
+    offset_sec: float,
+    *,
+    window_duration_sec: float | None = None,
+) -> dict:
+    """Shift window-local timestamps into source time.
+
+    When ``window_duration_sec`` is supplied, validate before shifting so bad
+    model output fails fast instead of silently producing double offsets.
+    """
+    if window_duration_sec is not None:
+        issues = analysis_window_time_issues(analysis, window_duration_sec)
+        if issues:
+            raise ValueError("; ".join(issues))
     data = copy.deepcopy(analysis)
     if not offset_sec:
         return data
