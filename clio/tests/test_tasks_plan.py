@@ -165,7 +165,8 @@ def test_planner_uses_projection_while_validation_keeps_full_clips(cfg: AppConfi
     full = captured["full_clips"]
     assert isinstance(projected, list)
     assert isinstance(full, list)
-    assert len(projected[0]["timeline"]) == 2
+    # The configured value is a floor; five one-minute rows scale to five rows.
+    assert len(projected[0]["timeline"]) == 5
     assert len(full[0]["timeline"]) == 5
     assert "_original_path" not in projected[0]
     assert "_compressed_path" not in projected[0]
@@ -179,6 +180,42 @@ def test_planner_uses_projection_while_validation_keeps_full_clips(cfg: AppConfi
         {"index": "001", "source_stem": "A", "match_stem": "A", "segment_offset_sec": 0.0}
     ]
     assert "注入规划" in capsys.readouterr().out
+
+
+def test_transition_review_runs_after_snap_and_reaches_final_plan(cfg: AppConfig) -> None:
+    from clio.tasks.plan import run_plan_vlog
+
+    _write_text(cfg, "001_A.json", "A", 1)
+    cfg.plan.visual_transition_review = True
+    order: list[str] = []
+
+    def _fake_plan(clips, config, day_label="day1", **kwargs):
+        order.append("plan")
+        return _fake_plan_payload(clips)
+
+    def _fake_snap(plan, clips, transcripts, **kwargs):
+        order.append("snap")
+        return 0
+
+    def _fake_review(plan, config, clips, **kwargs):
+        order.append("review")
+        adjusted = json.loads(json.dumps(plan))
+        adjusted["sequence"][0]["use_timeline"] = "00:00.4-00:10.2"
+        return adjusted
+
+    with (
+        patch("clio.tasks.plan.plan_daily_vlog", side_effect=_fake_plan),
+        patch("clio.tasks.plan.snap_plan_ranges", side_effect=_fake_snap),
+        patch("clio.tasks.plan.review_plan_transitions", side_effect=_fake_review),
+    ):
+        result = run_plan_vlog(cfg, day_label="day1", overwrite=True)
+
+    assert order == ["plan", "snap", "review"]
+    assert result is not None
+    assert result["sequence"][0]["use_timeline"] == "00:00.4-00:10.2"
+    written = json.loads((cfg.plans_dir / "day1_plan.json").read_text(encoding="utf-8"))
+    assert written["sequence"][0]["use_timeline"] == "00:00.4-00:10.2"
+    assert written["total_estimated_sec"] == 9.8
 
 
 def test_run_plan_forwards_cancel_event(cfg: AppConfig) -> None:

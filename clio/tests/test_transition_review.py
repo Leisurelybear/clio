@@ -395,6 +395,32 @@ def test_apply_review_rejects_incomplete_or_invalid_results(
     assert _apply_review(plan, json.dumps(payload), {2, 3}) == plan
 
 
+def test_review_writes_bounded_start_end_adjustments_into_segments() -> None:
+    plan = _plan()
+    payload = {
+        "items": [
+            {"position": 2, "transition": "match_action", "start": 20.2, "end": 29.6},
+            {"position": 3, "transition": "hard_cut", "end": 50.3},
+        ]
+    }
+
+    reviewed = _apply_review(plan, json.dumps(payload), {2, 3})
+
+    assert reviewed["sequence"][1]["use_timeline"] == "00:20.2-00:29.6"
+    assert reviewed["sequence"][2]["use_timeline"] == "00:40-00:50.3"
+    assert reviewed["sequence"][1]["transition"] == "match_action"
+    assert plan["sequence"][1]["use_timeline"] == "00:20-00:30"
+
+
+def test_review_rejects_out_of_range_or_too_short_adjustments() -> None:
+    plan = _plan()
+    too_far = {"items": [{"position": 2, "transition": "hard_cut", "start": 19.0, "end": 30}]}
+    too_short = {"items": [{"position": 2, "transition": "hard_cut", "start": 29.9, "end": 30}]}
+
+    assert _apply_review(plan, json.dumps(too_far), {2, 3}) == plan
+    assert _apply_review(plan, json.dumps(too_short), {2, 3}) == plan
+
+
 def test_transition_review_schema_is_strict() -> None:
     assert (
         TransitionReview.model_validate({"items": [{"position": 2, "transition": "match_action"}]}).items[0].transition

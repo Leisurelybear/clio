@@ -310,16 +310,18 @@ class TestPlanLineageFingerprint:
         assert _plan_lineage_fingerprint(loaded_config, clips) != base
 
     def test_ignores_timeline_rows_outside_projection(self, loaded_config: AppConfig) -> None:
-        loaded_config.plan.max_timeline_rows_per_clip = 2
+        loaded_config.plan.max_timeline_rows_per_clip = 8
         rows = [
-            {"start": "00:00", "end": "00:10", "description": "first"},
-            {"start": "00:10", "end": "00:20", "description": "omitted"},
-            {"start": "00:20", "end": "00:30", "description": "also omitted"},
-            {"start": "00:30", "end": "00:40", "description": "last"},
+            {
+                "start": f"{index * 10 // 60:02d}:{index * 10 % 60:02d}",
+                "end": f"{(index + 1) * 10 // 60:02d}:{(index + 1) * 10 % 60:02d}",
+                "description": f"row-{index}",
+            }
+            for index in range(60)
         ]
         first = [{"index": "001", "source_stem": "A", "title": "A", "timeline": rows}]
         changed_rows = [dict(row) for row in rows]
-        changed_rows[1]["description"] = "changed but omitted"
+        changed_rows[3]["description"] = "changed but omitted"
         second = [{**first[0], "timeline": changed_rows}]
 
         assert _plan_lineage_fingerprint(loaded_config, first) == _plan_lineage_fingerprint(loaded_config, second)
@@ -1102,7 +1104,6 @@ def test_plan_requests_pacing_repair_when_cut_is_too_short():
         patch("clio.analyze._wrap_with_context", side_effect=lambda text, *a, **k: text),
         patch("clio.analyze._call_ai", call_ai),
         patch("clio.analyze.extract_json", side_effect=lambda _text: next(payloads)),
-        patch("clio.analyze.review_plan_transitions", side_effect=lambda plan, *a, **k: plan),
     ):
         result = plan_daily_vlog([_pacing_clip()], _pacing_config(), "day1")
 
@@ -1126,7 +1127,6 @@ def test_plan_keeps_valid_plan_when_pacing_repair_fails():
         patch("clio.analyze._wrap_with_context", side_effect=lambda text, *a, **k: text),
         patch("clio.analyze._call_ai", call_ai),
         patch("clio.analyze.extract_json", side_effect=lambda _text: next(payloads)),
-        patch("clio.analyze.review_plan_transitions", side_effect=lambda plan, *a, **k: plan),
     ):
         result = plan_daily_vlog([_pacing_clip()], _pacing_config(), "day1")
 
@@ -1165,7 +1165,6 @@ def test_plan_rejects_worse_pacing_repair():
         patch("clio.analyze._wrap_with_context", side_effect=lambda text, *a, **k: text),
         patch("clio.analyze._call_ai", call_ai),
         patch("clio.analyze.extract_json", side_effect=lambda _text: next(payloads)),
-        patch("clio.analyze.review_plan_transitions", side_effect=lambda plan, *a, **k: plan),
     ):
         result = plan_daily_vlog([_pacing_clip()], _pacing_config(), "day1")
 

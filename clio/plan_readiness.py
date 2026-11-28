@@ -30,6 +30,13 @@ from clio.tasks._helpers import (
 from clio.utils import format_index, get_duration_sec, resolve_binary
 from clio.vmeta import VideoMeta
 
+# A cut shorter than half a second is a frame glitch, not an intentional beat.
+MIN_CUT_SEGMENT_SEC = 0.5
+# Overlap reaching this share of the shorter range is a real double-cut.
+MAX_OVERLAP_RATIO = 0.10
+# Endpoints this close to a speech boundary are treated as intentional.
+_SPEECH_EDGE_TOLERANCE_SEC = 0.15
+
 
 @dataclass
 class ReadinessResult:
@@ -227,6 +234,45 @@ def collect_project_analysis_timelines(cfg: Any) -> dict[str, list[tuple[float, 
     return {key: _merge_timeline_intervals(intervals) for key, intervals in collected.items()}
 
 
+def collect_project_speech_intervals(cfg: Any) -> dict[str, list[tuple[float, float]]]:
+    """Return speech spans keyed by normalized media index from transcript files."""
+    transcripts = getattr(cfg, "transcripts_dir", None)
+    if not isinstance(transcripts, Path) or not transcripts.is_dir():
+        return {}
+    collected: dict[str, list[tuple[float, float]]] = {}
+    try:
+        candidates = sorted(transcripts.glob("*_transcript.json"))
+    except OSError:
+        return {}
+    for path in candidates:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        raw_index = data.get("index")
+        if raw_index is None:
+            identity = load_identity(data)
+            raw_index = identity.index if identity is not None else path.name.split("_transcript", 1)[0]
+        if raw_index is None or not str(raw_index).strip():
+            continue
+        key = _normalized_media_key(str(raw_index))
+        segments = data.get("segments")
+        if not isinstance(segments, list):
+            segments = data.get("transcript_segments")
+        if not isinstance(segments, list):
+            continue
+        for entry in segments:
+            if not isinstance(entry, dict):
+                continue
+            start = _timestamp_seconds(entry.get("start"))
+            end = _timestamp_seconds(entry.get("end"))
+            if start is not None and end is not None and end > start:
+                collected.setdefault(key, []).append((start, end))
+    return {key: _merge_timeline_intervals(spans) for key, spans in collected.items()}
+
+
 def _expand_index_set(values: Iterable[Any] | None, index_width: int) -> set[str]:
     expanded: set[str] = set()
     if values:
@@ -253,7 +299,10 @@ def _append_duration_window_warnings(
                 ),
             )
         )
-    if tes > 1800:
+    long_limit = 1800.0
+    if target_duration_sec is not None and target_duration_sec > 0:
+        long_limit = max(long_limit, target_duration_sec * 1.5)
+    if tes > long_limit:
         result.warnings.append(
             PlanIssue(
                 level="warning", code="duration_long", message=t("plan.readiness.duration_long", {"seconds": tes})
@@ -398,7 +447,8 @@ def _append_analysis_warnings(
             ),
         )
     gap = _largest_timeline_gap(intervals)
-    if gap > 60:
+    gap_limit = max(60.0, (duration or 0.0) * 0.25)
+    if gap > gap_limit:
         _append_source_warning(
             result,
             reported,
@@ -436,19 +486,56 @@ def _append_overlap_warnings(
     end: float,
 ) -> None:
     for previous_position, previous_start, previous_end in ranges.get(media_key, []):
-        if start < previous_end - 0.05 and end > previous_start + 0.05:
-            result.warnings.append(
-                PlanIssue(
-                    level="warning",
-                    code="timeline_overlap",
-                    message=t(
-                        "plan.readiness.timeline_overlap",
-                        {"index": position, "previous": previous_position + 1, "media": idx},
-                    ),
-                    segment_index=position - 1,
-                )
-            )
+        overlap = min(end, previous_end) - max(start, previous_start)
+        if overlap <= 0.05:
+            continue
+        shorter = min(end - start, previous_end - previous_start)
+        ratio = overlap / shorter if shorter > 0 else 0.0
+        # Small overlaps used to be warnings only, so export happily produced
+        # duplicated frames. Ten percent of either cut is already visible.
+        level = "error" if ratio + 1e-9 >= MAX_OVERLAP_RATIO else "warning"
+        issue = PlanIssue(
+            level=level,
+            code="timeline_overlap",
+            message=t(
+                "plan.readiness.timeline_overlap",
+                {"index": position, "previous": previous_position + 1, "media": idx},
+            ),
+            segment_index=position - 1,
+        )
+        (result.errors if level == "error" else result.warnings).append(issue)
     ranges.setdefault(media_key, []).append((position - 1, start, end))
+
+
+def _endpoint_in_speech(intervals: list[tuple[float, float]], point: float) -> bool:
+    """Whether a cut endpoint lands inside speech rather than at its boundary."""
+    return any(
+        start + _SPEECH_EDGE_TOLERANCE_SEC < point < end - _SPEECH_EDGE_TOLERANCE_SEC
+        for start, end in intervals
+        if end - start > 2 * _SPEECH_EDGE_TOLERANCE_SEC
+    )
+
+
+def _append_speech_warnings(
+    result: ReadinessResult,
+    *,
+    position: int,
+    media_key: str,
+    intervals: list[tuple[float, float]] | None,
+    start: float,
+    end: float,
+) -> None:
+    if not intervals:
+        return
+    if _endpoint_in_speech(intervals, start) or _endpoint_in_speech(intervals, end):
+        result.warnings.append(
+            PlanIssue(
+                level="warning",
+                code="speech_interior_endpoint",
+                message=t("plan.readiness.speech_interior_endpoint", {"index": position, "media": media_key}),
+                segment_index=position - 1,
+            )
+        )
 
 
 def _append_text_warnings(result: ReadinessResult, position: int, seg: Any, *, quality_checks: bool) -> None:
@@ -514,6 +601,7 @@ def check_plan_export_readiness(
     offline_indices: set[str] | None = None,
     media_durations: Mapping[str, float] | None = None,
     analysis_timelines: Mapping[str, list[tuple[float, float]]] | None = None,
+    speech_intervals: Mapping[str, list[tuple[float, float]]] | None = None,
     source: str = "compressed",
     index_width: int = 3,
     target_duration_sec: float | None = None,
@@ -542,6 +630,11 @@ def check_plan_export_readiness(
     analysis_by_key = (
         {_normalized_media_key(key): intervals for key, intervals in analysis_timelines.items()}
         if analysis_timelines is not None
+        else {}
+    )
+    speech_by_key = (
+        {_normalized_media_key(key): intervals for key, intervals in speech_intervals.items()}
+        if speech_intervals is not None
         else {}
     )
     reported_source_warnings: set[tuple[str, str]] = set()
@@ -584,6 +677,18 @@ def check_plan_export_readiness(
             else:
                 selected_seconds += max(0.0, end - start)
                 valid_selected_ranges += 1
+                if end - start < MIN_CUT_SEGMENT_SEC:
+                    result.errors.append(
+                        PlanIssue(
+                            level="error",
+                            code="segment_too_short",
+                            message=t(
+                                "plan.readiness.segment_too_short",
+                                {"index": position, "seconds": f"{end - start:.2f}"},
+                            ),
+                            segment_index=i,
+                        )
+                    )
                 duration = _duration_for_index(media_durations, idx, index_width=index_width)
                 if duration is not None and end > duration + 0.05:
                     result.errors.append(
@@ -617,6 +722,14 @@ def check_plan_export_readiness(
                     media_key,
                     position=position,
                     idx=idx,
+                    start=start,
+                    end=end,
+                )
+                _append_speech_warnings(
+                    result,
+                    position=position,
+                    media_key=media_key,
+                    intervals=speech_by_key.get(media_key),
                     start=start,
                     end=end,
                 )

@@ -579,6 +579,7 @@ def _run_cut_command(args: argparse.Namespace, config) -> int:
         collect_project_analysis_timelines,
         collect_project_indices,
         collect_project_media_durations,
+        collect_project_speech_intervals,
         readiness_block_payload,
     )
     from clio.tasks.reindex import auto_reindex_if_needed
@@ -596,6 +597,7 @@ def _run_cut_command(args: argparse.Namespace, config) -> int:
         offline_indices=offline,
         media_durations=collect_project_media_durations(config),
         analysis_timelines=collect_project_analysis_timelines(config),
+        speech_intervals=collect_project_speech_intervals(config),
         source=args.source,
         target_duration_sec=float(getattr(config.plan, "target_duration_sec", 0) or 0),
     )
@@ -623,6 +625,7 @@ def _run_export_command(args: argparse.Namespace, config) -> int:
         collect_project_analysis_timelines,
         collect_project_indices,
         collect_project_media_durations,
+        collect_project_speech_intervals,
         readiness_block_payload,
     )
 
@@ -638,6 +641,7 @@ def _run_export_command(args: argparse.Namespace, config) -> int:
         offline_indices=offline,
         media_durations=collect_project_media_durations(config),
         analysis_timelines=collect_project_analysis_timelines(config),
+        speech_intervals=collect_project_speech_intervals(config),
         source="original",
         target_duration_sec=float(getattr(config.plan, "target_duration_sec", 0) or 0),
     )

@@ -11,15 +11,18 @@ from pathlib import Path
 from typing import Any
 
 from clio.i18n import t
+from clio.prompts import ANALYZE_PROMPT
 from clio.utils import write_text_atomic
 
 MANIFEST_SCHEMA_VERSION = 1
 REFERENCE_SCHEMA_VERSION = 1
 REPORT_SCHEMA_VERSION = 1
 METRIC_WEIGHTS: dict[str, float] = {
-    "coverage": 0.20,
-    "density": 0.15,
-    "facts": 0.25,
+    "coverage": 0.15,
+    "density": 0.10,
+    # Grounded facts carry the most weight: broad, generic descriptions used
+    # to earn near-perfect scores without naming anything actually on screen.
+    "facts": 0.35,
     "key_moments": 0.25,
     "structure": 0.15,
 }
@@ -264,7 +267,12 @@ def _validated_facts(raw: Any) -> list[dict[str, Any]]:
             raise ValueError(t("evaluation.error.fact_aliases", {"fact_id": fact_id}))
         if any(fact["id"] == fact_id for fact in facts):
             raise ValueError(t("evaluation.error.fact_id_duplicate", {"fact_id": fact_id}))
-        facts.append({"id": fact_id, "description": description, "aliases": aliases})
+        fact: dict[str, Any] = {"id": fact_id, "description": description, "aliases": aliases}
+        for key in ("start_sec", "end_sec", "start", "end"):
+            timestamp = _timestamp_seconds(item.get(key))
+            if timestamp is not None:
+                fact[key] = timestamp
+        facts.append(fact)
     return facts
 
 
@@ -301,11 +309,65 @@ def _validated_key_moments(raw: Any) -> list[dict[str, Any]]:
     return moments
 
 
-def _validated_density(raw: Any) -> dict[str, float]:
+_PROMPT_TABLE_NUMBER = re.compile(r"\d+(?:\.\d+)?")
+_GENERIC_FACT_ALIASES = frozenset(
+    {
+        "street",
+        chr(0x8857) + chr(0x9053),
+        chr(0x98CE) + chr(0x666F),
+        "scenery",
+        "sea",
+        chr(0x6D77) + chr(0x8FB9),
+        "sky",
+        chr(0x5929) + chr(0x7A7A),
+    }
+)
+
+
+def _prompt_density_limits(duration_sec: float, prompt_template: str | None = None) -> tuple[float, float]:
+    """Read the timeline row budget of the current analysis prompt.
+
+    The prompt table (25-40 rows in <=5 min, 50-80 in 5-10 min, 75-120 in
+    10-15 min) is the authoritative density requirement. A fixed 5-entries/min
+    evaluation cap contradicted it and penalized prompt-compliant analyses.
+    """
+    minutes = max(duration_sec, 1.0) / 60
+    parsed: list[tuple[float, float, float, float]] = []
+    for line in (prompt_template or ANALYZE_PROMPT).splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if len(cells) != 3:
+            continue
+        duration_numbers = [float(value) for value in _PROMPT_TABLE_NUMBER.findall(cells[0])]
+        row_numbers = [float(value) for value in _PROMPT_TABLE_NUMBER.findall(cells[1])]
+        cap_numbers = [float(value) for value in _PROMPT_TABLE_NUMBER.findall(cells[2])]
+        if not duration_numbers or len(row_numbers) < 2 or not cap_numbers:
+            continue
+        low = duration_numbers[0]
+        high = duration_numbers[-1]
+        if high <= 0:
+            continue
+        parsed.append((low, high, row_numbers[0] / high, cap_numbers[0] / high))
+    if not parsed:
+        return 1.0, 5.0
+    for low, high, min_rate, max_rate in parsed:
+        if low <= minutes <= high:
+            return min_rate, max_rate
+    return parsed[-1][2], parsed[-1][3]
+
+
+def _validated_density(
+    raw: Any,
+    duration_sec: float,
+    prompt_template: str | None = None,
+) -> dict[str, float]:
+    prompt_min, prompt_max = _prompt_density_limits(duration_sec, prompt_template)
     payload = raw if isinstance(raw, dict) else {}
     min_coverage = payload.get("min_coverage_ratio", 0.8)
-    min_entries = payload.get("min_entries_per_min", 1.0)
-    max_entries = payload.get("max_entries_per_min", 5.0)
+    min_entries = payload.get("min_entries_per_min", prompt_min)
+    max_entries = payload.get("max_entries_per_min", prompt_max)
     try:
         coverage = float(min_coverage)
         lower = float(min_entries)
@@ -316,10 +378,14 @@ def _validated_density(raw: Any) -> dict[str, float]:
         raise ValueError(t("evaluation.error.density_invalid"))
     if not math.isfinite(lower) or not math.isfinite(upper) or lower < 0 or upper <= 0 or upper < lower:
         raise ValueError(t("evaluation.error.density_invalid"))
+    # The cap may not sit below the row count the analysis prompt requires;
+    # it also never exceeds the prompt's own maximum rate.
+    upper = min(prompt_max, max(upper, prompt_min))
     return {
         "min_coverage_ratio": coverage,
         "min_entries_per_min": lower,
         "max_entries_per_min": upper,
+        "prompt_cap_per_min": prompt_max,
     }
 
 
@@ -334,7 +400,11 @@ def _validated_required_structure(raw: Any) -> tuple[str, ...]:
     return fields
 
 
-def _validated_reference(reference: dict[str, Any], duration_override: float | None) -> dict[str, Any]:
+def _validated_reference(
+    reference: dict[str, Any],
+    duration_override: float | None,
+    prompt_template: str | None = None,
+) -> dict[str, Any]:
     review_status = str(reference.get("review_status") or "missing").strip().lower()
     if review_status != "reviewed":
         raise ValueError(t("evaluation.error.reference_not_reviewed", {"status": review_status}))
@@ -358,7 +428,7 @@ def _validated_reference(reference: dict[str, Any], duration_override: float | N
         "duration_sec": duration,
         "required_facts": _validated_facts(reference.get("required_facts")),
         "key_moments": key_moments,
-        "density": _validated_density(reference.get("density")),
+        "density": _validated_density(reference.get("density"), duration, prompt_template),
         "required_structure": _validated_required_structure(reference.get("required_structure")),
     }
 
@@ -385,19 +455,92 @@ def _searchable_text(value: Any) -> str:
     return _normalize_text(" ".join(parts))
 
 
-def _score_facts(prediction: dict[str, Any], facts: list[dict[str, Any]]) -> dict[str, Any]:
-    searchable = _searchable_text(prediction)
+def _evidence_segments(prediction: dict[str, Any]) -> list[tuple[float, float, str]]:
+    """Timestamped text windows that can prove a fact was actually observed."""
+    segments: list[tuple[float, float, str]] = []
+    timeline = prediction.get("timeline")
+    if isinstance(timeline, list):
+        for entry in timeline:
+            if not isinstance(entry, dict):
+                continue
+            start = _timestamp_seconds(entry.get("start"))
+            end = _timestamp_seconds(entry.get("end"))
+            text = _searchable_text(entry.get("description") or "")
+            if start is not None and end is not None and end > start and text:
+                segments.append((start, end, text))
+    highlights = prediction.get("highlights")
+    if isinstance(highlights, list):
+        for entry in highlights:
+            if isinstance(entry, str):
+                text, start = _searchable_text(entry), None
+            elif isinstance(entry, dict):
+                text = _searchable_text(entry.get("description") or entry.get("text") or "")
+                start = _timestamp_seconds(entry.get("start"))
+            else:
+                continue
+            if text and start is not None:
+                segments.append((start, start, text))
+    return segments
+
+
+def _segment_proves_fact(
+    segment: tuple[float, float, str], window: tuple[float, float] | None, normalized_alias: str
+) -> bool:
+    start, end, text = segment
+    if normalized_alias not in text:
+        return False
+    if window is None:
+        return True
+    window_start, window_end = window
+    if start == end:
+        return window_start - 0.1 <= start <= window_end + 0.1
+    return min(end, window_end) - max(start, window_start) >= -0.05
+
+
+def _score_facts(
+    prediction: dict[str, Any],
+    facts: list[dict[str, Any]],
+    *,
+    segments: list[tuple[float, float, str]] | None = None,
+) -> dict[str, Any]:
+    """Score facts only when they are grounded in a timestamped segment.
+
+    A generic string anywhere in the JSON (typically a one-word description
+    such as "street") used to earn full credit without describing any actual
+    shot. References may pin a fact to ``start_sec``/``end_sec`` to require a
+    match in that specific segment.
+    """
+    evidence = segments if segments is not None else _evidence_segments(prediction)
     matches: list[dict[str, Any]] = []
     missing: list[str] = []
     for fact in facts:
-        matched_alias = next(
-            (alias for alias in fact["aliases"] if _normalize_text(alias) and _normalize_text(alias) in searchable),
-            None,
-        )
+        window_start = _timestamp_seconds(fact.get("start_sec", fact.get("start")))
+        window_end = _timestamp_seconds(fact.get("end_sec", fact.get("end")))
+        window: tuple[float, float] | None = None
+        if window_start is not None and window_end is not None and window_end > window_start:
+            window = (window_start, window_end)
+        matched_alias: str | None = None
+        matched_segment: tuple[float, float] | None = None
+        for alias in fact["aliases"]:
+            normalized = _normalize_text(alias)
+            if not normalized or len(normalized) < 2:
+                continue
+            if window is None and normalized in _GENERIC_FACT_ALIASES:
+                continue
+            for segment in evidence:
+                if _segment_proves_fact(segment, window, normalized):
+                    matched_alias = alias
+                    matched_segment = (segment[0], segment[1])
+                    break
+            if matched_alias is not None:
+                break
         if matched_alias is None:
             missing.append(str(fact["id"]))
             continue
-        matches.append({"id": fact["id"], "alias": matched_alias})
+        match: dict[str, Any] = {"id": fact["id"], "alias": matched_alias}
+        if matched_segment is not None:
+            match["segment"] = [round(value, 3) for value in matched_segment]
+        matches.append(match)
     total = len(facts)
     score = len(matches) / total * 100 if total else 100.0
     return {"score": score, "matches": matches, "missing": missing, "total": total}
@@ -529,10 +672,12 @@ def score_analysis_prediction(
     *,
     case_id: str,
     duration_sec: float | None = None,
+    prompt_template: str | None = None,
 ) -> dict[str, Any]:
-    validated = _validated_reference(reference, duration_sec)
+    validated = _validated_reference(reference, duration_sec, prompt_template)
     effective_duration = float(validated["duration_sec"])
     intervals, timeline_issues = _prediction_intervals(prediction, effective_duration)
+    evidence = _evidence_segments(prediction)
     metrics = {
         "coverage": _score_coverage(
             intervals,
@@ -540,7 +685,7 @@ def score_analysis_prediction(
             validated["density"]["min_coverage_ratio"],
         ),
         "density": _score_density(intervals, effective_duration, validated["density"]),
-        "facts": _score_facts(prediction, validated["required_facts"]),
+        "facts": _score_facts(prediction, validated["required_facts"], segments=evidence),
         "key_moments": _score_key_moments(intervals, validated["key_moments"]),
         "structure": _score_structure(
             prediction,
@@ -567,6 +712,7 @@ def evaluate_manifest(
     manifest: EvaluationManifest,
     *,
     min_score: float | None = None,
+    prompt_template: str | None = None,
 ) -> dict[str, Any]:
     cases: list[dict[str, Any]] = []
     for case in manifest.cases:
@@ -578,6 +724,7 @@ def evaluate_manifest(
                 reference,
                 case_id=case.case_id,
                 duration_sec=case.duration_sec,
+                prompt_template=prompt_template,
             )
         except ValueError as exc:
             result = {"id": case.case_id, "status": "error", "score": 0.0, "error": str(exc)}
@@ -716,13 +863,14 @@ def run_evaluation(
     predictions_dir: Path | None = None,
     out_dir: Path | None = None,
     min_score: float | None = None,
+    prompt_template: str | None = None,
 ) -> int:
     if min_score is not None and (not math.isfinite(min_score) or not 0 <= min_score <= 100):
         print(t("cli.error", {"detail": t("evaluation.error.min_score_invalid")}))
         return 2
     try:
         manifest = load_evaluation_manifest(manifest_path, predictions_dir=predictions_dir)
-        report = evaluate_manifest(manifest, min_score=min_score)
+        report = evaluate_manifest(manifest, min_score=min_score, prompt_template=prompt_template)
     except ValueError as exc:
         print(t("cli.error", {"detail": exc}))
         return 2

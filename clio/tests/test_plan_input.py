@@ -73,54 +73,67 @@ def test_projection_removes_internal_media_paths() -> None:
 
 
 def test_timeline_rows_are_bounded_sorted_and_keep_endpoints() -> None:
-    rows = [_row(f"{minute:02d}:00", f"{minute:02d}:30", str(minute)) for minute in range(10)]
+    rows = [_row(f"00:{second:02d}", f"00:{second + 1:02d}", str(second)) for second in range(20)]
 
-    projected = build_plan_clips([{"index": "001", "timeline": list(reversed(rows))}], _config(row_limit=4))
+    projected = build_plan_clips([{"index": "001", "timeline": list(reversed(rows))}], _config(row_limit=8))
 
     timeline = projected[0]["timeline"]
     starts = [row["start"] for row in timeline]
-    assert len(timeline) == 4
+    assert len(timeline) == 8
     assert starts == sorted(starts)
     assert starts[0] == "00:00"
-    assert starts[-1] == "09:00"
+    assert starts[-1] == "00:19"
 
 
 def test_key_moment_overlap_is_prioritized_over_raw_score() -> None:
     rows = [
-        _row("00:00", "00:10", "first", score=1),
-        _row("00:10", "00:20", "second", score=1),
-        _row("00:20", "00:30", "third", score=1),
-        _row("00:30", "00:40", "fourth", score=1),
-        _row("00:40", "00:50", "fifth", score=1),
-        _row("00:50", "01:00", "sixth", score=1),
+        _row(
+            f"{index * 10 // 60:02d}:{index * 10 % 60:02d}",
+            f"{(index + 1) * 10 // 60:02d}:{(index + 1) * 10 % 60:02d}",
+            f"row-{index}",
+            score=1,
+        )
+        for index in range(20)
     ]
     clips = [
         {
             "index": "001",
             "timeline": rows,
             "highlights": [],
-            "key_moments": [{**rows[3], "title": "important", "score": 1}],
+            "key_moments": [{**rows[10], "title": "important", "score": 1}],
         }
     ]
 
-    projected = build_plan_clips(clips, _config(row_limit=3))
+    projected = build_plan_clips(clips, _config(row_limit=8))
 
-    assert [row["description"] for row in projected[0]["timeline"]] == ["first", "fourth", "sixth"]
+    descriptions = [row["description"] for row in projected[0]["timeline"]]
+    assert len(descriptions) == 8
+    assert descriptions[0] == "row-0"
+    assert descriptions[-1] == "row-19"
+    assert "row-10" in descriptions  # key-moment row wins a bucket over higher raw scores
 
 
 def test_timeline_score_and_quality_break_middle_ties() -> None:
     rows = [
-        _row("00:00", "00:10", "first", score=1),
-        _row("00:10", "00:20", "second", score=1),
-        _row("00:20", "00:30", "shaky", score=5, quality="shaky"),
-        _row("00:30", "00:40", "clean", score=5, quality="ok"),
-        _row("00:40", "00:50", "fifth", score=1),
-        _row("00:50", "01:00", "sixth", score=1),
+        _row(
+            f"{index * 10 // 60:02d}:{index * 10 % 60:02d}",
+            f"{(index + 1) * 10 // 60:02d}:{(index + 1) * 10 % 60:02d}",
+            f"row-{index}",
+            score=1,
+        )
+        for index in range(20)
     ]
+    rows[10] = _row("01:40", "01:50", "shaky", score=5, quality="shaky")
+    rows[11] = _row("01:50", "02:00", "clean", score=5, quality="ok")
 
-    projected = build_plan_clips([{"index": "001", "timeline": rows}], _config(row_limit=3))
+    projected = build_plan_clips([{"index": "001", "timeline": rows}], _config(row_limit=8))
 
-    assert [row["description"] for row in projected[0]["timeline"]] == ["first", "clean", "sixth"]
+    descriptions = [row["description"] for row in projected[0]["timeline"]]
+    assert len(descriptions) == 8
+    assert descriptions[0] == "row-0"
+    assert descriptions[-1] == "row-19"
+    assert "clean" in descriptions
+    assert "shaky" not in descriptions
 
 
 def test_moments_are_capped_by_score_then_restored_to_time_order() -> None:
@@ -371,3 +384,46 @@ def test_resolve_plan_candidates_accepts_exact_limit_and_trims_index_whitespace(
 
     assert [clip["index"] for clip in selected] == ["001", "003"]
     assert source == "model"
+
+
+def test_row_limit_scales_with_duration_and_fifteen_minutes_yields_many_rows() -> None:
+    rows = [
+        _row(f"{index // 6:02d}:{(index % 6) * 10:02d}", f"{index // 6:02d}:{((index % 6) + 1) * 10:02d}")
+        for index in range(90)
+    ]
+    clip = {"index": "001", "duration_sec": 900, "timeline": rows}
+
+    short = build_plan_clips([{**clip, "duration_sec": 60}], _config(row_limit=8))
+    long = build_plan_clips([clip], _config(row_limit=8))
+
+    assert len(short[0]["timeline"]) == 8
+    assert len(long[0]["timeline"]) == 30
+    assert len(long[0]["timeline"]) > len(short[0]["timeline"]) * 3
+
+
+def test_projection_keeps_full_timeline_visual_fields() -> None:
+    clip = {
+        "index": "001",
+        "timeline": [
+            _row(
+                "00:00",
+                "00:10",
+                "walk",
+                shot_size="wide",
+                camera_direction="forward",
+                first_frame="street corner",
+                last_frame="cafe entrance",
+                energy=4,
+                audio="footsteps",
+            )
+        ],
+    }
+
+    row = build_plan_clips([clip], _config())[0]["timeline"][0]
+
+    assert row["shot_size"] == "wide"
+    assert row["camera_direction"] == "forward"
+    assert row["first_frame"] == "street corner"
+    assert row["last_frame"] == "cafe entrance"
+    assert row["energy"] == 4
+    assert row["audio"] == "footsteps"

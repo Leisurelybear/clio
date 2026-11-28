@@ -105,15 +105,17 @@ def test_coverage_gap_reduces_only_coverage():
 
     assert result["metrics"]["coverage"]["score"] == 50
     assert result["metrics"]["density"]["score"] == 100
-    assert result["metrics"]["facts"]["score"] == 100
+    # Facts must be grounded in a surviving timeline segment.
+    assert result["metrics"]["facts"]["score"] == 50
     assert result["metrics"]["key_moments"]["score"] == 50
-    assert result["score"] == 77.5
+    assert result["score"] == 62.5
 
 
 def test_density_upper_bound_reduces_density_score():
     prediction = _prediction()
+    # 20 entries in one minute exceeds the prompt-derived 12-rows/min cap.
     prediction["timeline"] = [
-        {"start": index * 10, "end": index * 10 + 10, "description": f"Part {index}"} for index in range(6)
+        {"start": index * 3, "end": index * 3 + 3, "description": f"Part {index}"} for index in range(20)
     ]
 
     result = _score(prediction, _reference())
@@ -123,12 +125,78 @@ def test_density_upper_bound_reduces_density_score():
     assert result["score"] < 100
 
 
+def test_density_cap_follows_current_prompt_word_count() -> None:
+    reference = _reference()
+    reference["duration_sec"] = 180
+    reference["density"] = {"min_coverage_ratio": 1.0}
+    prediction = _prediction()
+    prediction["timeline"] = [
+        {"start": index * 12, "end": index * 12 + 12, "description": f"Scene {index}"} for index in range(15)
+    ]
+
+    result = _score(prediction, reference)
+
+    # The prompt asks for 25-40 rows in five minutes (up to 12/min), so nine
+    # rows in three minutes must not be penalized by a fixed 5/min cap.
+    assert result["metrics"]["density"]["score"] == 100
+    assert result["metrics"]["density"]["max_entries_per_min"] == 12.0
+
+
+def test_fact_must_match_a_specific_timestamped_segment() -> None:
+    reference = _reference()
+    reference["required_facts"] = [
+        {
+            "id": "tea",
+            "description": "tea purchase",
+            "aliases": ["tea"],
+            "start_sec": 35,
+            "end_sec": 45,
+        }
+    ]
+    wrong_window = _prediction()
+    wrong_window["timeline"][1] = {
+        "start": "00:00",
+        "end": "00:30",
+        "description": "Buying tea at the market",
+    }
+    right_window = _prediction()
+
+    assert _score(wrong_window, reference)["metrics"]["facts"]["score"] == 0
+    assert _score(right_window, reference)["metrics"]["facts"]["score"] == 100
+
+
+def test_degenerate_street_prediction_scores_much_lower() -> None:
+    reference = _reference()
+    reference["required_facts"] = [
+        {"id": "old-town", "description": "old town walk", "aliases": ["old town"]},
+        {"id": "market", "description": "market visit", "aliases": ["market"]},
+        {"id": "lanterns", "description": "red lanterns", "aliases": ["lanterns"]},
+    ]
+    reference["density"] = {"min_coverage_ratio": 1.0}
+    degenerate = {
+        "title": "street",
+        "summary": "street",
+        "location": "street",
+        "mood": "street",
+        "timeline": [{"start": "00:00", "end": "01:00", "description": "street"}],
+        "highlights": ["street"],
+        "suggested_use": "street",
+        "cover_timestamp": "00:10",
+    }
+
+    good_score = _score(_prediction(), reference)["score"]
+    bad_score = _score(degenerate, reference)["score"]
+
+    assert bad_score < good_score - 30
+    assert _score(degenerate, reference)["metrics"]["facts"]["score"] == 0
+
+
 def test_missing_fact_and_alias_matching():
     prediction = _prediction()
     prediction["summary"] = "We bought tea."
     prediction["timeline"] = [
         {"start": "00:00", "end": "00:30", "description": "First half"},
-        {"start": "00:30", "end": "01:00", "description": "Second half"},
+        {"start": "00:30", "end": "01:00", "description": "Buying tea at the market"},
     ]
     prediction["highlights"] = [{"start": "00:10", "description": "A view"}]
     result = _score(prediction, _reference())
@@ -140,7 +208,7 @@ def test_missing_fact_and_alias_matching():
         {"id": "old-town", "description": "historic center", "aliases": ["old town"]},
     ]
     alias_prediction = _prediction()
-    alias_prediction["summary"] = "A morning in the OLD TOWN."
+    alias_prediction["timeline"][0]["description"] = "A morning in the OLD TOWN."
     alias_result = _score(alias_prediction, alias_reference)
     assert alias_result["metrics"]["facts"]["score"] == 100
     assert alias_result["metrics"]["facts"]["matches"][0]["alias"] == "old town"

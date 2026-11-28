@@ -39,18 +39,56 @@ def _select_video_bitrate(
     remove_audio: bool,
     min_video_kbps: int,
     max_video_kbps: int,
+    upload_max_mb: float = 200.0,
 ) -> int:
     """Return the target video bitrate for a duration-based size budget.
 
     ``target_size_mb`` is a best-effort budget for short clips. Very long clips
     keep a useful analysis bitrate floor, while very short clips are clamped so
-    they do not spend an unbounded bitrate on a tiny file.
+    they do not spend an unbounded bitrate on a tiny file. Independently, the
+    provider's upload cap bounds the bitrate: without it a ~40-minute window
+    still exceeds 200 MB even after analysis windowing.
     """
+    if duration_sec <= 0:
+        raise ValueError(t("compress.duration_unreadable", {"path": ""}))
     target_bits = target_size_mb * 8 * 1024 * 1024
     if not remove_audio:
         target_bits -= int(AUDIO_BITRATE * duration_sec * 1.05)
     budget_bitrate = int(target_bits / duration_sec * 0.95)
-    return min(max(budget_bitrate, min_video_kbps * VIDEO_BITRATE_KILO), max_video_kbps * VIDEO_BITRATE_KILO)
+    result = min(
+        max(budget_bitrate, min_video_kbps * VIDEO_BITRATE_KILO),
+        max_video_kbps * VIDEO_BITRATE_KILO,
+    )
+    upload_cap = int(upload_max_mb * 8 * 1024 * 1024 / duration_sec * 0.95)
+    if not remove_audio:
+        upload_cap -= int(AUDIO_BITRATE * 1.05)
+    if result > upload_cap:
+        if upload_cap < 100_000:
+            raise ValueError(
+                t(
+                    "compress.upload_budget_overflow",
+                    {"limit": f"{upload_max_mb:g}", "minutes": f"{duration_sec / 60:.1f}"},
+                )
+            )
+        result = upload_cap
+    return result
+
+
+def _resolve_upload_max_mb(config: Any) -> float:
+    """Provider upload limit used by the video analyzer (MiB)."""
+    ai = getattr(config, "ai", None)
+    tasks = getattr(ai, "tasks", {}) if ai is not None else {}
+    providers = getattr(ai, "providers", {}) if ai is not None else {}
+    provider_name = getattr(tasks.get("video_analyze"), "provider", "") if isinstance(tasks, dict) else ""
+    provider = providers.get(provider_name) if isinstance(providers, dict) else None
+    if provider is None and isinstance(providers, dict) and providers:
+        provider = next(iter(providers.values()))
+    value = getattr(provider, "video_upload_max_mb", 200) if provider is not None else 200
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 200.0
+    return number if math.isfinite(number) and number > 0 else 200.0
 
 
 def analysis_compress_advice(
@@ -189,13 +227,27 @@ def compress_video(
     else:
         args.extend(["-ac", "1", "-c:a", "aac", "-b:a", f"{AUDIO_BITRATE // 1000}k"])
 
-    if cfg.target_size_mb > 0:
+    upload_max_mb = _resolve_upload_max_mb(config)
+    upload_cap_bps = int(upload_max_mb * 8 * 1024 * 1024 * 0.95)
+    budget_limited = False
+    if cfg.target_size_mb > 0 or int(cfg.min_video_kbps) * VIDEO_BITRATE_KILO * duration > upload_cap_bps:
+        if cfg.target_size_mb <= 0:
+            # CRF mode cannot guarantee the provider upload cap. Long material
+            # switches to the capped budget with an explicit hint.
+            print(
+                t(
+                    "compress.upload_budget_hint",
+                    {"limit": f"{upload_max_mb:g}", "minutes": f"{duration / 60:.1f}"},
+                )
+            )
+            budget_limited = True
         video_bitrate = _select_video_bitrate(
-            target_size_mb=cfg.target_size_mb,
+            target_size_mb=cfg.target_size_mb if cfg.target_size_mb > 0 else upload_max_mb,
             duration_sec=duration,
             remove_audio=cfg.remove_audio,
             min_video_kbps=cfg.min_video_kbps,
             max_video_kbps=cfg.max_video_kbps,
+            upload_max_mb=upload_max_mb,
         )
         video_kbps = video_bitrate / VIDEO_BITRATE_KILO
         args.extend(
@@ -236,7 +288,7 @@ def compress_video(
         raise
     new_size = output_path.stat().st_size
     ratio = (1 - new_size / orig_size) * 100 if orig_size > 0 else 0
-    if cfg.target_size_mb > 0:
+    if cfg.target_size_mb > 0 or budget_limited:
         print(
             t(
                 "compress.size_summary",
@@ -245,7 +297,7 @@ def compress_video(
                     "after": format_size(new_size),
                     "ratio": f"{ratio:.0f}",
                     "bitrate": f"{video_kbps:.0f}",
-                    "budget": f"{cfg.target_size_mb:.1f}",
+                    "budget": f"{upload_max_mb:.1f}" if budget_limited else f"{cfg.target_size_mb:.1f}",
                 },
             )
         )

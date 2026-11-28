@@ -215,6 +215,47 @@ class TestCompressVideo:
         bv_idx = args.index("-b:v")
         assert int(args[bv_idx + 1]) >= 800_000
 
+    def test_forty_minute_source_is_capped_to_upload_budget(self):
+        duration = 40 * 60
+        bitrate = _select_video_bitrate(
+            target_size_mb=1000.0,
+            duration_sec=duration,
+            remove_audio=True,
+            min_video_kbps=800,
+            max_video_kbps=8000,
+        )
+        projected_mb = bitrate * duration / 8 / 1024 / 1024
+
+        assert projected_mb <= 200 * 0.95
+        assert bitrate < 800_000  # the generic analysis floor must yield to the cap
+
+    def test_budget_overflow_surfaces_a_clear_error(self):
+        with pytest.raises(ValueError, match="上传上限"):
+            _select_video_bitrate(
+                target_size_mb=1000.0,
+                duration_sec=30_000,
+                remove_audio=True,
+                min_video_kbps=800,
+                max_video_kbps=8000,
+                upload_max_mb=1,
+            )
+
+    def test_crf_mode_switches_to_capped_bitrate_for_very_long_source(self, monkeypatch, tmp_path: Path, capsys):
+        src = tmp_path / "input.mp4"
+        src.write_bytes(b"\x00" * 100_000)
+        out = tmp_path / "out.mp4"
+        monkeypatch.setattr("clio.compress.resolve_binary", lambda *a: "ffmpeg")
+        monkeypatch.setattr("clio.compress.get_duration_sec", lambda *a: 2400.0)
+        ffmpeg_calls: list[list[str]] = []
+        monkeypatch.setattr("clio.compress.run_ffmpeg", _mock_ffmpeg(ffmpeg_calls))
+
+        compress_video(src, out, _default_config())
+        args = ffmpeg_calls[0]
+        bitrate = int(args[args.index("-b:v") + 1])
+        assert bitrate * 2400 / 8 / 1024 / 1024 <= 200 * 0.95
+        hint = capsys.readouterr().out
+        assert "MB" in hint and ("上限" in hint or "cap" in hint)
+
     def test_long_video_keeps_analysis_bitrate_floor(self, monkeypatch, tmp_path: Path):
         src = tmp_path / "input.mp4"
         src.write_bytes(b"\x00" * 100_000)

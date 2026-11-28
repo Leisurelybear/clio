@@ -113,7 +113,8 @@ class TestCutOne:
         args = mock_run.call_args[0][0]
         assert "-c:v" in args
         assert "libx264" in args
-        assert args[args.index("-preset") + 1] == "fast"
+        assert args[args.index("-preset") + 1] == "medium"
+        assert args[args.index("-crf") + 1] == "18"
         assert args[args.index("-pix_fmt") + 1] == "yuv420p"
 
     def test_cut_one_defaults_to_reencode(self, tmp_path):
@@ -142,3 +143,64 @@ class TestCutOne:
         out = tmp_path / "output.mp4"
         with pytest.raises(ValueError, match="无效裁剪范围"):
             cut_one(src, out, 30, 10, "ffmpeg", reencode=False)
+
+    def test_reencode_sets_aac_192k_and_audio_fade_ramp(self, tmp_path):
+        src = tmp_path / "input.mp4"
+        src.write_text("fake")
+        out = tmp_path / "output.mp4"
+        with mock.patch("clio.cut.run_ffmpeg") as mock_run:
+            cut_one(src, out, 10.0, 30.0, "ffmpeg")
+
+        args = mock_run.call_args[0][0]
+        assert args[args.index("-c:a") + 1] == "aac"
+        assert args[args.index("-b:a") + 1] == "192k"
+        afade = args[args.index("-af") + 1]
+        assert "afade=t=in:st=0:d=0.020" in afade
+        assert "afade=t=out:st=19.980:d=0.020" in afade
+
+    def test_quality_and_fade_are_configurable(self, tmp_path):
+        src = tmp_path / "input.mp4"
+        src.write_text("fake")
+        out = tmp_path / "output.mp4"
+        with mock.patch("clio.cut.run_ffmpeg") as mock_run:
+            cut_one(src, out, 0, 10, "ffmpeg", video_preset="slow", video_crf=16, audio_bitrate_kbps=256, fade_sec=0.05)
+
+        args = mock_run.call_args[0][0]
+        assert args[args.index("-preset") + 1] == "slow"
+        assert args[args.index("-crf") + 1] == "16"
+        assert args[args.index("-b:a") + 1] == "256k"
+        assert "afade=t=out:st=9.950:d=0.050" in args[args.index("-af") + 1]
+
+    def test_eight_bit_hdr_source_is_tone_mapped_to_rec709(self, tmp_path):
+        src = tmp_path / "input.mp4"
+        src.write_text("fake")
+        out = tmp_path / "output.mp4"
+        details = {"color_transfer": "smpte2084", "pix_fmt": "yuv420p"}
+        with (
+            mock.patch("clio.cut.probe_media_details", return_value=details) as probe,
+            mock.patch("clio.cut.run_ffmpeg") as mock_run,
+        ):
+            cut_one(src, out, 0, 10, "ffmpeg", ffprobe="ffprobe")
+
+        probe.assert_called_once_with(src, "ffprobe")
+        args = mock_run.call_args[0][0]
+        vf = args[args.index("-vf") + 1]
+        assert "tonemap=tonemap=hable" in vf
+        assert vf.endswith("format=yuv420p")
+        assert args[args.index("-color_trc") + 1] == "bt709"
+        assert args[args.index("-colorspace") + 1] == "bt709"
+        assert args[args.index("-color_primaries") + 1] == "bt709"
+
+    def test_sdr_source_keeps_no_hdr_tonemap(self, tmp_path):
+        src = tmp_path / "input.mp4"
+        src.write_text("fake")
+        out = tmp_path / "output.mp4"
+        with (
+            mock.patch("clio.cut.probe_media_details", return_value={"color_transfer": "bt709"}),
+            mock.patch("clio.cut.run_ffmpeg") as mock_run,
+        ):
+            cut_one(src, out, 0, 10, "ffmpeg", ffprobe="ffprobe")
+
+        args = mock_run.call_args[0][0]
+        assert "-vf" not in args
+        assert "-color_trc" not in args
