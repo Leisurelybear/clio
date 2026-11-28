@@ -312,12 +312,16 @@ class TestHourlyFileHandlerFailure:
 
 class TestClearDiskLogs:
     def test_removes_log_files(self, tmp_path):
+        from datetime import datetime, timedelta
+
         from clio.log import clear_disk_logs
 
-        (tmp_path / "a.log").write_text("x", encoding="utf-8")
+        previous_hour = (datetime.now() - timedelta(hours=1)).strftime("%Y-%m-%d-%H")
+        old_log = tmp_path / f"{previous_hour}.log"
+        old_log.write_text("x", encoding="utf-8")
         (tmp_path / "keep.txt").write_text("y", encoding="utf-8")
         assert clear_disk_logs(tmp_path) == 1
-        assert not (tmp_path / "a.log").exists()
+        assert not old_log.exists()
         assert (tmp_path / "keep.txt").exists()
 
 

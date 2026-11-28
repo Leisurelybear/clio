@@ -12,6 +12,7 @@ from typing import TextIO
 
 from clio import session_log
 from clio.i18n import t
+from clio.log_history import _valid_log_name
 from clio.privacy import redact_sensitive
 
 _LOGGER_NAME = "clio"
@@ -277,17 +278,46 @@ def teardown_logging() -> None:
 
 
 def clear_disk_logs(logs_dir: Path) -> int:
-    """Delete ``*.log`` files under *logs_dir*. Returns number of files removed."""
+    """Clear hourly logs under *logs_dir*.
+
+    The current hour's file is truncated in place: an open ``_HourlyFileHandler``
+    keeps writing to the same inode, so later lines stay readable on POSIX.
+    Older hourly files are unlinked. Returns the number of files cleared.
+    """
     if not logs_dir.is_dir():
         return 0
-    removed = 0
-    for path in logs_dir.glob("*.log"):
+    current_name = f"{datetime.now().strftime('%Y-%m-%d-%H')}.log"
+    cleared = 0
+    for path in sorted(logs_dir.iterdir()):
+        if path.name != current_name and not _valid_log_name(path.name):
+            continue
         try:
-            path.unlink()
-            removed += 1
+            if path.name == current_name:
+                hour_key = path.name[:-4]
+                handlers = [
+                    h
+                    for h in logging.getLogger(_LOGGER_NAME).handlers
+                    if isinstance(h, _HourlyFileHandler)
+                    and h._current_hour == hour_key
+                    and h._current_file is not None
+                    and getattr(h._current_file, "name", None) is not None
+                    and Path(h._current_file.name).resolve() == path.resolve()
+                ]
+                if handlers:
+                    for handler in handlers:
+                        assert handler._current_file is not None
+                        handler._current_file.seek(0)
+                        handler._current_file.truncate(0)
+                        handler._quota_warned = False
+                else:
+                    with path.open("w", encoding="utf-8"):
+                        pass
+            else:
+                path.unlink()
         except OSError:
             continue
-    return removed
+        cleared += 1
+    return cleared
 
 
 def format_size(num_bytes: float) -> str:

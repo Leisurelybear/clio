@@ -61,6 +61,10 @@ _STEP_FUNCS: dict[str, Callable[..., Any]] = {
 
 PIPELINE_STEPS = tuple(_STEP_FUNCS)
 
+# Sentinel for a step that was intentionally not run (e.g. transcription when
+# transcripts are disabled). It must not be counted as a processed item.
+_SKIPPED = object()
+
 # Single-video reruns support a subset of the main pipeline. Derive their order
 # from the canonical pipeline so adding or reordering a stage cannot leave the
 # rerun path on a stale, parallel sequence.
@@ -132,7 +136,7 @@ def _run_step(
 ) -> Any:
     fn = _STEP_FUNCS[step]
     if step == "transcribe" and not config.plan.use_transcripts:
-        return 0
+        return _SKIPPED
     if step == "plan" and all_days:
         return run_plan_all_days(
             config,
@@ -165,6 +169,9 @@ def _record_step_result(
     *,
     strict: bool,
 ) -> None:
+    if result is _SKIPPED:
+        summary["steps"].append({"name": step, "processed": 0, "failed": 0, "skipped": True})
+        return
     if isinstance(result, int) and not isinstance(result, bool) and result != 0:
         raise RuntimeError(t("pipeline.step_failed", {"label": label, "code": result}))
     processed = len(result) if isinstance(result, list) else int(result is not None)

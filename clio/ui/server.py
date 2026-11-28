@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 from urllib.parse import parse_qs, urlparse
 
+from clio._constants import DESKTOP_FOCUS_HEADER, DESKTOP_FOCUS_MARKER
 from clio.config import AppConfig
 from clio.http_access_log import (
     DEFAULT_ACCESS_LOG_MODE,
@@ -246,16 +247,21 @@ def set_desktop_focus_callback(callback: Callable[[], None] | None) -> None:
 
 
 def handle_post_desktop_focus(handler, qs, obj) -> None:
-    """Handle POST /api/desktop/focus — bring the running desktop window to front."""
+    """Handle POST /api/desktop/focus — bring the running desktop window to front.
+
+    Every response carries a fixed marker header so a second instance can tell
+    a real Clio process apart from an unrelated service on the same port.
+    """
     del qs, obj  # payload intentionally ignored
+    headers = {DESKTOP_FOCUS_HEADER: DESKTOP_FOCUS_MARKER}
     cb = _desktop_focus_callback
     if cb is None:
-        return handler._send_json({"ok": False, "error": "desktop window unavailable"}, 503)
+        return handler._send_json({"ok": False, "error": "desktop window unavailable"}, 503, extra_headers=headers)
     try:
         cb()
     except Exception as e:  # noqa: BLE001 — surface any focus failure to the caller
-        return handler._send_json({"ok": False, "error": str(e)}, 500)
-    return handler._send_json({"ok": True})
+        return handler._send_json({"ok": False, "error": str(e)}, 500, extra_headers=headers)
+    return handler._send_json({"ok": True}, extra_headers=headers)
 
 
 def _setting_int(value: Any, default: int) -> int:

@@ -105,6 +105,8 @@ def _isolate_os_credentials() -> Generator[None, None, None]:
 @pytest.fixture(autouse=True)
 def _clear_session_log() -> None:
     """Clear session log buffer between tests to avoid cross-test pollution."""
+    with session_log._lock:
+        session_log._sequence = 0
     session_log.clear()
 
 

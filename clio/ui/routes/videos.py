@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import threading
+import uuid
 from copy import deepcopy
 from http import HTTPStatus
 from pathlib import Path
@@ -981,16 +983,61 @@ def handle_get_videos_selected(handler: HandlerProtocol, qs: dict[str, Any]) -> 
     handler._send_json({"videos": data})
 
 
+# Case folding is only safe on case-insensitive filesystems. Probe once per
+# directory instead of assuming every platform folds names.
+_CASE_FOLD_PROBE_CACHE: dict[str, bool] = {}
+
+
+def _fs_is_case_insensitive(path: Path) -> bool:
+    """Return True when *path* lives on a case-insensitive filesystem.
+
+    Windows/NTFS always folds case. Elsewhere we create a scratch file and
+    probe it with a differently-cased name, caching the result per resolved
+    ancestor directory (media paths may be offline or not yet created).
+    """
+    if os.name == "nt":
+        return True
+    current = path if path.is_dir() else path.parent
+    for candidate in (current, *current.parents):
+        try:
+            root = str(candidate.resolve())
+        except OSError:
+            continue
+        cached = _CASE_FOLD_PROBE_CACHE.get(root)
+        if cached is not None:
+            return cached
+        if not candidate.is_dir():
+            continue
+        marker = candidate / f".clio-caseprobe-{uuid.uuid4().hex}"
+        folded = candidate / marker.name.upper()
+        if marker.name == folded.name:
+            continue
+        try:
+            marker.write_bytes(b"")
+            try:
+                result = folded.exists()
+            finally:
+                marker.unlink(missing_ok=True)
+        except OSError:
+            result = False
+        _CASE_FOLD_PROBE_CACHE[root] = result
+        return result
+    return False
+
+
 def _video_key(path: Path) -> str:
     """Canonical comparison key for a stored video path.
 
-    Case- and separator-insensitive so the same file added twice (different
-    slash style, letter case, or with ``.``/``..`` segments) is deduplicated.
+    Separator- and dot-segment-insensitive so the same file added twice is
+    deduplicated. Letter case is folded only when the underlying filesystem
+    cannot hold ``a.mp4`` and ``A.mp4`` as distinct files.
     """
     try:
-        return str(path.resolve()).lower()
+        text = str(path.resolve())
     except OSError:
-        return str(path).replace("\\", "/").lower()
+        text = str(path)
+    normalized = text.replace("\\", "/")
+    return normalized.lower() if _fs_is_case_insensitive(path) else normalized
 
 
 def _coerce_video_path(item: Any) -> Path | None:

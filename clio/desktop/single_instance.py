@@ -3,9 +3,10 @@
 
 A JSON lock file (``clio.lock``) in the config dir records the first
 instance's server port. A second instance decides liveness by POSTing the
-focus endpoint: any HTTP response proves the first instance is alive, while a
-connection error means the lock is stale and can be taken over. PID checks are
-deliberately avoided because os.kill(pid, 0) is unreliable on Windows.
+focus endpoint and checking for a fixed Clio marker in the response headers;
+an unrelated service on the same port (or a connection error) means the lock
+is stale and can be taken over. PID checks are deliberately avoided because
+os.kill(pid, 0) is unreliable on Windows.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from clio._constants import DESKTOP_FOCUS_HEADER, DESKTOP_FOCUS_MARKER
 from clio.ai.client import open_loopback
 from clio.instance_probe import probe_web_ui
 
@@ -98,12 +100,24 @@ def remove_lock(config_dir: Path, token: str | None = None) -> bool:
         return False
 
 
+def _has_focus_marker(response: object) -> bool:
+    """Only a Clio focus endpoint sends the agreed handshake header."""
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return False
+    get = getattr(headers, "get", None)
+    if not callable(get):
+        return False
+    return str(get(DESKTOP_FOCUS_HEADER, "")).strip() == DESKTOP_FOCUS_MARKER
+
+
 def focus_first_instance(host: str, port: int, timeout: float = 3.0) -> bool:
     """Ask the first instance to focus its window.
 
-    Returns True when any HTTP response is received (the first instance is
-    alive — including 5xx while its window is still starting up). Returns
-    False only when the server is unreachable (stale lock / connection error).
+    Returns True only for a 200 response carrying Clio's focus marker (a 5xx
+    from the real endpoint also counts while its window is starting up). An
+    unrelated 200 service on the lock port, a connection error or a stale lock
+    all return False.
     """
     try:
         req = urllib.request.Request(
@@ -113,9 +127,9 @@ def focus_first_instance(host: str, port: int, timeout: float = 3.0) -> bool:
             method="POST",
         )
         with open_loopback(req, timeout=timeout) as resp:
-            return resp.status == 200
-    except urllib.error.HTTPError:
-        return True
+            return resp.status == 200 and _has_focus_marker(resp)
+    except urllib.error.HTTPError as exc:
+        return _has_focus_marker(exc)
     except OSError:
         return False
 

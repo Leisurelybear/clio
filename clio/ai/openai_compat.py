@@ -22,6 +22,10 @@ _DEFAULT_BASE_URL = "https://api.openai.com/v1"
 _OLLAMA_BASE_URL = "http://localhost:11434/v1"
 
 
+class _InvalidJSONResponse(httpx.HTTPError):
+    """A 2xx response that did not carry a usable JSON object."""
+
+
 def _post_cancellable(
     client: httpx.Client,
     url: str,
@@ -82,7 +86,8 @@ class OpenAICompatProvider:
         self._rl = make_rate_limiter(cfg.requests_per_minute)
         self._retry_attempts = max(1, cfg.retry_attempts + 1)
         self._max_tokens = cfg.max_tokens
-        self._structured_output_disabled = False
+        # One model rejecting response_format must not disable it for others.
+        self._structured_output_disabled: set[str] = set()
 
     def close(self) -> None:
         self._client.close()
@@ -136,7 +141,7 @@ class OpenAICompatProvider:
             if self._max_tokens and self._max_tokens > 0:
                 payload["max_tokens"] = int(self._max_tokens)
             response_format = None
-            if structured_output is not None and not self._structured_output_disabled:
+            if structured_output is not None and model not in self._structured_output_disabled:
                 response_format = self._response_format(structured_output)
                 payload["response_format"] = response_format
             headers = {"Content-Type": "application/json"}
@@ -151,7 +156,7 @@ class OpenAICompatProvider:
 
             response = post(payload)
             if response_format is not None and self._structured_output_unsupported(response):
-                self._structured_output_disabled = True
+                self._structured_output_disabled.add(model)
                 retry_payload = {key: value for key, value in payload.items() if key != "response_format"}
                 response = post(retry_payload)
             sc = response.status_code
@@ -160,7 +165,12 @@ class OpenAICompatProvider:
             if 400 <= sc < 500:
                 body = response.text[:200]
                 raise ValueError(t("ai.api_error_response", {"url": self._base_url, "status": sc, "body": body}))
-            data = response.json()
+            try:
+                data = response.json()
+            except ValueError as exc:
+                raise _InvalidJSONResponse(f"non-JSON response from {url}") from exc
+            if not isinstance(data, dict):
+                raise _InvalidJSONResponse(f"non-object JSON response from {url}")
             usage_raw = data.get("usage")
             usage = None
             if usage_raw:

@@ -132,7 +132,9 @@ def test_focus_first_instance_http_error_means_alive(monkeypatch):
     first instance is alive; the second instance must exit instead of taking over."""
 
     def _raise_http(*args, **kwargs):
-        raise urllib.error.HTTPError("url", 500, "not ready", Message(), None)
+        headers = Message()
+        headers["X-Clio-Focus"] = "clio-desktop-focus-v1"
+        raise urllib.error.HTTPError("url", 500, "not ready", headers, None)
 
     monkeypatch.setattr("urllib.request.urlopen", _raise_http)
     assert focus_first_instance("127.0.0.1", 9) is True
@@ -141,6 +143,7 @@ def test_focus_first_instance_http_error_means_alive(monkeypatch):
 def test_focus_first_instance_ok_means_alive(monkeypatch):
     class _Resp:
         status = 200
+        headers = {"X-Clio-Focus": "clio-desktop-focus-v1"}
 
         def __enter__(self):
             return self
@@ -157,6 +160,7 @@ def test_focus_first_instance_builds_post_request(monkeypatch):
 
     class _Resp:
         status = 200
+        headers = {"X-Clio-Focus": "clio-desktop-focus-v1"}
 
         def __enter__(self):
             return self

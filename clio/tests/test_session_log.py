@@ -80,7 +80,9 @@ def test_clear_empties_logs():
     write("b")
     assert len(read()["logs"]) == 2
     clear()
-    assert read() == {"logs": [], "total": 0}
+    # The cursor keeps advancing across clear so tabs with an older offset
+    # still receive lines written afterwards.
+    assert read() == {"logs": [], "total": 2}
 
 
 def test_read_returns_copy_not_reference():
