@@ -229,6 +229,23 @@ class TaskStore:
             ).fetchall()
         return [self._row_to_task(row) for row in rows]
 
+    def recoverable_active_tasks(self, *, owner: str, stale_before: str, limit: int = 200) -> builtins.list[TaskRecord]:
+        """Active tasks that may be interrupted by a restarting manager.
+
+        Tasks still reporting a fresh heartbeat from a *different* manager are
+        skipped; unowned, self-owned, or stale-heartbeat tasks are recoverable.
+        """
+        statuses = (TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.CANCELLING)
+        placeholders = ", ".join("?" for _ in statuses)
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""SELECT * FROM tasks WHERE status IN ({placeholders})
+                    AND (owner IS NULL OR owner = ? OR heartbeat IS NULL OR heartbeat < ?)
+                    ORDER BY updated_at DESC, id DESC LIMIT ?""",  # noqa: S608
+                (*[status.value for status in statuses], owner, stale_before, limit),
+            ).fetchall()
+        return [self._row_to_task(row) for row in rows]
+
     def snapshot(self, query: TaskQuery | None = None) -> tuple[builtins.list[TaskRecord], int, int]:
         """Return list, count and event cursor from one SQLite read snapshot."""
         query = query or TaskQuery()
@@ -272,9 +289,9 @@ class TaskStore:
                 UPDATE tasks SET
                     kind = ?, status = ?, title = ?, project_id = ?, project_name = ?, project_path = ?,
                     parent_id = ?, retry_of = ?, visibility = ?, created_at = ?, started_at = ?, finished_at = ?,
-                    heartbeat_at = ?, updated_at = ?, phase = ?, current = ?, total = ?, progress_pct = ?, message = ?,
-                    cancellable = ?, cancel_requested = ?, error_code = ?, error_message = ?, input_data_json = ?,
-                    input_summary_json = ?, result_summary_json = ?
+                    heartbeat_at = ?, owner = ?, heartbeat = ?, updated_at = ?, phase = ?, current = ?, total = ?,
+                    progress_pct = ?, message = ?, cancellable = ?, cancel_requested = ?, error_code = ?,
+                    error_message = ?, input_data_json = ?, input_summary_json = ?, result_summary_json = ?
                 WHERE id = ?
             """
             if expected_status is not None:
@@ -293,14 +310,21 @@ class TaskStore:
         self._notify_change()
         return task, saved_event
 
-    def append_event(self, event: TaskEvent) -> TaskEvent:
+    def append_event(
+        self,
+        event: TaskEvent,
+        *,
+        owner: str | None = None,
+        heartbeat: str | None = None,
+    ) -> TaskEvent:
         try:
             with self._connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 saved = self._insert_event(connection, event)
                 connection.execute(
-                    "UPDATE tasks SET updated_at = ?, heartbeat_at = ? WHERE id = ?",
-                    (event.created_at, event.created_at, event.task_id),
+                    "UPDATE tasks SET updated_at = ?, heartbeat_at = ?, "
+                    "owner = COALESCE(?, owner), heartbeat = COALESCE(?, heartbeat) WHERE id = ?",
+                    (event.created_at, event.created_at, owner, heartbeat, event.task_id),
                 )
                 connection.commit()
         except sqlite3.IntegrityError as e:
@@ -557,14 +581,12 @@ class TaskStore:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             old = connection.execute(
-                f"DELETE FROM tasks WHERE status IN ({placeholders}) AND finished_at < "
-                "? AND NOT EXISTS (SELECT 1 FROM notifications WHERE notifications.task_id = tasks.id)",  # noqa: S608
+                f"DELETE FROM tasks WHERE status IN ({placeholders}) AND finished_at < ?",  # noqa: S608
                 (*terminal_values, cutoff),
             ).rowcount
             excess_rows = connection.execute(
                 f"""
                 SELECT id FROM tasks WHERE status IN ({placeholders})
-                AND NOT EXISTS (SELECT 1 FROM notifications WHERE notifications.task_id = tasks.id)
                 ORDER BY finished_at DESC, id DESC LIMIT -1 OFFSET ?
                 """,  # noqa: S608
                 (*terminal_values, max_terminal_tasks),
@@ -584,12 +606,15 @@ class TaskStore:
         cutoff = (now - timedelta(days=retention_days)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            # Unread notifications survive age-based retention so users do not
+            # lose messages, but they still count towards the size cap: tasks
+            # no longer wait for them to be read before being cleaned up.
             removed = connection.execute(
                 "DELETE FROM notifications WHERE read_at IS NOT NULL AND created_at < ?",
                 (cutoff,),
             ).rowcount
             excess_rows = connection.execute(
-                "SELECT id FROM notifications WHERE read_at IS NOT NULL ORDER BY seq DESC LIMIT -1 OFFSET ?",
+                "SELECT id FROM notifications ORDER BY seq DESC LIMIT -1 OFFSET ?",
                 (max(0, max_notifications),),
             ).fetchall()
             if excess_rows:
@@ -628,10 +653,10 @@ class TaskStore:
             """
             INSERT INTO tasks (
                 id, kind, status, title, project_id, project_name, project_path, parent_id, retry_of,
-                visibility, created_at, started_at, finished_at, heartbeat_at, updated_at, phase,
+                visibility, created_at, started_at, finished_at, heartbeat_at, owner, heartbeat, updated_at, phase,
                 current, total, progress_pct, message, cancellable, cancel_requested, error_code,
                 error_message, input_data_json, input_summary_json, result_summary_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 task.id,
@@ -648,6 +673,8 @@ class TaskStore:
                 task.started_at,
                 task.finished_at,
                 task.heartbeat_at,
+                task.owner,
+                task.heartbeat,
                 updated_at,
                 task.phase,
                 task.current,
@@ -680,6 +707,8 @@ class TaskStore:
             task.started_at,
             task.finished_at,
             task.heartbeat_at,
+            task.owner,
+            task.heartbeat,
             updated_at,
             task.phase,
             task.current,
@@ -872,6 +901,8 @@ class TaskStore:
                 input_data=cls._load_json(row["input_data_json"], field="input_data_json", task_id=task_id),
                 input_summary=cls._load_json(row["input_summary_json"], field="input_summary_json", task_id=task_id),
                 result_summary=cls._load_json(row["result_summary_json"], field="result_summary_json", task_id=task_id),
+                owner=row["owner"],
+                heartbeat=row["heartbeat"],
             )
         except (TypeError, ValueError) as e:
             if isinstance(e, TaskStoreDataError):

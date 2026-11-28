@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import datetime as dt
 import threading
 import time
+import uuid
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -14,6 +16,7 @@ from clio.task_center.executor import (
     TaskHandlerNotRegisteredError,
 )
 from clio.task_center.models import (
+    UTC_TZ,
     TaskEvent,
     TaskEventLevel,
     TaskEventType,
@@ -28,7 +31,7 @@ from clio.task_center.models import (
 )
 from clio.task_center.reporter import TaskCancelled, TaskReporter
 from clio.task_center.state_machine import InvalidTaskTransition, transition_task
-from clio.task_center.store import TaskQuery, TaskStore, TaskStoreError, TaskUpdateConflictError
+from clio.task_center.store import TaskStore, TaskStoreError, TaskUpdateConflictError
 
 
 class TaskNotCancellableError(ValueError):
@@ -45,6 +48,10 @@ class TaskConcurrencyPolicyError(RuntimeError):
 
 class TaskAlreadyRunningError(TaskConcurrencyPolicyError):
     """Raised when a caller requests a single active task per concurrency key."""
+
+
+# A task owned by another manager is left alone while its heartbeat is fresh.
+_HEARTBEAT_STALE_SEC = 120.0
 
 
 @dataclass(slots=True)
@@ -74,6 +81,10 @@ class TaskManager:
         self._semaphores: dict[str, threading.BoundedSemaphore] = {}
         self._semaphore_limits: dict[str, int] = {}
         self._closed = False
+        # Per-instance identity: the owner marks which manager last wrote a
+        # task, and the heartbeat stamp says when it was still alive.
+        self._owner = uuid.uuid4().hex
+        self._heartbeat = utc_now_iso()
         self._cleanup_interval_sec = max(0.0, cleanup_interval_sec)
         self._retention_days = retention_days
         self._max_terminal_tasks = max_terminal_tasks
@@ -84,6 +95,12 @@ class TaskManager:
             retention_days=retention_days,
             max_terminal_tasks=max_terminal_tasks,
         )
+
+    def _stamp(self, task: TaskRecord) -> TaskRecord:
+        """Claim a task for this instance and refresh its heartbeat stamp."""
+        heartbeat = utc_now_iso()
+        self._heartbeat = heartbeat
+        return replace(task, owner=self._owner, heartbeat=heartbeat)
 
     def register(
         self,
@@ -160,6 +177,7 @@ class TaskManager:
             input_data=sanitize_task_payload(dict(input_data or {})),
             input_summary=input_summary,
         )
+        task = self._stamp(task)
         cancel_event = threading.Event()
         thread = threading.Thread(
             target=self._run,
@@ -237,7 +255,7 @@ class TaskManager:
                 return task
             changed_at = utc_now_iso()
             cancel_message = t("task.cancelled") if target is TaskStatus.CANCELLED else t("task.cancelling")
-            updated = transition_task(task, target, at=changed_at, message=cancel_message)
+            updated = self._stamp(transition_task(task, target, at=changed_at, message=cancel_message))
             event = TaskEvent(
                 task_id=task.id,
                 type=TaskEventType.CANCEL_REQUESTED,
@@ -284,6 +302,7 @@ class TaskManager:
                 heartbeat_at=changed_at,
                 updated_at=changed_at,
             )
+            updated = self._stamp(updated)
             event = TaskEvent(
                 task_id=task.id,
                 type=TaskEventType.PROGRESS,
@@ -312,6 +331,7 @@ class TaskManager:
             task = self.store.require(task_id)
             if task.is_terminal:
                 raise InvalidTaskTransition(f"cannot append log to {task.status.value} task")
+            self._heartbeat = utc_now_iso()
             event = self.store.append_event(
                 TaskEvent(
                     task_id=task_id,
@@ -319,7 +339,9 @@ class TaskManager:
                     created_at=utc_now_iso(),
                     message=message,
                     level=level,
-                )
+                ),
+                owner=self._owner,
+                heartbeat=self._heartbeat,
             )
         self._notify()
         return event
@@ -341,8 +363,13 @@ class TaskManager:
     def recover_interrupted(self) -> int:
         recovered = 0
         active_statuses = (TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.CANCELLING)
+        stale_before = (
+            (dt.datetime.now(UTC_TZ) - dt.timedelta(seconds=_HEARTBEAT_STALE_SEC))
+            .isoformat(timespec="milliseconds")
+            .replace("+00:00", "Z")
+        )
         while True:
-            tasks = self.store.list(TaskQuery(statuses=active_statuses, limit=200))
+            tasks = self.store.recoverable_active_tasks(owner=self._owner, stale_before=stale_before, limit=200)
             if not tasks:
                 return recovered
             for task in tasks:
@@ -352,11 +379,13 @@ class TaskManager:
                     if current.status not in active_statuses:
                         continue
                     changed_at = utc_now_iso()
-                    updated = transition_task(
-                        current,
-                        TaskStatus.INTERRUPTED,
-                        at=changed_at,
-                        message=t("task.restart_interrupted"),
+                    updated = self._stamp(
+                        transition_task(
+                            current,
+                            TaskStatus.INTERRUPTED,
+                            at=changed_at,
+                            message=t("task.restart_interrupted"),
+                        )
                     )
                     event = TaskEvent(
                         task_id=current.id,
@@ -464,6 +493,7 @@ class TaskManager:
             )
             if result_summary is not None:
                 updated = replace(updated, result_summary=sanitize_task_payload(dict(result_summary)))
+            updated = self._stamp(updated)
             event = TaskEvent(
                 task_id=task.id,
                 type=TaskEventType.STATUS,
@@ -490,6 +520,7 @@ class TaskManager:
                 progress_pct=100.0 if completed.total > 0 else completed.progress_pct,
                 result_summary=sanitize_task_payload(dict(result)),
             )
+            updated = self._stamp(updated)
             event = TaskEvent(
                 task_id=task.id,
                 type=TaskEventType.STATUS,
@@ -548,7 +579,7 @@ class TaskManager:
             if task.is_terminal:
                 return task
             changed_at = utc_now_iso()
-            updated = transition_task(task, TaskStatus.INTERRUPTED, at=changed_at, message=message)
+            updated = self._stamp(transition_task(task, TaskStatus.INTERRUPTED, at=changed_at, message=message))
             event = TaskEvent(
                 task_id=task.id,
                 type=TaskEventType.STATUS,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 import threading
 import time
 from typing import Any, cast
@@ -337,6 +338,46 @@ def test_recovery_marks_leftover_active_tasks_interrupted(tmp_path):
 
     assert manager.store.require(queued.id).status is TaskStatus.INTERRUPTED
     assert manager.store.require(running.id).status is TaskStatus.INTERRUPTED
+
+
+def test_recovery_skips_live_foreign_heartbeat_but_recovers_stale_task(tmp_path):
+    path = tmp_path / "tasks.sqlite3"
+    manager_a = TaskManager(TaskStore(path), recover_on_start=False)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def handler(context):
+        entered.set()
+        release.wait(timeout=5)
+
+    manager_a.register(TaskKind.PIPELINE, handler)
+    task = manager_a.submit(TaskKind.PIPELINE, "长任务")
+    assert entered.wait(timeout=5)
+    assert manager_a.store.require(task.id).status is TaskStatus.RUNNING
+    stored = manager_a.store.require(task.id)
+    assert stored.owner and stored.heartbeat
+
+    # Another instance must not interrupt a task whose owner is still alive.
+    manager_b = TaskManager(TaskStore(path))
+    assert manager_b.store.require(task.id).status is TaskStatus.RUNNING
+
+    # Simulate instance A stopping its heartbeat.
+    with sqlite3.connect(path) as connection:
+        connection.execute("UPDATE tasks SET heartbeat = ? WHERE id = ?", ("2020-01-01T00:00:00.000Z", task.id))
+
+    assert manager_b.recover_interrupted() == 1
+    assert manager_b.store.require(task.id).status is TaskStatus.INTERRUPTED
+    warnings = [
+        event
+        for event in manager_b.store.events(task_id=task.id)
+        if event.type is TaskEventType.STATUS
+        and event.level is TaskEventLevel.WARNING
+        and event.data.get("to") == TaskStatus.INTERRUPTED.value
+    ]
+    assert warnings
+
+    release.set()
+    manager_a.shutdown(timeout=5)
 
 
 def replace_for_store_as_queued(task):

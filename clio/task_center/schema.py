@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 
-TASK_STORE_SCHEMA_VERSION = 4
+TASK_STORE_SCHEMA_VERSION = 5
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS task_meta (
@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     started_at TEXT,
     finished_at TEXT,
     heartbeat_at TEXT,
+    owner TEXT,
+    heartbeat TEXT,
     updated_at TEXT NOT NULL,
     phase TEXT NOT NULL DEFAULT '',
     current INTEGER NOT NULL DEFAULT 0 CHECK (current >= 0),
@@ -100,13 +102,13 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
                 stored_version = int(version_row[0])
             except (TypeError, ValueError) as e:
                 raise TaskStoreSchemaError(f"invalid task store schema version: {version_row[0]!r}") from e
-            if stored_version not in (1, 2, 3, TASK_STORE_SCHEMA_VERSION):
+            if stored_version not in (1, 2, 3, 4, TASK_STORE_SCHEMA_VERSION):
                 raise TaskStoreSchemaError(
                     f"unsupported task store schema version: {stored_version} (expected {TASK_STORE_SCHEMA_VERSION})"
                 )
 
     tasks_exists = connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks'").fetchone()
-    if stored_version in (None, 1) and tasks_exists is not None:
+    if stored_version in (None, 1, 2, 3, 4) and tasks_exists is not None:
         columns = {row[1] for row in connection.execute("PRAGMA table_info(tasks)").fetchall()}
         if "updated_at" not in columns:
             connection.execute("ALTER TABLE tasks ADD COLUMN updated_at TEXT")
@@ -114,6 +116,12 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
                 "UPDATE tasks SET updated_at = COALESCE(heartbeat_at, finished_at, started_at, created_at) "
                 "WHERE updated_at IS NULL"
             )
+        # Owner/heartbeat identify the manager instance that last reported a
+        # task as alive. Existing rows stay unowned (NULL) and are recoverable.
+        if "owner" not in columns:
+            connection.execute("ALTER TABLE tasks ADD COLUMN owner TEXT")
+        if "heartbeat" not in columns:
+            connection.execute("ALTER TABLE tasks ADD COLUMN heartbeat TEXT")
 
     connection.executescript(_SCHEMA_SQL)
     # Multiple server threads/processes can open the same new database at
@@ -127,7 +135,7 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
         "INSERT OR IGNORE INTO task_meta(key, value) "
         "SELECT 'notification_revision', CAST(COALESCE(MAX(seq), 0) AS TEXT) FROM notifications"
     )
-    if stored_version in (1, 2, 3):
+    if stored_version in (1, 2, 3, 4):
         connection.execute(
             "UPDATE task_meta SET value = ? WHERE key = 'schema_version'",
             (str(TASK_STORE_SCHEMA_VERSION),),
