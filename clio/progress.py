@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import json
-import os
 import threading
 import time
 from pathlib import Path
@@ -13,7 +11,7 @@ from clio.schema import ARTIFACT_SCHEMA_VERSION
 
 
 class ProgressData(TypedDict):
-    """Structure of the .progress.json file."""
+    """In-memory progress state (no longer projected to a file)."""
 
     _schema_version: int
     phase: str
@@ -52,9 +50,11 @@ class ProgressReporter(Protocol):
 
 
 class ProgressTracker:
-    """Thread-safe progress tracker that writes to output/.progress.json.
+    """Thread-safe in-memory progress tracker.
 
-    Fields written:
+    Managed tasks publish through their own reporter; no reader consumes a
+    progress file any more, so updates stay in memory and feed the session log.
+    Fields:
       phase        — "compress" | "analyze" | "voiceover" | "plan" | "label" | "done" | "error"
       current      — items completed within current phase
       total        — total items in current phase
@@ -65,10 +65,8 @@ class ProgressTracker:
     """
 
     def __init__(self, output_dir: Path, *, rerun: bool = False, rerun_video: str | None = None):
-        self._path = output_dir / ".progress.json"
         self._lock = threading.Lock()
         self._start = time.monotonic()
-        self._write_failed = False
         self._data: ProgressData = {
             "_schema_version": ARTIFACT_SCHEMA_VERSION,
             "phase": "",
@@ -82,22 +80,6 @@ class ProgressTracker:
             "rerun_video": rerun_video,
             "logs": [],
         }
-        self._flush()
-
-    def _flush(self) -> None:
-        tmp: Path | None = None
-        try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            suffix = os.urandom(4).hex()
-            tmp = self._path.parent / f"{self._path.name}.{suffix}.tmp"
-            tmp.write_text(json.dumps(self._data, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(self._path)
-        except OSError as e:
-            if tmp is not None:
-                tmp.unlink(missing_ok=True)
-            if not self._write_failed:
-                print(t("progress.write_failed", {"path": self._path, "detail": e}))
-                self._write_failed = True
 
     def update(
         self,
@@ -128,7 +110,6 @@ class ProgressTracker:
                 rate = self._data["current"] / elapsed if elapsed > 0 else 0
                 remaining = self._data["total"] - self._data["current"]
                 self._data["eta_sec"] = round(remaining / rate) if rate > 0 else None
-            self._flush()
 
     def next(self, *, message: str | None = None) -> None:
         """Advance current by 1."""
@@ -141,7 +122,6 @@ class ProgressTracker:
                 rate = self._data["current"] / elapsed if elapsed > 0 else 0
                 remaining = self._data["total"] - self._data["current"]
                 self._data["eta_sec"] = round(remaining / rate) if rate > 0 else None
-            self._flush()
 
     def log(self, line: str) -> None:
         """Append a log line (shown in UI log view)."""
@@ -149,7 +129,6 @@ class ProgressTracker:
             self._data["logs"].append(line)
             if len(self._data["logs"]) > 100:
                 self._data["logs"] = self._data["logs"][-100:]
-            self._flush()
         _session_log.write(line)
 
     def done(self, message: str = "") -> None:

@@ -148,6 +148,20 @@ class TestResolveRunProjectDir:
         assert error is not None
         assert "not allowed" in error
 
+    def test_out_of_allowlist_existing_and_missing_paths_are_identical(self, tmp_path: Path):
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        allowed = {str(proj.resolve())}
+        existing = tmp_path / "outside"
+        existing.mkdir()
+        missing = tmp_path / "missing"
+
+        _, existing_error = _resolve_run_project_dir(proj, str(existing), allowed_paths=allowed)
+        _, missing_error = _resolve_run_project_dir(proj, str(missing), allowed_paths=allowed)
+
+        assert existing_error is not None
+        assert existing_error == missing_error
+
 
 class TestApplyRunInputDirOverride:
     def test_none_keeps_config(self, tmp_path: Path):
@@ -643,7 +657,6 @@ class TestHandlePostRunStart:
         assert status == 424
         assert payload["code"] == "media_dependency_missing"
         assert payload["preflight"] is failed
-        assert handler._get_task_manager.call_count == 0
         assert manager.store.list() == []
 
 
@@ -652,6 +665,7 @@ class TestHandlePostRunPreview:
         handler = _handler
         proj_dir = tmp_path / "input"
         cfg = MagicMock()
+        cfg.plan.use_transcripts = True
         handler._resolve_project_dir.return_value = proj_dir
         handler._get_config.return_value = cfg
         expected: dict[str, object] = {"input": {}, "steps": [], "totals": {}}
@@ -670,23 +684,27 @@ class TestHandlePostRunPreview:
             },
         )
 
-        build.assert_called_once_with(
-            cfg,
-            ["compress", "analyze"],
-            force=True,
-            use_transcripts=False,
-            files=["A.mp4"],
-            day_label="day3",
-            all_days=False,
-            context_override=None,
-            task_prompts=None,
-        )
+        build.assert_called_once()
+        args, kwargs = build.call_args
+        assert args[0] is not cfg  # parse works on its own config copy
+        assert args[0].plan.use_transcripts is False
+        assert args[1] == ["compress", "analyze"]
+        assert kwargs == {
+            "force": True,
+            "use_transcripts": False,
+            "files": ["A.mp4"],
+            "day_label": "day3",
+            "all_days": False,
+            "context_override": None,
+            "task_prompts": None,
+        }
         handler._send_json.assert_called_once_with({"ok": True, "preview": expected})
 
     def test_builds_all_days_preview_from_request(self, tmp_path: Path, _handler, monkeypatch):
         handler = _handler
         proj_dir = tmp_path / "input"
         cfg = MagicMock()
+        cfg.plan.use_transcripts = True
         handler._resolve_project_dir.return_value = proj_dir
         handler._get_config.return_value = cfg
         expected: dict[str, object] = {"input": {}, "steps": [], "totals": {}}
@@ -695,17 +713,10 @@ class TestHandlePostRunPreview:
 
         handle_post_run_preview(handler, {}, {"steps": ["plan"], "day_label": "day1", "all_days": True})
 
-        build.assert_called_once_with(
-            cfg,
-            ["plan"],
-            force=False,
-            use_transcripts=True,
-            files=None,
-            day_label="day1",
-            all_days=True,
-            context_override=None,
-            task_prompts=None,
-        )
+        build.assert_called_once()
+        assert build.call_args.kwargs["use_transcripts"] is True
+        assert build.call_args.kwargs["files"] is None
+        assert build.call_args.kwargs["all_days"] is True
         handler._send_json.assert_called_once_with({"ok": True, "preview": expected})
 
     def test_rejects_all_days_with_files_in_preview(self, _handler):
@@ -719,6 +730,7 @@ class TestHandlePostRunPreview:
         handler = _handler
         handler._resolve_project_dir.return_value = tmp_path / "input"
         cfg = MagicMock()
+        cfg.plan.use_transcripts = True
         handler._get_config.return_value = cfg
         expected: dict[str, object] = {"input": {}, "steps": [], "totals": {}}
         preflight = {
@@ -752,8 +764,9 @@ class TestHandlePostRunPreview:
             ({"overwrite": "false"}, "overwrite must be a boolean"),
             ({"all_days": 1}, "all_days must be a boolean"),
             ({"use_transcripts": 1}, "use_transcripts must be a boolean"),
-            ({"steps": ["compress", 2]}, "steps must be a list of strings"),
+            ({"steps": ["compress", 2]}, "steps items must be strings"),
             ({"files": ["A.mp4", 2]}, "files items must be strings"),
+            ({"files": []}, "files must not be empty"),
         ],
     )
     def test_rejects_invalid_typed_options(self, _handler, payload, error):
@@ -770,6 +783,7 @@ class TestHandlePostRunPreview:
         override_dir.mkdir()
         handler._resolve_project_dir.return_value = query_dir
         cfg = MagicMock()
+        cfg.plan.use_transcripts = True
         handler._get_config.return_value = cfg
         expected: dict[str, object] = {"input": {}, "steps": [], "totals": {}}
         build = MagicMock(return_value=expected)
@@ -782,17 +796,58 @@ class TestHandlePostRunPreview:
         handle_post_run_preview(handler, {}, {"steps": ["compress"], "project_dir": str(override_dir)})
 
         assert handler._get_config.call_args[0][0] == override_dir.resolve()
-        build.assert_called_once_with(
-            cfg,
-            ["compress"],
-            force=False,
-            use_transcripts=True,
-            files=None,
-            day_label="day1",
-            all_days=False,
-            context_override=None,
-            task_prompts=None,
+        build.assert_called_once()
+        assert build.call_args.kwargs["use_transcripts"] is True
+        assert build.call_args.kwargs["files"] is None
+
+    def test_preview_and_start_parse_the_same_options(self, tmp_path, monkeypatch):
+        handler, _, _ = _managed_handler(tmp_path, MagicMock())
+        captured: dict[str, object] = {}
+        monkeypatch.setattr(
+            "clio.ui.routes.run.build_run_preview",
+            lambda cfg, steps, **kwargs: captured.update(steps=steps, **kwargs) or {"steps": []},
         )
+        monkeypatch.setattr(
+            "clio.ui.routes.run._submit_run_start", lambda handler, options: captured.update(options=options)
+        )
+        payload = {
+            "day_label": "day2",
+            "steps": ["analyze"],
+            "files": ["A.mp4"],
+            "overwrite": True,
+            "use_transcripts": False,
+            "context_override": "focus food",
+        }
+
+        handle_post_run_preview(handler, {}, payload)
+        preview = dict(captured)
+        captured.clear()
+        handle_post_run_start(handler, {}, payload)
+        options = captured["options"]
+
+        assert preview == {
+            "steps": ["analyze"],
+            "force": options.overwrite,
+            "use_transcripts": options.cfg.plan.use_transcripts,
+            "files": options.files_list,
+            "day_label": options.day_label,
+            "all_days": options.all_days,
+            "context_override": options.context_override,
+            "task_prompts": options.task_prompts,
+        }
+
+    def test_empty_files_are_rejected_by_preview_and_start(self, tmp_path):
+        handler, _, _ = _managed_handler(tmp_path, MagicMock())
+
+        handle_post_run_start(handler, {}, {"steps": ["plan"], "files": []})
+        start_payload, start_status = handler._send_json.call_args.args
+        handler._send_json.reset_mock()
+
+        handle_post_run_preview(handler, {}, {"steps": ["plan"], "files": []})
+        preview_payload, preview_status = handler._send_json.call_args.args
+
+        assert start_status == preview_status == 400
+        assert start_payload == preview_payload == {"ok": False, "error": "files must not be empty"}
 
 
 def _rerun_manager(tmp_path, monkeypatch):
@@ -949,6 +1004,80 @@ class TestHandlePostRerun:
 
         payload = handler._send_json.call_args[0][0]
         assert payload["ok"] is True, f"Expected ok=True, got {payload}"
+
+    def test_abspath_of_compressed_output_is_rejected(self, tmp_path: Path, _handler, monkeypatch):
+        handler = _handler
+        handler._get_task_manager = lambda: _rerun_manager(tmp_path, monkeypatch)
+        proj_dir = tmp_path / "input"
+        proj_dir.mkdir()
+        proj_out = tmp_path / "output"
+        comp_dir = proj_out / "compressed"
+        comp_dir.mkdir(parents=True)
+        original = proj_dir / "A.mp4"
+        original.write_bytes(b"source")
+        compressed = comp_dir / "001_A.mp4"
+        compressed.write_bytes(b"compressed")
+        from clio.tasks._video_loader import save_selected_videos
+
+        # Even a mis-indexed compressed file must not be used as a rerun source.
+        save_selected_videos(proj_dir, [original, compressed])
+        handler._resolve_project_dir.return_value = proj_dir
+        handler._get_config.return_value = SimpleNamespace(
+            compressed_dir=comp_dir,
+            paths=SimpleNamespace(ffmpeg="", ffprobe="", output_dir=proj_out, input_dir=proj_dir),
+        )
+
+        handle_post_rerun(
+            handler,
+            {},
+            {"video": "001_A.mp4", "task": "compress", "abspath": str(compressed)},
+        )
+
+        payload, status = handler._send_json.call_args.args
+        assert status == 400
+        assert "selected original" in payload["error"]
+
+    def test_abspath_of_selected_original_is_accepted(self, tmp_path: Path, _handler, monkeypatch):
+        handler = _handler
+        handler._get_task_manager = lambda: _rerun_manager(tmp_path, monkeypatch)
+        proj_dir = tmp_path / "input"
+        proj_dir.mkdir()
+        original = proj_dir / "A.mp4"
+        original.write_bytes(b"source")
+        from clio.tasks._video_loader import save_selected_videos
+
+        save_selected_videos(proj_dir, [original])
+        handler._resolve_project_dir.return_value = proj_dir
+
+        handle_post_rerun(
+            handler,
+            {},
+            {"video": "A.mp4", "task": "compress", "abspath": str(original)},
+        )
+
+        assert handler._send_json.call_args.args[0]["ok"] is True
+
+    def test_rerun_blocks_when_media_dependency_missing(self, tmp_path: Path, _handler, monkeypatch):
+        handler = _handler
+        proj_dir = tmp_path / "input"
+        proj_dir.mkdir()
+        (proj_dir / "A.MP4").write_bytes(b"")
+        handler._resolve_project_dir.return_value = proj_dir
+        failed = {
+            "ok": False,
+            "required": ["ffmpeg", "ffprobe"],
+            "ffmpeg": None,
+            "ffprobe": None,
+            "missing": ["ffmpeg", "ffprobe"],
+            "detail": "未找到 ffmpeg、ffprobe",
+        }
+        monkeypatch.setattr("clio.ui.routes.run.preflight_config_media_deps", lambda *a, **k: failed)
+
+        handle_post_rerun(handler, {}, {"video": "A.MP4", "task": "compress", "source": "original"})
+
+        payload, status = handler._send_json.call_args.args
+        assert status == 424
+        assert payload["code"] == "media_dependency_missing"
 
     def test_all_rerun_does_not_require_existing_analysis(self, tmp_path: Path, _handler, monkeypatch):
         """新视频可以先分析，再由 all rerun 使用本次生成的分析结果。"""
@@ -1135,6 +1264,37 @@ class TestManagedRunIntegration:
         assert handler._send_json.call_args.args[1] == 409
         release.set()
 
+    def test_busy_project_returns_409_before_artifact_probe(self, tmp_path, monkeypatch):
+        from clio.task_center.manager import TaskManager
+        from clio.task_center.store import TaskStore
+
+        _allow_media_preflight(monkeypatch)
+        manager = TaskManager(TaskStore(tmp_path / "tasks.sqlite3"))
+        entered = threading.Event()
+        release = threading.Event()
+
+        def worker(context):
+            entered.set()
+            release.wait(timeout=2)
+
+        monkeypatch.setattr("clio.ui.routes.run._run_pipeline_task", worker)
+        handler, _, _ = _managed_handler(tmp_path, manager)
+        handle_post_run_start(handler, {}, {"steps": ["compress"]})
+        assert entered.wait(timeout=2)
+        handler._send_json.reset_mock()
+
+        detector = MagicMock(return_value=None)
+        monkeypatch.setattr("clio.ui.routes.run.artifact_overwrite_paths", detector)
+        monkeypatch.setattr("clio.ui.routes.run.plan_overwrite_confirmation_required", lambda *a, **k: False)
+
+        handle_post_run_start(handler, {}, {"steps": ["analyze"]})
+
+        payload, status = handler._send_json.call_args.args
+        assert status == 409
+        assert payload["ok"] is False
+        detector.assert_not_called()
+        release.set()
+
     def test_duplicate_managed_run_race_returns_409(self, tmp_path, monkeypatch):
         from clio.task_center.manager import TaskManager
         from clio.task_center.store import TaskStore
@@ -1190,7 +1350,7 @@ class TestManagedRunIntegration:
         assert cancelled.status is TaskStatus.CANCELLED
         assert handler._send_json.call_args.args[0]["task"]["id"] == task_id
 
-    def test_pipeline_reporter_keeps_legacy_progress_projection(self, tmp_path, monkeypatch):
+    def test_pipeline_reporter_keeps_task_progress_without_file_projection(self, tmp_path, monkeypatch):
         from clio.task_center.manager import TaskManager
         from clio.task_center.models import TaskKind, TaskStatus
         from clio.task_center.store import TaskStore
@@ -1217,11 +1377,10 @@ class TestManagedRunIntegration:
         )
 
         finished = manager.wait(task.id)
-        progress = json.loads((output_dir / ".progress.json").read_text(encoding="utf-8"))
         assert finished.status is TaskStatus.SUCCEEDED
         assert finished.current == 2
         assert finished.total == 2
-        assert progress["status"] == "done"
+        assert not (output_dir / ".progress.json").exists()
 
 
 class TestRunPipelineTask:

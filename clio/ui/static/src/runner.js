@@ -625,6 +625,47 @@ function updateRunFilesBadge() {
   if ($('run-preview')) refreshRunPreview({ silent: true });
 }
 
+const RUN_CONFIRMATION_FLAGS = {
+  plan_overwrite_confirmation_required: 'confirm_plan_overwrite',
+  artifact_overwrite_confirmation_required: 'confirm_artifact_overwrite',
+  legacy_audio_removal_confirmation_required: 'confirm_legacy_audio_removal',
+  analysis_rerun_confirmation_required: 'confirm_analysis_rerun',
+};
+
+function runConfirmationMessage(code, body, options) {
+  if (code === 'plan_overwrite_confirmation_required') {
+    return t('run.confirm_plan_overwrite', { day: body?.day_label || options.day_label });
+  }
+  if (code === 'artifact_overwrite_confirmation_required') {
+    const items = (Array.isArray(body?.items) ? body.items : []).join(t('common.list_separator'));
+    return t('run.confirm_artifact_overwrite', { items });
+  }
+  if (code === 'legacy_audio_removal_confirmation_required') {
+    const risk = body?.legacy_audio_removal || {};
+    return t('run.confirm_legacy_audio_removal', {
+      analyze_count: Number(risk.analyze_count || 0),
+      voiceover_count: Number(risk.voiceover_count || 0),
+      compress_count: Number(risk.compress_count || 0),
+    });
+  }
+  if (code === 'analysis_rerun_confirmation_required') {
+    return t('run.confirm_analysis_rerun', { count: Number(body?.analysis_rerun?.count || 0) });
+  }
+  return null;
+}
+
+async function handleRunStartConfirmationError(error, options) {
+  if (error?.status !== 409) return 'none';
+  const code = error?.body?.code;
+  const flag = RUN_CONFIRMATION_FLAGS[code];
+  if (!flag || options[flag]) return 'none';
+  const message = runConfirmationMessage(code, error.body, options);
+  if (message === null) return 'none';
+  if (!(await confirmDialog(message, { danger: true }))) return 'declined';
+  options[flag] = true;
+  return 'accepted';
+}
+
 async function startRun(stageSteps) {
   const btn = $('btn-run-start');
   if (btn.disabled) return;
@@ -702,7 +743,18 @@ async function startRun(stageSteps) {
     _lastRunDay = options.day_label;
     _lastRunAllDays = !!options.all_days;
     _lastRunSteps = options.steps.slice();
-    const r = await api('POST', '/api/run/start', options);
+    let r;
+    try {
+      r = await api('POST', '/api/run/start', options);
+    } catch (e) {
+      const outcome = await handleRunStartConfirmationError(e, options);
+      if (outcome === 'declined') {
+        if (stillCurrent()) updateRunStartButtonState();
+        return;
+      }
+      if (outcome !== 'accepted' || !stillCurrent()) throw e;
+      r = await api('POST', '/api/run/start', options);
+    }
     if (!stillCurrent()) return;
     if (r.ok) {
       _managedTaskId = r.task_id || r.task?.id || null;

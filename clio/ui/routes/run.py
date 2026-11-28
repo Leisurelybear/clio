@@ -6,6 +6,7 @@ import copy
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from clio._constants import VIDEO_EXTS
@@ -21,7 +22,7 @@ from clio.pipeline import (
     should_skip_transcribe,
 )
 from clio.progress import ProgressTracker
-from clio.task_center.executor import project_artifact_key
+from clio.task_center.executor import TaskHandlerNotRegisteredError, project_artifact_key
 from clio.task_center.manager import TaskAlreadyRunningError, TaskManager
 from clio.task_center.models import TaskKind, TaskStatus
 from clio.task_center.reporter import TaskCancelled, TaskProgressReporter
@@ -65,6 +66,32 @@ def _active_managed_run(manager: TaskManager, project_id: str):
         )
     )
     return tasks[0] if tasks else None
+
+
+def _run_project_busy(handler: HandlerProtocol, proj_dir: Path) -> bool:
+    """Check the project's artifact concurrency key before any overwrite probing.
+
+    The project-artifact key is shared across run, plan and export tasks, so a
+    cheap store lookup here prevents expensive indexing/ffprobe work in the
+    request thread for a project that is already busy.
+    """
+    manager = _managed_task_manager(handler)
+    if manager is None:
+        return False
+    _ensure_run_handlers(manager)
+    key = project_artifact_key(
+        SimpleNamespace(project_id=str(proj_dir.resolve()), project_path=None)  # type: ignore[arg-type]
+    )
+    if key is None:
+        return False
+    for task in manager.store.active_tasks():
+        try:
+            registration = manager.registry.require(task.kind)
+        except TaskHandlerNotRegisteredError:
+            continue
+        if registration.key_for(task) == key:
+            return True
+    return False
 
 
 def _ensure_run_handlers(manager: TaskManager) -> None:
@@ -375,11 +402,13 @@ def _resolve_run_project_dir(
     if not project_dir_raw:
         return proj_dir, None
     project_dir = Path(project_dir_raw).expanduser()
-    if not project_dir.is_dir():
-        return proj_dir, f"project_dir not found: {project_dir_raw}"
     resolved = project_dir.resolve()
+    # Check the allowlist before touching the filesystem: a rejected path must
+    # not reveal whether it exists, so both failures share one status/message.
     if allowed_paths is not None and str(resolved) not in allowed_paths:
-        return proj_dir, f"project_dir not allowed: {project_dir_raw}"
+        return proj_dir, "project_dir not found or not allowed"
+    if not project_dir.is_dir():
+        return proj_dir, "project_dir not found or not allowed"
     return resolved, None
 
 
@@ -502,6 +531,8 @@ def _validate_run_files(files_list: Any) -> tuple[list[str] | None, str | None]:
         return None, "files must be a list of video names"
     if not all(isinstance(item, str) for item in files_list):
         return None, "files items must be strings"
+    if not files_list:
+        return None, "files must not be empty"
     return files_list, None
 
 
@@ -792,6 +823,11 @@ def handle_post_run_start(handler: HandlerProtocol, qs: dict[str, Any], obj: dic
     options = _parse_run_start_options(handler, qs, obj)
     if options is None:
         return
+    # R-23: reject a busy project before the artifact probes below (indexing,
+    # batch ffprobe) do any work in the request thread.
+    if _run_project_busy(handler, options.proj_dir):
+        handler._send_json({"ok": False, "error": t("task.project_busy")}, 409)
+        return
     confirmation_error = _run_start_confirmation_error(options)
     if confirmation_error is not None:
         payload, status = confirmation_error
@@ -802,80 +838,26 @@ def handle_post_run_start(handler: HandlerProtocol, qs: dict[str, Any], obj: dic
 
 def handle_post_run_preview(handler: HandlerProtocol, qs: dict[str, Any], obj: dict) -> None:
     """Handle POST /api/run/preview."""
-    day_label = obj.get("day_label", "day1")
-    if not isinstance(day_label, str) or not _is_safe_basename(day_label):
-        return handler._send_json({"ok": False, "error": "invalid day_label"}, 400)
-    steps = obj.get("steps")
-    files_list = obj.get("files")
-    if files_list is not None and not isinstance(files_list, list):
-        return handler._send_json({"ok": False, "error": "files must be a list of video names"}, 400)
-    if files_list is not None and not all(isinstance(item, str) for item in files_list):
-        return handler._send_json({"ok": False, "error": "files items must be strings"}, 400)
-    all_days = obj.get("all_days", False)
-    if not isinstance(all_days, bool):
-        return handler._send_json({"ok": False, "error": "all_days must be a boolean"}, 400)
-    if all_days and files_list is not None:
-        return handler._send_json(
-            {"ok": False, "error": "all_days cannot be combined with an explicit file selection"},
-            400,
-        )
-    overwrite = obj.get("overwrite", False)
-    if not isinstance(overwrite, bool):
-        return handler._send_json({"ok": False, "error": "overwrite must be a boolean"}, 400)
-    use_transcripts = obj.get("use_transcripts", True)
-    if not isinstance(use_transcripts, bool):
-        return handler._send_json({"ok": False, "error": "use_transcripts must be a boolean"}, 400)
-    if steps is not None and (not isinstance(steps, list) or not all(isinstance(step, str) for step in steps)):
-        return handler._send_json({"ok": False, "error": "steps must be a list of strings"}, 400)
-    if steps is not None:
-        unknown = sorted(set(steps) - set(PIPELINE_STEPS))
-        if unknown:
-            return handler._send_json({"ok": False, "error": f"unknown pipeline step(s): {', '.join(unknown)}"}, 400)
-    context_override = obj.get("context_override")
-    if context_override is not None and not isinstance(context_override, str):
-        return handler._send_json({"ok": False, "error": "context_override must be a string"}, 400)
-    if isinstance(context_override, str) and len(context_override) > 100_000:
-        return handler._send_json({"ok": False, "error": "context_override is too large"}, 400)
-    context_override = context_override or None
-    task_prompts = obj.get("task_prompts")
-    if task_prompts is not None and (
-        not isinstance(task_prompts, dict)
-        or not all(isinstance(key, str) and isinstance(value, str) for key, value in task_prompts.items())
-    ):
-        return handler._send_json({"ok": False, "error": "task_prompts must be an object of strings"}, 400)
-    task_prompts = task_prompts or None
-    if task_prompts and (len(task_prompts) > 20 or any(len(value) > 100_000 for value in task_prompts.values())):
-        return handler._send_json({"ok": False, "error": "task_prompts is too large"}, 400)
-
-    proj_dir = handler._resolve_project_dir(qs)
-    config_path = getattr(handler, "config_path", None)
-    if not isinstance(config_path, Path):
-        config_path = None
-    allowed = collect_allowed_project_paths(proj_dir, config_path)
-    proj_dir, cfg_error = _resolve_run_project_dir(
-        proj_dir,
-        obj.get("project_dir") if obj.get("project_dir") is not None else obj.get("input_dir"),
-        allowed_paths=allowed,
-    )
-    if cfg_error:
-        return handler._send_json({"ok": False, "error": cfg_error}, 400)
-    # Preview must reflect the same final project dir as the actual run (P1-P31).
-    cfg = handler._get_config(proj_dir)
+    # R-25: share validation/defaults with /api/run/start so the preview can
+    # never describe a run the start endpoint would reject (or vice versa).
+    options = _parse_run_start_options(handler, qs, obj)
+    if options is None:
+        return
     preview = build_run_preview(
-        cfg,
-        steps or [],
-        force=overwrite,
-        use_transcripts=use_transcripts,
-        files=files_list,
-        day_label=day_label,
-        all_days=all_days,
-        context_override=context_override,
-        task_prompts=task_prompts,
+        options.cfg,
+        options.steps or [],
+        force=options.overwrite,
+        use_transcripts=options.cfg.plan.use_transcripts,
+        files=options.files_list,
+        day_label=options.day_label,
+        all_days=options.all_days,
+        context_override=options.context_override,
+        task_prompts=options.task_prompts,
     )
     if isinstance(preview, dict):
         preview["preflight"] = preflight_config_media_deps(
-            cfg,
-            required=media_dependencies_for_steps(steps),
+            options.cfg,
+            required=media_dependencies_for_steps(options.steps),
         )
     handler._send_json({"ok": True, "preview": preview})
 
@@ -949,6 +931,10 @@ def _parse_rerun_options(handler: HandlerProtocol, qs: dict[str, Any], obj: dict
     if not isinstance(use_transcripts, bool):
         handler._send_json({"ok": False, "error": "use_transcripts must be a boolean"}, 400)
         return None
+    abspath_raw = (abspath_value or "").strip()
+    if abspath_raw and _resolve_rerun_abspath(proj_dir, abspath_raw, cfg) is None:
+        handler._send_json({"ok": False, "error": "abspath must reference a selected original video"}, 400)
+        return None
     return _RerunOptions(
         proj_dir=proj_dir,
         cfg=cfg,
@@ -958,29 +944,45 @@ def _parse_rerun_options(handler: HandlerProtocol, qs: dict[str, Any], obj: dict
         task=task,
         source_view=source_view,
         index_value=index_value,
-        abspath_raw=(abspath_value or "").strip(),
+        abspath_raw=abspath_raw,
         confirm_artifact_overwrite=confirm_artifact_overwrite,
         use_transcripts=use_transcripts,
     )
 
 
-def _resolve_rerun_abspath(proj_dir: Path, abspath_raw: str) -> Path | None:
+def _rerun_abspath_output_roots(proj_dir: Path, cfg: Any) -> list[Path]:
+    roots = [_project_output_dir(proj_dir)]
+    compressed_dir = getattr(cfg, "compressed_dir", None)
+    if compressed_dir:
+        roots.append(Path(compressed_dir))
+    return [root.resolve() for root in roots]
+
+
+def _resolve_rerun_abspath(proj_dir: Path, abspath_raw: str, cfg: Any = None) -> Path | None:
+    """Accept only a selected original video, never a generated output file.
+
+    The old fallback allowed any video under the project directory, which made
+    a compressed artifact a valid rerun source and re-compressed it.
+    """
     if not abspath_raw:
         return None
     candidate = Path(abspath_raw).resolve()
     if not candidate.is_file() or candidate.suffix.lower() not in VIDEO_EXTS:
         return None
     selected = {p.resolve() for p in load_selected_videos(proj_dir)}
-    try:
-        candidate.relative_to(proj_dir.resolve())
-        under_project = True
-    except ValueError:
-        under_project = False
-    return candidate if candidate in selected or under_project else None
+    if candidate not in selected:
+        return None
+    for root in _rerun_abspath_output_roots(proj_dir, cfg):
+        try:
+            candidate.relative_to(root)
+        except ValueError:
+            continue
+        return None
+    return candidate
 
 
 def _resolve_rerun_original_video(options: _RerunOptions) -> tuple[Path | None, str | None]:
-    original_video = _resolve_rerun_abspath(options.proj_dir, options.abspath_raw)
+    original_video = _resolve_rerun_abspath(options.proj_dir, options.abspath_raw, options.cfg)
     if original_video is not None:
         return original_video, None
 
@@ -1083,6 +1085,13 @@ def _submit_rerun(
     original_video: Path,
     texts_json: Path | None,
 ) -> None:
+    # R-26: apply the same media dependency probe as the main pipeline before
+    # a rerun task is submitted.
+    required = media_dependencies_for_steps(None if options.task == "all" else [options.task])
+    preflight = preflight_config_media_deps(options.cfg, required=required)
+    if not preflight["ok"]:
+        handler._send_json(media_dependency_error(preflight), 424)
+        return
     manager = _managed_task_manager(handler)
     if manager is None:
         handler._send_json({"ok": False, "error": "task center unavailable"}, 500)
