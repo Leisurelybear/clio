@@ -943,6 +943,8 @@
   "settings.task_binding.timeout_label": "Timeout (s)",
   "settings.task_binding.timeout_placeholder": "Empty = provider timeout",
   "settings.task_binding.unset": "(not set)",
+  "settings.schema_loading": "Loading configuration fields…",
+  "settings.schema_unavailable": "Could not load the configuration field definitions. Refresh the page to try again.",
   "settings.unavailable": "Config data unavailable",
   "shell.add_videos_title": "Pick video files from a folder to add to the project",
   "shell.apply": "Apply",

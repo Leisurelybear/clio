@@ -11,14 +11,14 @@ export default defineConfig({
       exclude: ['clio/ui/static/src/__tests__/**'],
       reporter: ['text', 'json-summary'],
       thresholds: {
-        // P2-P31: real frontend metrics against an explicit floor. Measured
-        // ~31% lines/statements, ~34% functions on a local Node 24 run; keep
-        // the gate below measured values so it catches regressions without
-        // being flaky across Node 18/22/24.
-        lines: 25,
-        statements: 25,
-        functions: 28,
-        branches: 22,
+        // O-06: the frontend suite now covers every production module, with
+        // measured values ~67% lines / ~64% statements / ~69% functions /
+        // ~58% branches. Keep the gate just below the measurement so it
+        // catches regressions without being flaky across Node versions.
+        lines: 66,
+        statements: 63,
+        functions: 67,
+        branches: 57,
       },
     },
   },

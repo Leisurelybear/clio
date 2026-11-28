@@ -8,7 +8,7 @@ import { setBrowseButtonsVisible } from './desktop-pick.js';
 import { onLocaleChange, t } from './i18n.js';
 import { ensureGlobalUiDefaults } from './language-switcher.js';
 import { state } from './state.js';
-import { $, clearDirty, markDirty, setStatus } from './utils.js';
+import { $, clearDirty, html, markDirty, setStatus, unsafeHtml } from './utils.js';
 import {
   attachProviderListHandlers,
 } from './editor-providers.js';
@@ -28,11 +28,10 @@ import {
   _setAdvancedVisible,
   applyQualityPreset,
   getConfigSchema,
+  _schemaLoadStatus,
   setSectionCollapsed,
   getSectionCollapsed,
 } from './editor-config-form.js';
-
-let _qualityPresetsRendered = false;
 
 // Labels and tooltips are rebuilt from the catalogs on every language switch.
 onLocaleChange(() => {
@@ -56,6 +55,7 @@ export async function initProjectConfig() {
       state.configRaw = raw;
       state.configGlobal = global || {};
       state.configProject = project || {};
+      state.configProjectBaseline = project || {};
       state._needsConfigInit = false;
       import('./editor.js').then(m => m.renderActiveTab());
     } else {
@@ -213,16 +213,20 @@ function _bindSectionCollapse(pane) {
   }
 }
 
+function _renderSchemaTabs() {
+  const active = state.configTab || 'project';
+  // Code-owned markup only; labels come from the shipped i18n catalogs.
+  return unsafeHtml(`<div class="config-tab-bar">
+    ${_tabBtn(t('settings.tabs.project'), 'project', active === 'project')}
+    ${_tabBtn(t('settings.tabs.global'), 'global', active === 'global')}
+    ${_tabBtn(t('settings.tabs.prompts'), 'prompts', active === 'prompts')}
+    ${_tabBtn(t('settings.tabs.merged'), 'merged', active === 'merged')}
+  </div>`);
+}
+
 export function renderConfig() {
   const pane = $('tab-config');
-  void _loadConfigSchema().then(schema => {
-    // The preset card is schema-driven; the first render can happen before
-    // /api/config/schema resolves, so refresh once when it arrives.
-    if (schema && !_qualityPresetsRendered && state.currentEntity === 'config' && state.configTab === 'project') {
-      _qualityPresetsRendered = true;
-      renderConfig();
-    }
-  });
+  if (!pane) return;
   if (state._needsConfigInit) {
     pane.innerHTML = `
       <h3>${t('settings.init.title')}</h3>
@@ -239,6 +243,31 @@ export function renderConfig() {
     return;
   }
 
+  // C-05: dropdown/select rendering is schema-driven. Never render form
+  // controls before /api/config/schema resolves, or selects appear as plain
+  // text inputs. A failed request degrades to a disabled text input instead.
+  const schemaStatus = _schemaLoadStatus();
+  if (schemaStatus !== 'loaded') {
+    if (schemaStatus === 'failed') {
+      pane.innerHTML = html`${_renderSchemaTabs()}
+        <p class="err">${t('settings.schema_unavailable')}</p>
+        <div class="config-form">
+          <label class="config-field config-str">
+            <span class="config-key">${t('settings.schema_unavailable')}</span>
+            <input type="text" data-path="__schema_unavailable__" disabled value="">
+          </label>
+        </div>`;
+      _bindTabSwitching(pane);
+      return;
+    }
+    pane.innerHTML = html`${_renderSchemaTabs()}
+      <p class="muted" id="config-schema-loading">${t('settings.schema_loading')}</p>`;
+    // Await the schema request before rendering the form.
+    void _loadConfigSchema().then(() => {
+      if (state.currentEntity === 'config') renderConfig();
+    });
+    return;
+  }
 
   const isFallback = state.configRaw._config_source === 'global_fallback';
   const active = state.configTab || 'project';
@@ -328,6 +357,8 @@ export function renderConfig() {
     loadPromptManagement();
   }
 
-  if (active === 'global') _attachModelManagement(pane);
+  // C-10: the Whisper model switch persists into project.yaml, so keep its
+  // control on the project tab where it belongs (and where saves include it).
+  if (active === 'project') _attachModelManagement(pane);
   _bindSectionCollapse(pane);
 }

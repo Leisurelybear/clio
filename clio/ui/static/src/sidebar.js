@@ -166,11 +166,13 @@ async function selectConfig() {
       state.configRaw = null;
       state.configGlobal = global || {};
       state.configProject = null;
+      state.configProjectBaseline = null;
       state._needsConfigInit = true;
     } else {
       state.configRaw = raw;
       state.configGlobal = global || {};
       state.configProject = project || {};
+      state.configProjectBaseline = project || {};
       state._needsConfigInit = false;
     }
   } catch (e) {
@@ -178,6 +180,7 @@ async function selectConfig() {
     state.configRaw = {};
     state.configGlobal = {};
     state.configProject = {};
+    state.configProjectBaseline = {};
     state._needsConfigInit = false;
   }
   updateEntityUI();

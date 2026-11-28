@@ -1,0 +1,39 @@
+{
+  "//": "O-06: JS type checking is enabled for the dependency-light frontend modules whose full import graph is clean. The remaining UI modules still have pre-existing DOM/JSDoc errors; npm run typecheck runs this config in addition to tsconfig.json.",
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": [],
+    "skipLibCheck": true,
+    "noImplicitAny": false,
+    "strict": false
+  },
+  "include": [
+    "clio/ui/static/src/editor-model-prices.js",
+    "clio/ui/static/src/i18n.js",
+    "clio/ui/static/src/latest.js",
+    "clio/ui/static/src/logs-buffer.js",
+    "clio/ui/static/src/logs-filter.js",
+    "clio/ui/static/src/logs-history.js",
+    "clio/ui/static/src/offline-media.js",
+    "clio/ui/static/src/plan-waveform.js",
+    "clio/ui/static/src/runner-stage-model.js",
+    "clio/ui/static/src/runner-task-session.js",
+    "clio/ui/static/src/select-btn.js",
+    "clio/ui/static/src/sidebar-video-filter.js",
+    "clio/ui/static/src/state.js",
+    "clio/ui/static/src/subtitle-settings.js",
+    "clio/ui/static/src/theme.js",
+    "clio/ui/static/src/transcription-status.js",
+    "clio/ui/static/src/url-params.js",
+    "clio/ui/static/src/video-fade.js",
+    "clio/ui/static/src/video-menu.js",
+    "clio/ui/static/src/video-selection.js",
+    "clio/ui/static/src/video-url.js"
+  ]
+}

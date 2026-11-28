@@ -62,15 +62,21 @@ export function renderPlanSubtitleSettings() {
   _subtitleSettingsFrame += 1;
   const frame = _subtitleSettingsFrame;
   const project = state.configProject || {};
+  // C-09: /api/config/project replaces the whole file. Merge subtitle changes
+  // into the last server-read baseline so unsaved edits from the settings page
+  // are never written to disk by this focused control.
+  const currentBaseline = () => state.configProjectBaseline || project;
   // Latest-write-wins serializer: concurrent/pending saves cannot land out of
   // order, and only the freshest panel render may update UI after completion.
-  const save = serializeLatestWrites((merged) => api('PUT', '/api/config/project', merged));
+  const save = serializeLatestWrites((payload) => api('PUT', '/api/config/project', payload));
   renderSubtitleSettingsPanel(wrap, {
     config: project,
     onChange: (updates) => {
-      const merged = mergeSubtitleSettings(state.configProject, updates);
-      state.configProject = merged;
-      save(merged).then(() => {
+      const payload = mergeSubtitleSettings(currentBaseline(), updates);
+      // Keep the local UI model in sync without letting it become the write base.
+      state.configProject = mergeSubtitleSettings(state.configProject, updates);
+      save(payload).then(() => {
+        state.configProjectBaseline = payload;
         if (frame === _subtitleSettingsFrame && state.currentEntity === 'plan') {
           setStatus(t('viewer.subtitle_style_saved'), 'ok');
           renderPlanSubtitleFromState();

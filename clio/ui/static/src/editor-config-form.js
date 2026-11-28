@@ -13,6 +13,8 @@ function _renderTaskBinding(tasks, providersObj, descs, opts = {}) {
 }
 const ADVANCED_TOGGLE_KEY = 'vlog-config-show-advanced';
 let _configSchema = null;
+let _schemaPromise = null;
+let _schemaStatus = 'idle'; // idle | loading | loaded | failed
 
 export function _isAdvancedVisible() {
   return localStorage.getItem(ADVANCED_TOGGLE_KEY) === 'true';
@@ -32,16 +34,45 @@ function _schemaField(path, layer = 'project') {
   return null;
 }
 
-export async function _loadConfigSchema() {
-  if (_configSchema) return _configSchema;
-  try {
-    _configSchema = await api('GET', '/api/config/schema');
-  } catch { _configSchema = null; }
-  return _configSchema;
+function _isSchema(value) {
+  return Boolean(value) && typeof value === 'object'
+    && (Array.isArray(value.project) || Array.isArray(value.global));
+}
+
+export function _loadConfigSchema() {
+  if (_configSchema) return Promise.resolve(_configSchema);
+  if (_schemaPromise) return _schemaPromise;
+  _schemaStatus = 'loading';
+  _schemaPromise = (async () => {
+    try {
+      const schema = await api('GET', '/api/config/schema');
+      _configSchema = _isSchema(schema) ? schema : null;
+      _schemaStatus = _configSchema ? 'loaded' : 'failed';
+    } catch {
+      _configSchema = null;
+      _schemaStatus = 'failed';
+    } finally {
+      _schemaPromise = null;
+    }
+    return _configSchema;
+  })();
+  return _schemaPromise;
 }
 
 export function getConfigSchema() {
   return _configSchema;
+}
+
+/** Whether the schema request is pending, resolved, or failed (C-05). */
+export function _schemaLoadStatus() {
+  return _schemaStatus;
+}
+
+/** Test/tooling helper: forget the cached schema and its load state. */
+export function _resetConfigSchema() {
+  _configSchema = null;
+  _schemaPromise = null;
+  _schemaStatus = 'idle';
 }
 
 /**

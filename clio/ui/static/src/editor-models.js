@@ -13,6 +13,25 @@ let _installPollTimer = null;
 let _installTaskId = null;
 let _installTaskUnsubscribe = null;
 
+/**
+ * C-10: /api/whisper/model writes whisper.model_size into project.yaml. Keep
+ * both the live config and the server-read baseline in sync so a later project
+ * settings save cannot write the old value back.
+ */
+export function applyWhisperModelToProjectState(modelSize) {
+  const apply = (cfg) => {
+    if (!cfg || typeof cfg !== 'object') return cfg;
+    const whisper = cfg.whisper && typeof cfg.whisper === 'object' ? { ...cfg.whisper } : {};
+    whisper.model_size = modelSize;
+    return { ...cfg, whisper };
+  };
+  state.configProject = apply(state.configProject) || { whisper: { model_size: modelSize } };
+  if (state.configProjectBaseline) {
+    state.configProjectBaseline = apply(state.configProjectBaseline);
+  }
+  return state.configProject;
+}
+
 function _clearWhisperTaskSubscription() {
   if (_installTaskUnsubscribe) {
     _installTaskUnsubscribe();
@@ -194,6 +213,7 @@ export async function loadModelManagement() {
         try {
           const r = await api('PUT', '/api/whisper/model', { model_size: newModel });
           if (r.ok) {
+            applyWhisperModelToProjectState(r.model_size || newModel);
             setStatus(t('whisper_mgmt.switched', { model: newModel }), 'ok');
           } else {
             setStatus(t('whisper_mgmt.switch_failed', { detail: r.error || '' }), 'err');
