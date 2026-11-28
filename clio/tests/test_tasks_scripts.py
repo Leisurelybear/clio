@@ -653,6 +653,62 @@ def test_plan_voiceover_writes_json_and_markdown(cfg: AppConfig):
     assert "voice 0" in markdown
 
 
+def test_plan_voiceover_review_flags_over_speed_segment(cfg: AppConfig):
+    from clio.tasks.scripts import run_generate_plan_voiceovers
+
+    _write_plan_voiceover_inputs(cfg)
+    spoken = "一二三四五六七八九十" * 5  # 50 chars over a 10-second clip
+
+    def fake_generate(*args, **kwargs):
+        segment = _fake_plan_voiceover(*args, **kwargs)
+        segment["voiceover"] = spoken
+        segment["duration_sec"] = 10.0
+        return segment
+
+    with patch("clio.tasks.scripts.generate_plan_voiceover", side_effect=fake_generate):
+        result = run_generate_plan_voiceovers(cfg, day_label="day1")
+
+    assert result is not None
+    speed_issues = [issue for issue in result["review"]["issues"] if issue["source"] == "speed"]
+    assert len(speed_issues) == 1
+    assert speed_issues[0]["chars_per_sec"] > 3.5
+    assert speed_issues[0]["position"] == 0
+
+    saved = json.loads((cfg.scripts_dir / "day1_plan_voiceover.json").read_text(encoding="utf-8"))
+    assert saved["segments"][0]["voiceover"] == spoken
+    assert saved["review"] == result["review"]
+    assert spoken in (cfg.scripts_dir / "day1_plan_voiceover.md").read_text(encoding="utf-8")
+
+
+def test_plan_voiceover_review_includes_ai_issues_without_rewriting_text(cfg: AppConfig):
+    from clio.tasks.scripts import run_generate_plan_voiceovers
+
+    _write_plan_voiceover_inputs(cfg)
+    ai_message = "口播与当前片段画面不符"
+    ai_payload = json.dumps(
+        {"issues": [{"position": 0, "code": "content_mismatch", "message": ai_message}]},
+        ensure_ascii=False,
+    )
+    provider = MagicMock(provider_id="stub")
+    with (
+        patch("clio.tasks.scripts.generate_plan_voiceover", side_effect=_fake_plan_voiceover),
+        patch("clio.tasks.scripts.get_task_provider", return_value=(provider, "model")),
+        patch("clio.tasks.scripts._call_ai", return_value=ai_payload),
+    ):
+        result = run_generate_plan_voiceovers(cfg, day_label="day1")
+
+    assert result is not None
+    ai_issues = [issue for issue in result["review"]["issues"] if issue["source"] == "ai"]
+    assert [issue["message"] for issue in ai_issues] == [ai_message]
+
+    saved = json.loads((cfg.scripts_dir / "day1_plan_voiceover.json").read_text(encoding="utf-8"))
+    assert saved["segments"][0]["voiceover"] == "voice 0"
+    assert saved["review"]["issues"] == result["review"]["issues"]
+    markdown = (cfg.scripts_dir / "day1_plan_voiceover.md").read_text(encoding="utf-8")
+    assert ai_message in markdown
+    assert "voice 0" in markdown
+
+
 def test_plan_voiceover_same_lineage_skips_without_ai(cfg: AppConfig):
     from clio.tasks.scripts import run_generate_plan_voiceovers
 

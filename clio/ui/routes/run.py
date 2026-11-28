@@ -81,6 +81,7 @@ def _ensure_run_handlers(manager: TaskManager) -> None:
         concurrency_key=project_artifact_key,
         max_concurrency=1,
         cancellable=True,
+        prepare_retry=_prepare_rerun,
     )
 
 
@@ -110,14 +111,18 @@ def _prepare_pipeline_retry(task, cfg=None) -> dict[str, Any]:
     if not data.get("run_config_fingerprint") or pipeline_config_fingerprint(cfg) != data["run_config_fingerprint"]:
         raise ValueError(t("task.resume_config_changed"))
     cfg.analyze.skip_existing = True
+    # Force/overwrite is an explicit user choice: keep it for the items this
+    # continuation still has to process, so a stale artifact cannot make an
+    # unfinished item look complete. Approvals are never carried forward.
+    force = bool(data.get("overwrite", False))
     for key in (
-        "overwrite",
         "confirm_plan_overwrite",
         "confirm_artifact_overwrite",
         "confirm_legacy_audio_removal",
         "confirm_analysis_rerun",
     ):
         data[key] = False
+    data["overwrite"] = force
     data["resume"] = True
     options = _RunStartOptions(
         proj_dir=Path(task.project_path or data["project_dir"]),
@@ -127,7 +132,7 @@ def _prepare_pipeline_retry(task, cfg=None) -> dict[str, Any]:
         steps=data.get("steps"),
         files_list=data.get("files"),
         all_days=bool(data.get("all_days")),
-        overwrite=False,
+        overwrite=force,
         confirm_plan_overwrite=False,
         confirm_artifact_overwrite=False,
         confirm_legacy_audio_removal=False,
@@ -141,6 +146,42 @@ def _prepare_pipeline_retry(task, cfg=None) -> dict[str, Any]:
     preflight = preflight_config_media_deps(cfg, required=media_dependencies_for_steps(options.steps))
     if not preflight["ok"]:
         raise ValueError(str(media_dependency_error(preflight)["error"]))
+    return data
+
+
+def _prepare_rerun(task, cfg=None) -> dict[str, Any]:
+    """Revalidate a single-video rerun's overwrite approval before replaying it.
+
+    A retry must not reuse the confirmation given for an earlier failure: the
+    user may have edited the artifact in between. The approval is cleared and
+    the same overwrite scan used by submission runs again.
+    """
+    data = dict(task.input_data)
+    data["confirm_artifact_overwrite"] = False
+    proj_dir = Path(task.project_path or data["project_dir"])
+    if cfg is None:
+        cfg = load_config(data.get("config_path") or "config.yaml", project_dir=proj_dir)
+    cfg = copy.deepcopy(cfg)
+    original_raw = str(data.get("original_video") or "")
+    if not original_raw:
+        raise ValueError(f"original video not found: {data.get('video_basename', '')}")
+    options = _RerunOptions(
+        proj_dir=proj_dir,
+        cfg=cfg,
+        config_path=Path(data["config_path"]) if data.get("config_path") else None,
+        proj_out=_project_output_dir(proj_dir),
+        video_basename=str(data.get("video_basename") or ""),
+        task=str(data.get("task") or ""),
+        source_view="compressed",
+        index_value=None,
+        abspath_raw=original_raw,
+        confirm_artifact_overwrite=False,
+    )
+    confirmation = _rerun_artifact_confirmation(options, Path(original_raw))
+    if confirmation is not None:
+        payload, _status = confirmation
+        raise ValueError(str(payload["error"]))
+    data["rerun_confirmation_checked"] = True
     return data
 
 
@@ -179,6 +220,8 @@ def _run_pipeline_task(context) -> dict[str, Any]:
         else:
             tracker.error(f"pipeline failed: {e}")
         raise
+    if input_data.get("resume") and isinstance(result, dict):
+        result = {**result, "incremental_rerun": True}
     return result
 
 
@@ -186,6 +229,10 @@ def _run_rerun_task(context) -> dict[str, Any]:
     input_data = context.input_data
     cfg = _task_config(context)
     cfg.analyze.skip_existing = False
+    if input_data.get("rerun_confirmation_checked"):
+        # A retry approval was checked when submitted; recheck under task
+        # ownership in case the artifact changed before execution began.
+        _prepare_rerun(context.task, cfg)
     confirm_artifact_overwrite = bool(input_data.get("confirm_artifact_overwrite", False))
     video_basename = str(input_data["video_basename"])
     task_name = str(input_data["task"])

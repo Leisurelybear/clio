@@ -60,6 +60,28 @@ describe('runtime warning actions', () => {
     expect(renderVideoList).toHaveBeenCalledOnce();
   });
 
+  it('keeps the unsaved flag when the settings switch is cancelled', async () => {
+    const { state } = await import('../state.js');
+    const { createRuntimeWarningsController } = await import('../runtime-warning-actions.js');
+    state.dirty = true;
+    const selectConfig = vi.fn(async () => false);
+    const controller = createRuntimeWarningsController({
+      loadFfmpegDeps: vi.fn(),
+      renderVideoList: vi.fn(),
+      selectConfig,
+    });
+
+    await controller.handleRuntimeWarningAction('go-settings-keys');
+
+    expect(selectConfig).toHaveBeenCalledOnce();
+    expect(state.dirty).toBe(true);
+
+    // A later, completed switch still clears the flag and renders the config tab.
+    selectConfig.mockResolvedValueOnce(true);
+    await controller.handleRuntimeWarningAction('go-settings-keys');
+    expect(state.dirty).toBe(false);
+  });
+
   it('opens the managed ffmpeg installer from a runtime warning action', async () => {
     const { openFfmpegInstallDialog } = await import('../ffmpeg-install.js');
     const { createRuntimeWarningsController } = await import('../runtime-warning-actions.js');

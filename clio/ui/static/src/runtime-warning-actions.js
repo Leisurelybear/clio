@@ -44,7 +44,8 @@ export function createRuntimeWarningsController({ loadFfmpegDeps, renderVideoLis
       return;
     }
     if (actionId === 'go-settings-keys') {
-      await selectConfig();
+      const switched = await selectConfig();
+      if (!switched) return;
       state.configTab = 'global';
       clearDirty();
       const { renderConfig } = await import('./editor-config.js');
@@ -52,7 +53,8 @@ export function createRuntimeWarningsController({ loadFfmpegDeps, renderVideoLis
       return;
     }
     if (actionId === 'go-settings-tasks') {
-      await selectConfig();
+      const switched = await selectConfig();
+      if (!switched) return;
       state.configTab = 'global';
       clearDirty();
       const { renderConfig } = await import('./editor-config.js');

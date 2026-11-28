@@ -9,7 +9,7 @@ from typing import Any
 
 from clio._constants import VIDEO_EXTENSIONS
 from clio.artifact_guard import artifact_requires_overwrite_confirmation, read_reusable_artifact
-from clio.compress import analysis_compress_warnings
+from clio.compress import _resolve_upload_max_mb, analysis_compress_warnings, estimate_analysis_upload_mb
 from clio.config.models import AppConfig
 from clio.i18n import t
 from clio.identity import SEGMENT_SUFFIX_RE, is_legacy_split_path, prefer_canonical_compressed
@@ -612,9 +612,15 @@ def build_run_preview(
     # Surface the same compression-quality warning the config APIs return, so
     # the guided run can show it before any analysis work is queued.
     advice = analysis_compress_warnings(config)
+    upload_warnings = (
+        _upload_budget_warnings(config, _available_compress_sources(config, filtered_source_videos, files))
+        if "compress" in selected_steps
+        else []
+    )
     if advice:
         result["plan_advice"] = advice
-        result["warnings"] = advice
+    if advice or upload_warnings:
+        result["warnings"] = [*advice, *upload_warnings]
     return result
 
 
@@ -671,6 +677,41 @@ def _pending_compressed_originals(
         # Unverifiable output is treated as pending, matching the compress preview.
         return stems
     return {source.stem.lower() for source in available if _find_reusable(source, existing, config, ffprobe)[1] is None}
+
+
+def _upload_budget_warnings(config: AppConfig, sources: list[Path]) -> list[str]:
+    """Warn when a source's bitrate floor alone projects above the upload cap.
+
+    The estimate reuses the same size model as compression's budget selection,
+    so a long source is flagged before the user commits to a compress run.
+    """
+    if not sources:
+        return []
+    cap_mb = _resolve_upload_max_mb(config)
+    try:
+        ffprobe = resolve_binary(config.paths.ffprobe, "ffprobe")
+    except (OSError, TypeError, ValueError):
+        return []
+    warnings: list[str] = []
+    for source in sources:
+        try:
+            duration_sec = get_duration_sec(source, ffprobe)
+        except (OSError, subprocess.SubprocessError, TypeError, ValueError):
+            continue
+        estimated_mb = estimate_analysis_upload_mb(config, duration_sec)
+        if estimated_mb > cap_mb:
+            warnings.append(
+                t(
+                    "api.preview_upload_budget_overflow",
+                    {
+                        "name": source.name,
+                        "minutes": f"{duration_sec / 60:.1f}",
+                        "size": f"{estimated_mb:.0f}",
+                        "limit": f"{cap_mb:g}",
+                    },
+                )
+            )
+    return warnings
 
 
 def _pending_transcript_stems(config: AppConfig, compressed_videos: list[Path]) -> set[str]:
@@ -1276,6 +1317,7 @@ def _compress_step(
     available = _available_compress_sources(config, source_videos, files)
     missing = [source for source in source_videos if source.stem.lower() not in {s.stem.lower() for s in available}]
     warnings = [t("api.preview_compress_offline_sources", {"count": len(missing)})] if missing else []
+    warnings.extend(_upload_budget_warnings(config, available))
     total = len(available)
 
     if force:

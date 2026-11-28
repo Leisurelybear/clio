@@ -150,7 +150,7 @@ async function selectRun() {
 
 async function selectConfig() {
   if (state.dirty) {
-    if (!(await confirmDialog(t('sidebar.dirty.config')))) return;
+    if (!(await confirmDialog(t('sidebar.dirty.config')))) return false;
   }
   if (state.previewActive) stopPreview();
   $('player-pane').classList.remove('plan-mode');
@@ -187,6 +187,7 @@ async function selectConfig() {
   updateSelectBtnVisibility();
   import('./editor.js').then(mod => mod.renderActiveTab());
   saveProject();
+  return true;
 }
 
 async function selectLogs() {

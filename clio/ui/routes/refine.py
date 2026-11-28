@@ -4,13 +4,23 @@ from __future__ import annotations
 
 import json
 import threading
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from clio.ai.token_usage import FileTokenUsageStore
 from clio.analyze import refine_script, refine_text
 from clio.i18n import t
+from clio.task_center.executor import project_artifact_key
+from clio.task_center.manager import TaskManager
+from clio.task_center.models import TaskStatus
+from clio.task_center.store import TaskQuery
 from clio.tasks.refine import _load_analysis_for_script
-from clio.ui.services.file_service import save_with_version, version_headers
+from clio.ui.services.file_service import (
+    ArtifactConflictError,
+    request_version,
+    save_with_version,
+    version_headers,
+)
 
 if TYPE_CHECKING:
     from clio.ui.handler_protocol import HandlerProtocol
@@ -32,6 +42,39 @@ def _mark_busy(path: str, busy: bool) -> None:
             _refining.discard(path)
 
 
+def _project_is_busy(handler: HandlerProtocol, project_id: str) -> bool:
+    """True when another task owns this project's artifacts."""
+    try:
+        manager = handler._get_task_manager()
+    except (AttributeError, TypeError):
+        return False
+    if not isinstance(manager, TaskManager):
+        return False
+    key = f"project-artifacts:{project_id}"
+    tasks = manager.store.list(
+        TaskQuery(
+            statuses=(TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.CANCELLING),
+            visibility=None,
+            limit=200,
+        )
+    )
+    return any(project_artifact_key(task) == key for task in tasks)
+
+
+def _send_artifact_conflict(handler: HandlerProtocol, exc: ArtifactConflictError) -> None:
+    headers = version_headers(exc.current_version) if exc.current_version else None
+    handler._send_json(
+        {
+            "ok": False,
+            "code": "artifact_conflict",
+            "error": t("api.artifact_conflict"),
+            "current_version": exc.current_version,
+        },
+        409,
+        extra_headers=headers,
+    )
+
+
 def handle_post_refine(handler: HandlerProtocol, qs: dict[str, Any], obj: dict) -> None:
     """Handle POST /api/refine.
 
@@ -49,6 +92,11 @@ def handle_post_refine(handler: HandlerProtocol, qs: dict[str, Any], obj: dict) 
     context_override = raw_context or None
 
     proj_dir = handler._resolve_project_dir(qs)
+    if _project_is_busy(handler, str(Path(proj_dir).resolve())):
+        return handler._send_json(
+            {"ok": False, "error": t("task.project_busy"), "code": "project_busy"},
+            409,
+        )
     proj_out = handler._get_project_output(proj_dir)
     p = handler._resolve_texts(fname, proj_out) if ftype == "texts" else handler._resolve_in("scripts", fname, proj_out)
 
@@ -84,7 +132,10 @@ def handle_post_refine(handler: HandlerProtocol, qs: dict[str, Any], obj: dict) 
         _mark_busy(abs_path, False)
 
     raw = json.dumps(refined, ensure_ascii=False, indent=2).encode("utf-8")
-    version = save_with_version(p, raw)
+    try:
+        version = save_with_version(p, raw, expected_version=request_version(handler))
+    except ArtifactConflictError as exc:
+        return _send_artifact_conflict(handler, exc)
 
     handler._send_json(
         {"ok": True, "data": refined, "version": version},
