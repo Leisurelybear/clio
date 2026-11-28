@@ -16,6 +16,7 @@ import {
   subscribeTask,
   subscribeTaskEvents,
   waitForTask,
+  _waitForTaskStream,
 } from '../task-center.js';
 
 let source;
@@ -67,9 +68,10 @@ describe('task center actions and stream', () => {
     stop();
   });
 
-  it('opens the SSE stream once with cookie auth (no token query) and isolates bad events', () => {
+  it('opens the SSE stream once with cookie auth (no token query) and isolates bad events', async () => {
     const seen = [];
     const stop = subscribeTaskEvents(payload => seen.push(payload));
+    await _waitForTaskStream();
 
     expect(source.url).toBe('/api/tasks/stream?after=0');
     expect(source.url).not.toContain('token=');
@@ -105,8 +107,9 @@ describe('task center actions and stream', () => {
     stop();
   });
 
-  it('keeps the task list sorted and bounded at 200 entries', () => {
+  it('keeps the task list sorted and bounded at 200 entries', async () => {
     subscribeTaskEvents(() => {});
+    await _waitForTaskStream();
     state.tasks = Array.from({ length: 200 }, (_, i) => ({ id: `old${i}`, status: 'succeeded' }));
 
     message({ seq: nextSeq(), task: { id: 'fresh', status: 'running', updated_at: '2099-01-01' }, event: { seq: 1 } });
@@ -194,6 +197,7 @@ describe('task center actions and stream', () => {
 
   it('merges live streamed tasks and prunes acknowledged sequences', async () => {
     subscribeTaskEvents(() => {});
+    await _waitForTaskStream();
     const liveSeq = nextSeq();
     message({ seq: liveSeq, task: { id: 'live', status: 'running', updated_at: '2099-01-01' }, event: { seq: 1 } });
 
@@ -329,6 +333,7 @@ describe('task center actions and stream', () => {
   it('appends streamed events to the open task detail once', async () => {
     const running = { id: 'a', status: 'running', kind: 'pipeline', title: 'A' };
     subscribeTaskEvents(() => {});
+    await _waitForTaskStream();
     api.mockResolvedValue({ task: running, events: [{ seq: 1, level: 'info', message: 'first' }] });
     await selectTask('a');
     expect(state.taskDetail.events).toHaveLength(1);
@@ -344,6 +349,7 @@ describe('task center actions and stream', () => {
     api.mockResolvedValue({ task: { id: 't1', status: 'running' }, events: [] });
     const listener = vi.fn();
     const stop = await subscribeTask('t1', listener);
+    await _waitForTaskStream();
     expect(listener).toHaveBeenCalledTimes(1);
 
     message({ seq: nextSeq(), task: { id: 'other', status: 'running' }, event: { seq: 1 } });
@@ -354,6 +360,7 @@ describe('task center actions and stream', () => {
   it('waits through non-terminal updates before resolving', async () => {
     api.mockResolvedValue({ task: { id: 't1', status: 'running' }, events: [] });
     const pending = waitForTask('t1');
+    await _waitForTaskStream();
 
     message({ seq: nextSeq(), task: { id: 't1', status: 'running' }, event: { seq: 1 } });
     message({ seq: nextSeq(), task: { id: 't1', status: 'succeeded' }, event: { seq: 2 } });
@@ -366,6 +373,7 @@ describe('task center actions and stream', () => {
     const events = Array.from({ length: 300 }, (_, index) => ({ seq: index + 1, message: `e${index}` }));
     api.mockResolvedValue({ task: running, events });
     subscribeTaskEvents(() => {});
+    await _waitForTaskStream();
     await selectTask('a');
     expect(state.taskDetail.events).toHaveLength(300);
 

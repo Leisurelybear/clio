@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../api.js', () => ({ api: vi.fn() }));
 
 import { api } from '../api.js';
-import { subscribeTask } from '../task-center.js';
+import { subscribeTask, _waitForTaskStream } from '../task-center.js';
 
 let source;
 
@@ -29,6 +29,7 @@ describe('task lifecycle subscription', () => {
     const listener = vi.fn();
 
     const stop = await subscribeTask('task-1', listener);
+    await _waitForTaskStream();
 
     expect(listener).toHaveBeenCalledTimes(1);
     expect(listener.mock.calls[0][0].snapshot).toBe(true);

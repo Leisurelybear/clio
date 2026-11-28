@@ -46,7 +46,73 @@ let _statusQueue = Promise.resolve();
 let _lastRunAllDays = false;
 let _guidedSkippedSteps = new Set();
 
+// Run button lifecycle. A preview refresh must never re-enable Start while a
+// submit is in flight, and a progress event must never re-enable Cancel once
+// cancellation has been requested.
+let _runPhase = 'idle'; // idle | starting | running | cancel
+let _startEnabled = false;
+let _staleTimer = null;
+const _notifiedRunTasks = new Set();
+const TERMINAL_RUN_STATUSES = new Set(['done', 'error', 'cancelled']);
+const STALE_AFTER_MS = 60000;
+const STALE_CHECK_MS = 1000;
+
 function currentProject() { return state.currentProjectDir || state.config?.project_dir || ''; }
+
+/** Single writer for the run/cancel button disabled state. */
+function applyButtonRun() {
+  const startBtn = $('btn-run-start');
+  const cancelBtn = $('btn-run-cancel');
+  if (startBtn) {
+    const busy = _runPhase !== 'idle';
+    startBtn.disabled = busy || !_startEnabled;
+    if (busy) startBtn.textContent = t(_runPhase === 'starting' ? 'run.starting' : 'run.btn.running');
+  }
+  if (cancelBtn) {
+    const cancelling = _runPhase === 'cancel';
+    const show = _runPhase === 'running' || cancelling;
+    cancelBtn.style.display = show ? '' : 'none';
+    cancelBtn.disabled = cancelling;
+    const label = cancelling ? t('run.cancelling') : t('common.cancel');
+    if (show && cancelBtn.innerHTML !== label) cancelBtn.innerHTML = label;
+  }
+}
+
+function setRunPhase(phase) {
+  _runPhase = phase;
+  if (phase === 'running') _startStaleTimer();
+  else _stopStaleTimer();
+  applyButtonRun();
+}
+
+function _resetStartButton() {
+  setRunPhase('idle');
+  updateRunStartButtonState();
+}
+
+function _startStaleTimer() {
+  if (_staleTimer) return;
+  _staleTimer = setInterval(() => {
+    if (_runPhase !== 'running') { _stopStaleTimer(); return; }
+    const snap = _lastProgressSnapshot;
+    if (!snap || snap.notified || Date.now() - snap.timestamp <= STALE_AFTER_MS) return;
+    snap.notified = true;
+    const warn = $('stale-warn');
+    if (warn) warn.style.display = '';
+    const link = $('link-stale-settings');
+    if (link) link.onclick = (e) => {
+      e.preventDefault();
+      import('./sidebar.js').then(mod => mod.selectConfig());
+    };
+    addToast(t('run.stale_hint'), 'warning', undefined, { persist: false });
+  }, STALE_CHECK_MS);
+}
+
+function _stopStaleTimer() {
+  if (_staleTimer === null) return;
+  clearInterval(_staleTimer);
+  _staleTimer = null;
+}
 
 function syncRunProject() {
   if (_taskSession.resetProject(currentProject())) {
@@ -59,6 +125,10 @@ function syncRunProject() {
     _lastRunAllDays = false;
     _lastProgressSnapshot = null;
     _statusQueue = Promise.resolve();
+    _stopStaleTimer();
+    _runPhase = 'idle';
+    _startEnabled = false;
+    _notifiedRunTasks.clear();
   }
 }
 
@@ -354,7 +424,8 @@ function renderRun() {
     const next = nextIncompleteStage(currentStageModel());
     return startRun(!_customRun && _lastRunPreview && next ? next.steps : undefined);
   };
-  if (_runActive) { runBtn.disabled = true; runBtn.textContent = t('run.btn.running'); }
+  if (_runActive) setRunPhase('running');
+  else applyButtonRun();
   const cancelBtn = $('btn-run-cancel');
   if (cancelBtn) cancelBtn.onclick = cancelRun;
   _subscribeManagedRunEvents();
@@ -492,14 +563,17 @@ function updateRunGuide() {
       : '';
   }
   const btn = $('btn-run-start');
-  if (btn && !_runActive && !_customRun && !_lastRunPreview) {
-    btn.disabled = true;
+  const busy = _runPhase !== 'idle';
+  if (btn && !busy && !_customRun && !_lastRunPreview) {
+    _startEnabled = false;
     btn.textContent = t(_previewFailed ? 'run.guide.preview_failed' : 'run.preview.generating');
   }
-  if (btn && !_runActive && !_customRun && _lastRunPreview) {
+  if (btn && !busy && !_customRun && _lastRunPreview) {
     btn.textContent = next ? t('run.guide.next', { stage: t(`run.stage.${next.key}`) }) : t('run.guide.all_current');
-    btn.disabled = !next || ['blocked', 'unknown'].includes(next.status) || (state.selectionMode && !state.selectedFiles.length);
+    _startEnabled = !!next && !['blocked', 'unknown'].includes(next.status)
+      && !(state.selectionMode && !state.selectedFiles.length);
   }
+  applyButtonRun();
 }
 
 function updateRunStartButtonState() {
@@ -507,9 +581,12 @@ function updateRunStartButtonState() {
   if (!btn || _runActive) return;
   const noSelection = state.selectionMode && state.selectedFiles.length === 0;
   toggleDayScopeInputs();
-  btn.disabled = noSelection;
-  btn.innerHTML = getRunButtonText();
-  btn.title = noSelection ? t('run.pick_first_title') : '';
+  _startEnabled = !noSelection;
+  if (_runPhase === 'idle') {
+    btn.innerHTML = getRunButtonText();
+    btn.title = noSelection ? t('run.pick_first_title') : '';
+  }
+  applyButtonRun();
   updateRunGuide();
 }
 
@@ -654,8 +731,23 @@ function runConfirmationMessage(code, body, options) {
   return null;
 }
 
+/** A second start can be rejected because the first task is still running. */
+function isProjectBusyStartError(error) {
+  if (error?.status !== 409) return false;
+  if (error?.body?.code === 'project_busy') return true;
+  // /api/run/start reports a busy project with a bare 409 and no code; every
+  // coded 409 is an artifact confirmation the caller can accept or decline.
+  return !error?.body?.code;
+}
+
 async function handleRunStartConfirmationError(error, options) {
   if (error?.status !== 409) return 'none';
+  if (isProjectBusyStartError(error)) {
+    // Reflect the already-running task instead of telling the user that the
+    // second click failed while the first task is still in progress.
+    await _syncManagedRunTask();
+    return 'busy';
+  }
   const code = error?.body?.code;
   const flag = RUN_CONFIRMATION_FLAGS[code];
   if (!flag || options[flag]) return 'none';
@@ -676,12 +768,11 @@ async function startRun(stageSteps) {
     addToast(t('run.btn.pick_first'), 'warning', undefined, { persist: false });
     return;
   }
-  btn.disabled = true;
-  btn.textContent = t('run.starting');
+  setRunPhase('starting');
   const options = collectRunOptions();
   if (Array.isArray(stageSteps)) options.steps = stageSteps;
   if (!options.steps.length) {
-    updateRunStartButtonState();
+    _resetStartButton();
     setStatus(t('run.need_steps'), 'warn');
     return;
   }
@@ -690,7 +781,7 @@ async function startRun(stageSteps) {
     const msg = state.deps.detail || t('run.deps_required', { items: missingMediaDeps.join(t('common.list_separator')) });
     setStatus(msg, 'warn');
     addToast(msg, 'warning', 6000, { persist: false });
-    updateRunStartButtonState();
+    _resetStartButton();
     return;
   }
   try {
@@ -704,7 +795,7 @@ async function startRun(stageSteps) {
       if (needsPlanOverwriteConfirmation(preview, options)) {
         const day = preview.plan_overwrite.day_label || options.day_label;
         if (!(await confirmDialog(t('run.confirm_plan_overwrite', { day }), { danger: true }))) {
-          updateRunStartButtonState();
+          _resetStartButton();
           return;
         }
         options.confirm_plan_overwrite = true;
@@ -712,7 +803,7 @@ async function startRun(stageSteps) {
       if (needsArtifactOverwriteConfirmation(preview, options)) {
         const items = (preview.artifact_overwrite.items || []).join(t('common.list_separator'));
         if (!(await confirmDialog(t('run.confirm_artifact_overwrite', { items }), { danger: true }))) {
-          updateRunStartButtonState();
+          _resetStartButton();
           return;
         }
         options.confirm_artifact_overwrite = true;
@@ -724,7 +815,7 @@ async function startRun(stageSteps) {
           voiceover_count: Number(risk.voiceover_count || 0),
           compress_count: Number(risk.compress_count || 0),
         }), { danger: true }))) {
-          updateRunStartButtonState();
+          _resetStartButton();
           return;
         }
         options.confirm_legacy_audio_removal = true;
@@ -733,7 +824,7 @@ async function startRun(stageSteps) {
         if (!(await confirmDialog(t('run.confirm_analysis_rerun', {
           count: Number(preview.analysis_rerun.count || 0),
         }), { danger: true }))) {
-          updateRunStartButtonState();
+          _resetStartButton();
           return;
         }
         options.confirm_analysis_rerun = true;
@@ -748,8 +839,14 @@ async function startRun(stageSteps) {
       r = await api('POST', '/api/run/start', options);
     } catch (e) {
       const outcome = await handleRunStartConfirmationError(e, options);
+      if (outcome === 'busy') {
+        // _syncManagedRunTask() moves the page into the running state when the
+        // first task was found; only clear a still-pending start otherwise.
+        if (stillCurrent() && _runPhase === 'starting') _resetStartButton();
+        return;
+      }
       if (outcome === 'declined') {
-        if (stillCurrent()) updateRunStartButtonState();
+        if (stillCurrent()) _resetStartButton();
         return;
       }
       if (outcome !== 'accepted' || !stillCurrent()) throw e;
@@ -758,9 +855,13 @@ async function startRun(stageSteps) {
     if (!stillCurrent()) return;
     if (r.ok) {
       _managedTaskId = r.task_id || r.task?.id || null;
-      if (_taskSession.finalized.has(_managedTaskId)) return;
+      if (_taskSession.finalized.has(_managedTaskId)) {
+        _resetStartButton();
+        return;
+      }
       renderManagedTaskLink();
       _runActive = true;
+      setRunPhase('running');
       _activePhase = '';
       _runLogs = [];
       _completedSteps = [];
@@ -784,13 +885,15 @@ async function startRun(stageSteps) {
     setStatus(msg, 'err');
     addToast(msg, 'error', 6000, { title: t('run.start_failed_title') });
     _runActive = false;
-    updateRunStartButtonState();
+    _resetStartButton();
   }
 }
 
 async function cancelRun() {
   const btn = $('btn-run-cancel');
-  if (btn) { btn.disabled = true; btn.innerHTML = t('run.cancelling'); }
+  // Keep both buttons disabled until a terminal status arrives. Progress
+  // events during cancellation must not make Cancel clickable again.
+  setRunPhase('cancel');
   try {
     const r = await api('POST', `/api/tasks/${encodeURIComponent(_managedTaskId)}/cancel`, {});
     const msg = r.message || t('run.cancel_requested');
@@ -800,7 +903,8 @@ async function cancelRun() {
     const msg = t('run.cancel_failed', { detail: e.message });
     setStatus(msg, 'err');
     addToast(msg, 'error', 6000, { title: t('run.cancel_failed_title') });
-    if (btn) { btn.disabled = false; btn.innerHTML = t('common.cancel'); }
+    setRunPhase('running');
+    if (btn) btn.innerHTML = t('common.cancel');
   }
 }
 
@@ -847,7 +951,7 @@ function _sameRunProject(task) {
   return !project || !task?.project_id || String(task.project_id) === String(project);
 }
 
-function receiveManagedTask(task, payload = null, attach = false) {
+function receiveManagedTask(task, payload = null, attach = false, options = {}) {
   syncRunProject();
   if (!_sameRunProject(task) || !_taskSession.accept(task, { seq: payload?.seq, attach: attach || task.id === _managedTaskId })) return;
   if (_managedTaskId !== task.id) {
@@ -866,7 +970,7 @@ function receiveManagedTask(task, payload = null, attach = false) {
   // Await each finalizer; a snapshot and a stream event may arrive in either order.
   _statusQueue = _statusQueue.catch(() => {}).then(() => {
     if (task.id !== _managedTaskId || !_sameRunProject(task)) return;
-    return _handleRunStatus(status);
+    return _handleRunStatus(status, { restore: !!options.restore });
   });
 }
 
@@ -896,7 +1000,11 @@ async function _syncManagedRunTask() {
     const tasks = (result.tasks || []).filter(item => _sameRunProject(item));
     const task = tasks.find(item => ['queued', 'running', 'cancelling'].includes(item.status)) || tasks[0];
     if (task) {
-      receiveManagedTask(task, null, true);
+      // A snapshot belongs to history: render its results without replaying
+      // the completion toast or reloading the artifact lists on every refresh.
+      const terminal = TERMINAL_RUN_STATUSES.has(_taskToRunStatus(task).status);
+      if (terminal) _notifiedRunTasks.add(task.id);
+      receiveManagedTask(task, null, true, { restore: terminal });
     }
   } catch { /* compatibility fallback handles older servers */ }
 }
@@ -962,15 +1070,20 @@ async function _showTranscriptionFailureNotice(prog) {
 
 export async function _handleRunStatus(s, { restore = false } = {}) {
   if (s.project_id && !_sameRunProject({ project_id: s.project_id })) return;
-  if (!restore && ['done', 'error', 'cancelled'].includes(s.status) && !_taskSession.finalize(s.task_id)) return;
-  const project = currentProject();
   const taskId = s.task_id;
+  if (!restore && TERMINAL_RUN_STATUSES.has(s.status)) {
+    // A terminal snapshot already rendered its results; a replayed stream
+    // event for the same task must not notify or reload a second time.
+    if (taskId && _notifiedRunTasks.has(taskId)) return;
+    if (!_taskSession.finalize(s.task_id)) return;
+    if (taskId) _notifiedRunTasks.add(taskId);
+  }
+  const project = currentProject();
   const stillCurrent = () => project === currentProject() && (!taskId || taskId === _managedTaskId);
   const completedSteps = Array.isArray(s.steps) ? s.steps : _lastRunSteps;
   const completedDay = s.day_label || _lastRunDay;
   const completedAllDays = s.all_days ?? _lastRunAllDays;
   const prog = $('run-progress');
-  const btn = $('btn-run-start');
   // Terminal outcomes still refresh artifact lists and notify when Run is unmounted.
   const hasRunDom = !!prog;
   if (s.rerun) return;
@@ -979,12 +1092,8 @@ export async function _handleRunStatus(s, { restore = false } = {}) {
       _completedSteps = [];
       _lastProgressSnapshot = null;
       _runActive = false;
-      if (btn) {
-        btn.disabled = false;
-        updateRunStartButtonState();
-      }
-      const cancelBtn = $('btn-run-cancel');
-      if (cancelBtn) cancelBtn.style.display = 'none';
+      setRunPhase('idle');
+      updateRunStartButtonState();
       if (hasRunDom && !s.running) {
         prog.innerHTML = `<p class="muted">${t('run.no_run')}</p>`;
         renderProcessingState($('run-state-container'));
@@ -999,9 +1108,8 @@ export async function _handleRunStatus(s, { restore = false } = {}) {
       const stale = !s.running;
       if (stale) {
         _runActive = false;
+        setRunPhase('idle');
         updateRunStartButtonState();
-        const cancelBtn = $('btn-run-cancel');
-        if (cancelBtn) cancelBtn.style.display = 'none';
         if (hasRunDom) {
           const logsHtml = s.logs?.length ? `<div class="run-logs">${s.logs.map(l => `<div class="run-log-line">${escapeHtml(l)}</div>`).join('')}</div>` : '';
           prog.innerHTML = `
@@ -1014,9 +1122,10 @@ export async function _handleRunStatus(s, { restore = false } = {}) {
           renderProcessingState($('run-state-container'));
         }
       } else {
-        if (btn) { btn.disabled = true; btn.textContent = t('run.btn.running'); }
-        const cancelBtn = $('btn-run-cancel');
-        if (cancelBtn) { cancelBtn.style.display = ''; cancelBtn.disabled = false; }
+        // A cancellation request is irreversible from the UI until the task
+        // reaches a terminal state; do not let a late progress event undo it.
+        if (_runPhase !== 'cancel') setRunPhase('running');
+        else applyButtonRun();
         if (hasRunDom) {
           const pct = Math.max(0, Math.min(100, Number.isFinite(s.progress_pct) ? s.progress_pct : s.total > 0 ? Math.round(s.current / s.total * 100) : 0));
           const eta = s.eta_sec ? t('run.eta', { sec: Math.round(s.eta_sec) }) : '';
@@ -1031,27 +1140,20 @@ export async function _handleRunStatus(s, { restore = false } = {}) {
             ${staleWarningHtml(s.phase)}
             ${logsHtml}
           `;
-          // 超时停滞检测：如果 current/total/message 无变化超过 60 秒，显示提示
+          // Progress events refresh the staleness clock. The interval started
+          // with the run performs the actual 60-second check, so the warning
+          // also appears when no new events arrive at all.
           const snapKey = s.current + '/' + s.total + '/' + s.message;
-          const now = Date.now();
-          if (!_lastProgressSnapshot || _lastProgressSnapshot.key !== snapKey) {
-            _lastProgressSnapshot = { key: snapKey, timestamp: now };
-          } else if (now - _lastProgressSnapshot.timestamp > 60000) {
-            var staleEl = $('stale-warn');
-            if (staleEl) staleEl.style.display = '';
-            var staleSettingsLink = $('link-stale-settings');
-            if (staleSettingsLink) {
-              staleSettingsLink.onclick = function(e) { e.preventDefault(); import('./sidebar.js').then(function(s) { s.selectConfig(); }); };
-            }
-          }
+          _lastProgressSnapshot = { key: snapKey, timestamp: Date.now(), notified: false };
+          const staleEl = $('stale-warn');
+          if (staleEl) staleEl.style.display = 'none';
         }
       }
     } else if (s.status === 'done') {
       _lastProgressSnapshot = null;
       _runActive = false;
+      setRunPhase('idle');
       updateRunStartButtonState();
-      const cancelBtn = $('btn-run-cancel');
-      if (cancelBtn) cancelBtn.style.display = 'none';
       if (hasRunDom) {
         const logsHtml = s.logs?.length ? `<div class="run-logs">${s.logs.map(l => `<div class="run-log-line">${escapeHtml(l)}</div>`).join('')}</div>` : '';
         prog.innerHTML = `<p class="ok">✓ ${t('run.done')}</p><p>${escapeHtml(s.message || '')}</p>${logsHtml}`;
@@ -1091,9 +1193,8 @@ export async function _handleRunStatus(s, { restore = false } = {}) {
       _activePhase = '';
       _lastProgressSnapshot = null;
       _runActive = false;
+      setRunPhase('idle');
       updateRunStartButtonState();
-      const cancelBtn = $('btn-run-cancel');
-      if (cancelBtn) cancelBtn.style.display = 'none';
       if (hasRunDom) {
         const logsHtml = s.logs?.length ? `<div class="run-logs">${s.logs.map(l => `<div class="run-log-line">${escapeHtml(l)}</div>`).join('')}</div>` : '';
         prog.innerHTML = `<p class="warn">⏹ ${t('run.cancelled')}</p><p>${escapeHtml(s.message || '')}</p>${logsHtml}`;
@@ -1112,9 +1213,8 @@ export async function _handleRunStatus(s, { restore = false } = {}) {
       _activePhase = '';
       _lastProgressSnapshot = null;
       _runActive = false;
+      setRunPhase('idle');
       updateRunStartButtonState();
-      const cancelBtn = $('btn-run-cancel');
-      if (cancelBtn) cancelBtn.style.display = 'none';
       if (hasRunDom) {
         const logsHtml = s.logs?.length ? `<div class="run-logs">${s.logs.map(l => `<div class="run-log-line">${escapeHtml(l)}</div>`).join('')}</div>` : '';
         prog.innerHTML = `<p class="err">✗ ${t('run.error')}</p><p>${escapeHtml(s.message || '')}</p>${logsHtml}`;
@@ -1182,6 +1282,8 @@ async function _showRunCompletionTarget(steps, day = _lastRunDay, allDays = fals
 onLocaleChange(() => {
   if (!_runActive && state.currentEntity === 'run') renderRun();
 });
+
+if (typeof window !== 'undefined') window.addEventListener('beforeunload', _stopStaleTimer);
 
 export {
   renderRun,
