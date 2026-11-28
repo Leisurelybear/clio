@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import logging
 from typing import cast
 from unittest.mock import MagicMock
 
@@ -185,6 +186,26 @@ def test_retry_endpoint_creates_linked_task(tmp_path):
 class _DisconnectOnFlush(io.BytesIO):
     def flush(self):
         raise BrokenPipeError
+
+
+class _TimeoutOnFlush(io.BytesIO):
+    def flush(self):
+        raise TimeoutError("client stalled")
+
+
+def test_stream_client_timeout_logs_debug_and_returns(tmp_path, caplog):
+    """B-08: a stalled SSE client must not surface a TimeoutError traceback."""
+    manager = _manager(tmp_path)
+    manager.store.create(create_task(TaskKind.PIPELINE, "任务", task_id="task-1"))
+    handler = _Handler(manager)
+    handler.wfile = _TimeoutOnFlush()
+
+    with caplog.at_level(logging.DEBUG, logger="clio.ui.routes.tasks"):
+        handle_get_tasks_stream(_as_handler(handler), {"after": ["0"]})
+
+    assert handler.close_connection is True
+    assert "task event stream aborted by client" in caplog.text
+    assert "Traceback" not in caplog.text
 
 
 def test_stream_sends_cursor_event_and_public_task_snapshot(tmp_path):

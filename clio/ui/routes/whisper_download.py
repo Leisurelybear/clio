@@ -6,6 +6,7 @@ import contextvars
 import dataclasses
 import json
 import os
+import queue
 import re
 import subprocess
 import sys as _sys
@@ -125,6 +126,10 @@ def _pip_install_streaming(
     this does not block silently — pip output is surfaced line by line, and an
     elapsed-time counter keeps the UI moving during silent large downloads
     (pip buffers its progress bar when stdout is a pipe, not a TTY).
+
+    A daemon thread drains stdout into a queue, so the main loop never blocks
+    on ``read()``: it can honour cancel and emit heartbeats every 3 seconds
+    even while pip produces no output at all.
     """
     if _is_frozen():
         return False, t("api.whisper_frozen_install")
@@ -145,43 +150,74 @@ def _pip_install_streaming(
         )
     except OSError as e:
         return False, str(e)
-    stderr_tail = []
     assert proc.stdout is not None
+    lines: queue.Queue[str | None] = queue.Queue()
+    finished = threading.Event()
+
+    def _drain_stdout() -> None:
+        try:
+            for line in proc.stdout:
+                lines.put(line)
+        except (OSError, ValueError):
+            pass  # stream closed during shutdown
+        finally:
+            lines.put(None)  # EOF sentinel
+
+    def _watch_cancel() -> None:
+        """Wake the queued main loop immediately when cancel is requested."""
+        while not finished.wait(0.25):
+            if cancel.is_set():
+                lines.put(None)
+                return
+
+    reader = threading.Thread(target=_drain_stdout, name="clio-pip-reader", daemon=True)
+    watcher = threading.Thread(target=_watch_cancel, name="clio-pip-cancel", daemon=True)
+    reader.start()
+    watcher.start()
+
+    def _abort() -> tuple[bool, str]:
+        finished.set()
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        # The daemon reader may be blocked in read(); give it only a short
+        # grace period so cancellation never stalls on a silent child.
+        reader.join(timeout=0.1)
+        return False, t("api.whisper_cancelled")
+
+    stderr_tail: list[str] = []
     start = time.monotonic()
-    last_beat = 0.0
-    buf = ""
+    last_beat = start
     while True:
         if cancel.is_set():
-            proc.terminate()
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-            return False, t("api.whisper_cancelled")
-        chunk = proc.stdout.read(4096)
-        if not chunk:
+            return _abort()
+        try:
+            line = lines.get(timeout=1.0)
+        except queue.Empty:
+            line = ""
+        if line is None:
+            if cancel.is_set():
+                return _abort()
             break
-        buf += chunk
-        while "\n" in buf:
-            line, buf = buf.split("\n", 1)
-            line = line.rstrip("\r")
-            if not line.strip():
-                continue
-            stderr_tail.append(line)
+        text = line.rstrip("\r\n")
+        if text.strip():
+            stderr_tail.append(text)
             if len(stderr_tail) > 5:
                 stderr_tail.pop(0)
-            pct = _parse_pip_progress(line)
+            pct = _parse_pip_progress(text)
             _write_install_progress(
                 progress_path,
                 {
                     "status": "downloading",
                     "progress_pct": pct,
-                    "message": f"{label}: {line[:80]}",
+                    "message": f"{label}: {text[:80]}",
                 },
             )
             last_beat = time.monotonic()
         now = time.monotonic()
-        if now - last_beat > 3.0:
+        if now - last_beat >= 3.0:
             last_beat = now
             elapsed = int(now - start)
             _write_install_progress(
@@ -192,6 +228,7 @@ def _pip_install_streaming(
                     "message": t("api.whisper_download_waiting", {"label": label, "elapsed": elapsed}),
                 },
             )
+    finished.set()
     proc.wait()
     return proc.returncode == 0, "\n".join(stderr_tail[-3:])
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import logging
 import re
 import shutil
 import string
@@ -29,6 +30,8 @@ from clio.config.loader import _filter_project_only
 from clio.identity import SEGMENT_SUFFIX_RE
 from clio.utils import path_write_lock
 from clio.vmeta import VideoIndex, VideoMeta
+
+logger = logging.getLogger(__name__)
 
 
 def _normalized_relative_subdir(value: str | Path | None) -> str | None:
@@ -599,9 +602,10 @@ def send_video_range(handler, path: Path) -> None:
         else:
             start = int(start_s) if start_s else 0
             end = int(end_s) if end_s else size - 1
-        if start >= size or end >= size or start > end:
+        if start >= size or start > end:
             _send_range_not_satisfiable(handler, size)
             return
+        end = min(end, size - 1)
         length = end - start + 1
         if length <= 0:
             _send_range_not_satisfiable(handler, size)
@@ -633,8 +637,11 @@ def send_video_range(handler, path: Path) -> None:
                     break
                 handler.wfile.write(buf)
                 remaining -= len(buf)
-        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
-            pass
+        except (TimeoutError, OSError) as exc:
+            # A slow or vanished client must not produce a traceback or keep
+            # the handler alive; one debug line is enough to diagnose it.
+            logger.debug("video stream write aborted by client: %s: %s", type(exc).__name__, exc)
+            return
 
 
 def resolve_texts(

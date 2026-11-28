@@ -17,6 +17,7 @@ from clio.tasks.reindex import auto_reindex_if_needed
 from clio.ui.http_server import BoundedThreadingHTTPServer
 from clio.ui.server import make_handler, shutdown_task_manager
 from clio.ui.services.project_service import resolve_last_project_config
+from clio.utils import bypass_http_proxy
 
 
 @dataclass
@@ -99,7 +100,7 @@ def fetch_active_tasks(host: str, port: int, token: str = "") -> list[dict]:
         url = f"http://{host}:{port}/api/tasks?visibility=all&status=queued,running,cancelling&limit=200"
         if token:
             url = f"{url}&token={token}"
-        with urllib.request.urlopen(url, timeout=3) as resp:
+        with bypass_http_proxy(), urllib.request.urlopen(url, timeout=3) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         if not isinstance(payload, dict):
             return []
@@ -127,7 +128,7 @@ def request_task_cancel(host: str, port: int, token: str = "", task_id: str = ""
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=5):
+        with bypass_http_proxy(), urllib.request.urlopen(req, timeout=5):
             pass
     except (OSError, ValueError):
         pass

@@ -18,6 +18,7 @@ import urllib.request
 from pathlib import Path
 
 from clio.instance_probe import probe_web_ui
+from clio.utils import bypass_http_proxy
 
 LOCK_FILENAME = "clio.lock"
 WEB_PORT = 8765
@@ -111,7 +112,7 @@ def focus_first_instance(host: str, port: int, timeout: float = 3.0) -> bool:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with bypass_http_proxy(), urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status == 200
     except urllib.error.HTTPError:
         return True

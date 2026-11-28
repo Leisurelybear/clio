@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
 from typing import TYPE_CHECKING, Any
@@ -14,6 +15,8 @@ from clio.task_center.store import NotificationQuery
 
 if TYPE_CHECKING:
     from clio.ui.handler_protocol import HandlerProtocol
+
+logger = logging.getLogger(__name__)
 
 
 def _first(qs: dict[str, Any], key: str) -> str | None:
@@ -146,7 +149,9 @@ def handle_get_notifications_stream(handler: HandlerProtocol, qs: dict[str, Any]
                 handler.wfile.write(b": heartbeat\n\n")
                 handler.wfile.flush()
                 last_heartbeat = now
-    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+    except (TimeoutError, OSError) as exc:
+        # Client stalled past the socket timeout or disconnected mid-stream.
+        logger.debug("notification stream aborted by client: %s: %s", type(exc).__name__, exc)
         return
     finally:
         # A stream must not leave a keep-alive worker waiting for a next
