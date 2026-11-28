@@ -108,6 +108,41 @@ def normalized_progress(current: int, total: int) -> float | None:
     return round(min(current, total) / total * 100, 2)
 
 
+def _parse_task_time(value: str | None) -> dt.datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC_TZ)
+
+
+def estimate_task_eta_sec(
+    current: int,
+    total: int,
+    *,
+    started_at: str | None,
+    now: dt.datetime | None = None,
+) -> float | None:
+    """Remaining seconds from the observed wall-clock progress rate.
+
+    A task that has not started, has no total, or made no progress yet has no
+    usable estimate; the UI simply hides the ETA in those cases.
+    """
+    if total <= 0 or current <= 0:
+        return None
+    start = _parse_task_time(started_at)
+    if start is None:
+        return None
+    now = now or dt.datetime.now(UTC_TZ)
+    elapsed = (now - start).total_seconds()
+    if elapsed <= 0:
+        return None
+    remaining = elapsed * max(0, total - current) / current
+    return round(min(remaining, 86_400.0), 1)
+
+
 @dataclass(frozen=True, slots=True)
 class TaskRecord:
     id: str
@@ -129,6 +164,9 @@ class TaskRecord:
     current: int = 0
     total: int = 0
     progress_pct: float | None = None
+    # Estimated remaining seconds, refreshed on progress updates. Persisted
+    # records leave it NULL, so the public view derives it from timestamps.
+    eta_sec: float | None = None
     message: str = ""
     cancellable: bool = False
     cancel_requested: bool = False
@@ -185,6 +223,9 @@ class TaskRecord:
             "current": self.current,
             "total": self.total,
             "progress_pct": self.progress_pct,
+            "eta_sec": self.eta_sec
+            if self.eta_sec is not None
+            else estimate_task_eta_sec(self.current, self.total, started_at=self.started_at),
             "message": self.message,
             "cancellable": self.cancellable,
             "cancel_requested": self.cancel_requested,

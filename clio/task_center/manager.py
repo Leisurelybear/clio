@@ -26,6 +26,7 @@ from clio.task_center.models import (
     TaskStatus,
     TaskVisibility,
     create_task,
+    estimate_task_eta_sec,
     normalized_progress,
     sanitize_task_payload,
     utc_now_iso,
@@ -350,6 +351,7 @@ class TaskManager:
             current=pending.task.current,
             total=pending.task.total,
             progress_pct=pending.task.progress_pct,
+            eta_sec=pending.task.eta_sec,
             message=pending.task.message,
         )
 
@@ -374,6 +376,9 @@ class TaskManager:
             current=next_current,
             total=next_total,
             progress_pct=normalized_progress(next_current, next_total),
+            # Keep a fresh estimate on the in-memory record; API/SSE readers
+            # that reload from the store derive the same value from timestamps.
+            eta_sec=estimate_task_eta_sec(next_current, next_total, started_at=task.started_at),
             message=task.message if message is None else message,
             heartbeat_at=changed_at,
             updated_at=changed_at,
@@ -400,6 +405,7 @@ class TaskManager:
                 "current": updated.current,
                 "total": updated.total,
                 "progress_pct": updated.progress_pct,
+                "eta_sec": updated.eta_sec,
             },
         )
         self.store.save_with_event(updated, event, expected_status=task.status)
@@ -433,6 +439,7 @@ class TaskManager:
                 current=pending.task.current,
                 total=pending.task.total,
                 progress_pct=pending.task.progress_pct,
+                eta_sec=pending.task.eta_sec,
                 message=pending.task.message,
                 heartbeat_at=changed_at,
                 updated_at=changed_at,
@@ -448,6 +455,7 @@ class TaskManager:
                 "current": updated.current,
                 "total": updated.total,
                 "progress_pct": updated.progress_pct,
+                "eta_sec": updated.eta_sec,
             },
         )
         self.store.save_with_event(updated, event, expected_status=task.status)

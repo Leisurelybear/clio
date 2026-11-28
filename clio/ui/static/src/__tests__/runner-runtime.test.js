@@ -40,11 +40,11 @@ async function reset() {
   localStorage.clear();
   project = `runtime-${++caseId}`;
   // Custom mode keeps the Start button enabled without a fully staged preview.
-  localStorage.setItem('vlog_ui_run_steps', JSON.stringify({ steps: {
+  localStorage.setItem(`vlog_ui_run_steps:${project}`, JSON.stringify({ steps: {
     compress: true, transcribe: true, analyze: true, consistency: true,
     voiceover: true, plan: true, plan_voiceover: true, label: true,
   } }));
-  localStorage.setItem('vlog_ui_run_session', JSON.stringify({
+  localStorage.setItem(`vlog_ui_run_session:${project}`, JSON.stringify({
     project, custom: true, skipped: [], day: 'day1', all_days: false,
   }));
   state.currentEntity = 'run';

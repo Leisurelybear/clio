@@ -10,7 +10,7 @@ import { addToast } from './toast.js';
 import { registerNotification } from './notification-center.js';
 import { subscribeTaskEvents, fetchTask } from './task-center.js';
 import { transcriptionFailureNotice } from './transcription-status.js';
-import { onLocaleChange, t } from './i18n.js';
+import { hasKey, onLocaleChange, t } from './i18n.js';
 import { confirmDialog } from './confirm.js';
 import {
   formatRunStartError,
@@ -116,6 +116,7 @@ function _stopStaleTimer() {
 
 function syncRunProject() {
   if (_taskSession.resetProject(currentProject())) {
+    cancelRunDayPreview();
     _managedTaskId = null;
     _runActive = false;
     _runLogs = [];
@@ -132,9 +133,27 @@ function syncRunProject() {
   }
 }
 
-const STEPS_KEY = 'vlog_ui_run_steps';
-const SESSION_KEY = 'vlog_ui_run_session';
+// Run session state is scoped to the active project. The keys are functions so
+// switching projects never reads or overwrites another project's slot; old
+// unsuffixed values are intentionally ignored rather than migrated.
+function projectScopedKey(name) {
+  const project = currentProject();
+  // An unnamed project has no id to suffix; its slot stays unsuffixed.
+  return project ? `${name}:${project}` : name;
+}
+
+const stepsKey = () => projectScopedKey('vlog_ui_run_steps');
+const sessionKey = () => projectScopedKey('vlog_ui_run_session');
 const USE_TRANSCRIPTS_KEY = 'vlog_ui_run_use_transcripts';
+
+const RUN_DAY_DEBOUNCE_MS = 300;
+let _runDayPreviewTimer = null;
+
+function cancelRunDayPreview() {
+  if (_runDayPreviewTimer === null) return;
+  clearTimeout(_runDayPreviewTimer);
+  _runDayPreviewTimer = null;
+}
 
 const RUN_STEPS = [
   { key: 'compress' },
@@ -169,14 +188,14 @@ export function missingMediaDepsForSteps(steps, deps) {
 
 function loadStepSelection() {
   try {
-    const raw = localStorage.getItem(STEPS_KEY);
+    const raw = localStorage.getItem(stepsKey());
     return raw ? JSON.parse(raw) : {};
   } catch { return {}; }
 }
 
 function saveStepSelection(checks) {
   try {
-    localStorage.setItem(STEPS_KEY, JSON.stringify({ steps: checks }));
+    localStorage.setItem(stepsKey(), JSON.stringify({ steps: checks }));
   } catch { /* ignore */ }
 }
 
@@ -214,7 +233,7 @@ function loadRunSession() {
   const project = currentProject();
   if (!project) return null;
   try {
-    const raw = localStorage.getItem(SESSION_KEY);
+    const raw = localStorage.getItem(sessionKey());
     const parsed = raw ? JSON.parse(raw) : null;
     if (!parsed || typeof parsed !== 'object' || parsed.project !== project) return null;
     return parsed;
@@ -227,7 +246,7 @@ function saveRunSession() {
   // another project's skipped steps.
   if (!project) return;
   try {
-    localStorage.setItem(SESSION_KEY, JSON.stringify({
+    localStorage.setItem(sessionKey(), JSON.stringify({
       project,
       custom: _customRun,
       skipped: [..._guidedSkippedSteps],
@@ -238,10 +257,11 @@ function saveRunSession() {
 }
 
 function clearRunSession() {
-  try { localStorage.removeItem(SESSION_KEY); } catch { /* ignore */ }
+  try { localStorage.removeItem(sessionKey()); } catch { /* ignore */ }
 }
 
 function renderRun() {
+  cancelRunDayPreview();
   syncRunProject();
   if (!_runActive) _lastRunDay = state.currentDay || 'day1';
   const pane = $('tab-run');
@@ -412,7 +432,11 @@ function renderRun() {
   };
   $('run-day')?.addEventListener('input', () => {
     saveRunSession();
-    refreshRunPreview({ silent: true });
+    cancelRunDayPreview();
+    _runDayPreviewTimer = setTimeout(() => {
+      _runDayPreviewTimer = null;
+      refreshRunPreview({ silent: true });
+    }, RUN_DAY_DEBOUNCE_MS);
   });
   $('run-context-override')?.addEventListener('change', () => refreshRunPreview({ silent: true }));
   togglePlanSubOptions();
@@ -916,6 +940,12 @@ function renderManagedTaskLink() {
   el.querySelector('button').onclick = () => import('./sidebar.js').then(mod => mod.selectTasks());
 }
 
+/** Runtime phases are internal step ids; show the active locale's label. */
+export function phaseLabel(phase) {
+  const key = `run.phase.${String(phase || '')}`;
+  return hasKey(key) ? t(key) : String(phase || '');
+}
+
 function _taskToRunStatus(task, event = null) {
   const status = task?.status;
   const mapped = status === 'succeeded' ? (Number(task.result_summary?.error_count) > 0 ? 'error' : 'done')
@@ -1114,7 +1144,7 @@ export async function _handleRunStatus(s, { restore = false } = {}) {
           const logsHtml = s.logs?.length ? `<div class="run-logs">${s.logs.map(l => `<div class="run-log-line">${escapeHtml(l)}</div>`).join('')}</div>` : '';
           prog.innerHTML = `
             <p class="warn">${t('run.stale_interrupted')}</p>
-            <p><strong>${t('run.phase')}</strong> ${escapeHtml(s.phase || '')}</p>
+            <p><strong>${t('run.phase')}</strong> ${escapeHtml(phaseLabel(s.phase))}</p>
             <p><strong>${t('run.progress')}</strong> ${s.current}/${s.total}</p>
             <p><strong>${t('run.state')}</strong> ${escapeHtml(s.message || '')}</p>
             ${logsHtml}
@@ -1131,7 +1161,7 @@ export async function _handleRunStatus(s, { restore = false } = {}) {
           const eta = s.eta_sec ? t('run.eta', { sec: Math.round(s.eta_sec) }) : '';
           const logsHtml = s.logs?.length ? `<div class="run-logs">${s.logs.map(l => `<div class="run-log-line">${escapeHtml(l)}</div>`).join('')}</div>` : '';
           prog.innerHTML = `
-            <p><strong>${t('run.phase')}</strong> ${escapeHtml(s.phase || '')}</p>
+            <p><strong>${t('run.phase')}</strong> ${escapeHtml(phaseLabel(s.phase))}</p>
             <p><strong>${t('run.progress')}</strong> ${s.current}/${s.total} (${pct}%)${eta}</p>
             <p><strong>${t('run.state')}</strong> ${escapeHtml(s.message || '')}</p>
             <div style="background:var(--bg-surface-3);border-radius:3px;height:8px;margin:8px 0">
@@ -1293,6 +1323,7 @@ export {
   getRunButtonText,
   collectRunOptions,
   _completionTargetForSteps,
+  _taskToRunStatus,
   renderRunPreviewHtml,
   formatRunStartError,
   buildSkippedDiagnostics,

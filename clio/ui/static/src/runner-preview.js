@@ -1,13 +1,18 @@
 import { escapeHtml } from './utils.js';
-import { t } from './i18n.js';
+import { getLocale, t } from './i18n.js';
 
 function safeNumber(value) {
   const number = Number(value);
   return Number.isFinite(number) ? Math.max(0, number) : 0;
 }
 
-function formatNumber(value) {
-  return Math.trunc(safeNumber(value)).toLocaleString('en-US');
+/** Intl locale for the active UI language (the UI uses shorter locale codes). */
+function numberLocale() {
+  return getLocale() === 'zh-CN' ? 'zh-CN' : 'en-US';
+}
+
+export function formatNumber(value) {
+  return Math.trunc(safeNumber(value)).toLocaleString(numberLocale());
 }
 
 export function formatCost(value) {
