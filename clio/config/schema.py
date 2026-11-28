@@ -1,9 +1,15 @@
 """UI-facing config field schema.
 
 Single source of truth for which fields appear in the settings page, in
-which group (basic / advanced / hidden), and with which control type.
-Generated from the section dataclasses so new fields default to the
-"advanced" group and remain visible unless explicitly hidden.
+which group (basic / analysis_quality / advanced / hidden), and with which
+control type. Generated from the section dataclasses so new fields default
+to the "advanced" group and remain visible unless explicitly hidden.
+
+Quality-of-analysis fields use the ``analysis_quality`` group: they are
+shown without the "show advanced" toggle and are collected in the
+"Analysis quality" card. The schema response also carries three preset
+definitions (fast / balanced / detailed) with the exact config paths each
+preset writes, so clients can offer one-click quality presets.
 """
 
 from __future__ import annotations
@@ -17,8 +23,60 @@ from clio.config.models import PreviewConfig, PreviewSubtitlesConfig
 from clio.i18n import t
 
 BASIC = "basic"
+ANALYSIS_QUALITY = "analysis_quality"
 ADVANCED = "advanced"
 HIDDEN = "hidden"
+
+# Analysis-quality presets exposed through /api/config/schema. Values are
+# grouped by config layer so callers write to the right file. ``compress.fps``
+# is global; all other quality fields live in project.yaml.
+ANALYSIS_QUALITY_PRESETS: list[dict[str, Any]] = [
+    {
+        "id": "fast",
+        "label_key": "settings.quality_preset.fast",
+        "values": {
+            "project": {
+                "compress.max_width": 640,
+                "compress.min_video_kbps": 800,
+                "compress.max_video_kbps": 4000,
+                "analyze.media_resolution": "low",
+                "analyze.window_max_min": 10,
+                "plan.use_transcripts": False,
+            },
+            "global": {"compress.fps": 5},
+        },
+    },
+    {
+        "id": "balanced",
+        "label_key": "settings.quality_preset.balanced",
+        "values": {
+            "project": {
+                "compress.max_width": 1280,
+                "compress.min_video_kbps": 800,
+                "compress.max_video_kbps": 8000,
+                "analyze.media_resolution": "medium",
+                "analyze.window_max_min": 15,
+                "plan.use_transcripts": True,
+            },
+            "global": {"compress.fps": 15},
+        },
+    },
+    {
+        "id": "detailed",
+        "label_key": "settings.quality_preset.detailed",
+        "values": {
+            "project": {
+                "compress.max_width": 1920,
+                "compress.min_video_kbps": 1200,
+                "compress.max_video_kbps": 8000,
+                "analyze.media_resolution": "high",
+                "analyze.window_max_min": 5,
+                "plan.use_transcripts": True,
+            },
+            "global": {"compress.fps": 30},
+        },
+    },
+]
 
 # Explicit UI overrides keyed by <section>.<field>.
 # Anything not listed here gets type-based inference and the advanced group.
@@ -28,8 +86,8 @@ _FIELD_OVERRIDES: dict[str, dict[str, Any]] = {
     "ai.context": {"group": BASIC, "ui": "textarea"},
     "compress.target_size_mb": {"group": BASIC},
     "compress.max_width": {"group": BASIC, "ui": "select_or_number", "choices": [640, 1280, 1920]},
-    "compress.min_video_kbps": {},
-    "compress.max_video_kbps": {},
+    "compress.min_video_kbps": {"group": ANALYSIS_QUALITY},
+    "compress.max_video_kbps": {"group": ANALYSIS_QUALITY},
     "plan.target_duration_sec": {"group": BASIC},
     "whisper.enabled": {"group": BASIC},
     "whisper.language": {"group": BASIC, "ui": "select", "choices": ["zh", "en", "auto"]},
@@ -37,14 +95,18 @@ _FIELD_OVERRIDES: dict[str, dict[str, Any]] = {
     # project advanced (empty override = advanced default)
     "analyze.skip_existing": {},
     "analyze.max_analyze_duration_min": {},
-    "analyze.window_max_min": {},
-    "analyze.window_overlap_sec": {},
-    "analyze.media_resolution": {"ui": "select", "choices": ["low", "medium", "high"]},
+    "analyze.window_max_min": {"group": ANALYSIS_QUALITY},
+    "analyze.window_overlap_sec": {"group": ANALYSIS_QUALITY},
+    "analyze.media_resolution": {
+        "group": ANALYSIS_QUALITY,
+        "ui": "select",
+        "choices": ["low", "medium", "high"],
+    },
     "analyze.max_workers": {},
     "analyze.use_gpmf": {},
     "script.target_words": {},
     "script.template_file": {"ui": "file"},
-    "plan.use_transcripts": {},
+    "plan.use_transcripts": {"group": ANALYSIS_QUALITY},
     "plan.max_clips_per_day": {},
     "plan.max_segments": {},
     "plan.max_timeline_rows_per_clip": {},
@@ -72,7 +134,7 @@ _FIELD_OVERRIDES: dict[str, dict[str, Any]] = {
     "paths.ffmpeg": {"ui": "exe"},
     "paths.ffprobe": {"ui": "exe"},
     "paths.logs_dir": {"ui": "folder"},
-    "compress.fps": {},
+    "compress.fps": {"group": ANALYSIS_QUALITY},
     "compress.codec": {"ui": "select", "choices": ["libx264", "libx265"]},
     "compress.crf": {},
     "compress.remove_audio": {},
@@ -145,4 +207,5 @@ def build_config_schema() -> dict[str, list[dict[str, Any]]]:
     return {
         "project": layer(_PROJECT_SECTION_DC_MAP),
         "global": layer(_GLOBAL_SECTION_DC_MAP),
+        "presets": ANALYSIS_QUALITY_PRESETS,
     }

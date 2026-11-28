@@ -8,6 +8,7 @@ from typing import Any
 from clio.config.descriptions import CONFIG_DESCRIPTIONS
 from clio.config.models import (
     AnalyzeConfig,
+    ExportConfig,
     GlobalAIConfig,
     GlobalCompressConfig,
     GlobalPathsConfig,
@@ -29,8 +30,15 @@ from clio.config.models import (
 
 _KEY_PATTERN = re.compile(r"\{name\}")
 
-# Valid description keys that don't map to a specific dataclass field
-_EXTRA_DESCRIPTION_KEYS = {"paths.project_dir", "whisper.engine"}
+# Valid description keys that don't map to a specific dataclass field.
+# ``paths.project_dir`` is a legacy alias; ``whisper.engine`` is resolved at
+# load time; the credential fields are runtime-only root config members.
+_EXTRA_DESCRIPTION_KEYS = {
+    "paths.project_dir",
+    "whisper.engine",
+    "credentials",
+    "credential_service",
+}
 
 # Map of config field name → dataclass type (hardcoded to avoid annotation resolution issues)
 _CONFIG_DC_MAP: list[tuple[str, type[Any]]] = [
@@ -47,6 +55,7 @@ _CONFIG_DC_MAP: list[tuple[str, type[Any]]] = [
     ("ui", UiConfig),
     ("script", ScriptConfig),
     ("plan", PlanConfig),
+    ("export", ExportConfig),
     ("whisper", GlobalWhisperConfig),
     ("whisper", ProjectWhisperConfig),
     ("preview.subtitles", PreviewSubtitlesConfig),
@@ -68,18 +77,33 @@ def _pattern_keys() -> set[str]:
     return {k for k in CONFIG_DESCRIPTIONS if _KEY_PATTERN.search(k)}
 
 
+def _description_for(path: str) -> str | None:
+    """Exact description lookup, including ai.providers/tasks dynamic keys."""
+    if path in CONFIG_DESCRIPTIONS:
+        return CONFIG_DESCRIPTIONS[path]
+    match = re.fullmatch(r"(ai\.(?:providers|tasks))\.[^.]+(\..+)", path)
+    if match:
+        return CONFIG_DESCRIPTIONS.get(f"{match.group(1)}.{{name}}{match.group(2)}")
+    return None
+
+
 class TestSchemaCoverage:
     def test_all_model_fields_have_descriptions(self):
-        """Every field in every config dataclass has a description entry (or pattern)."""
-        flat = _flatten_descriptions_keys()
-        pattern = _pattern_keys()
+        """Every field in every config dataclass has an exact description."""
         for prefix, field_names in _all_dc_fields():
             for name in field_names:
                 expected_key = f"{prefix}.{name}"
-                # Check direct match or pattern match
-                assert expected_key in flat or any(
-                    expected_key.startswith(p.replace("{name}.", "").replace("{name}", "")) for p in pattern
-                ), f"Missing description for {expected_key}"
+                assert _description_for(expected_key), f"Missing description for {expected_key}"
+
+    def test_every_schema_field_has_a_description(self):
+        """Schema fields shown in the UI must all resolve to a description."""
+        from clio.config.schema import build_config_schema
+
+        for layer in ("project", "global"):
+            for section in build_config_schema()[layer]:
+                for field in section["fields"]:
+                    path = field["path"]
+                    assert _description_for(path), f"Missing description for schema path {path}"
 
     def test_no_extra_descriptions(self):
         """Every concrete description key maps to an actual dataclass field."""
@@ -121,3 +145,19 @@ class TestSchemaCoverage:
             if "tasks.{name}" in pkey:
                 attr = pkey.split(".{name}.")[-1]
                 assert attr in TaskConfig.__dataclass_fields__, f"Pattern {pkey} doesn't match TaskConfig field"
+
+
+class TestDescriptionContent:
+    def test_provider_timeout_is_not_openai_only(self):
+        text = CONFIG_DESCRIPTIONS["ai.providers.{name}.timeout_sec"]
+        assert "所有 HTTP 请求" in text
+        assert "OpenAI 兼容接口" not in text
+
+    def test_compress_fps_hint_matches_default_and_three_tiers(self):
+        from clio.config.models import GlobalCompressConfig
+
+        text = CONFIG_DESCRIPTIONS["compress.fps"]
+        assert str(GlobalCompressConfig().fps) in text
+        for hint in ("5", "15", "30"):
+            assert hint in text
+        assert "2-5" not in text

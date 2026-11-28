@@ -10,13 +10,14 @@ dependencies = [
     "httpx[socks]>=0.28.1",
     "pydantic>=2.0",
     "pyyaml>=6.0.3",
-    "pywebview>=5.0",
 ]
 
 [project.scripts]
 clio = "clio.main:main"
 
 [project.optional-dependencies]
+# GUI stack for `clio desktop`; CLI / `clio serve` do not need it.
+desktop = ["pywebview>=5.0"]
 keyring = ["keyring>=25.7,<26"]
 
 [build-system]

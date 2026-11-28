@@ -21,7 +21,9 @@ export { mergeTaskBindings, taskDescription, taskLabel } from './editor-task-bin
 export { renderPromptManagement as _renderPromptManagement };
 export {
   FIELD_LABELS,
+  applyQualityPreset,
   descFromPath,
+  getConfigSchema,
   labelFromPath,
   optionLabel,
   pathPickKind,

@@ -19,20 +19,27 @@ CONFIG_DESCRIPTIONS: dict[str, str] = {
     "server.access_log_slow_ms": "慢请求阈值（毫秒），超过该耗时的请求一定会记录",
     "server.access_log_body_bytes": "请求/响应体日志上限（字节），0 表示不记录，最大 4096",
     "server.log_retention_days": "保留最近多少天的小时日志，0 表示永久保留",
+    # global credential metadata (values live in keyring / .env / environment)
+    "credentials": "全局凭证元数据（来源、环境变量名等）；具体值存于系统钥匙串、.env 或继承环境",
+    "credential_service": "运行时凭证解析服务；仅内存使用，不写入配置文件",
     # ai
     "ai.context": "项目特定背景信息，每次 AI 调用前自动注入到提示词前面",
     "ai.providers": "AI 厂商配置列表，每个厂商可独立设置 API 密钥、地址等",
     "ai.default_tasks": "全局默认 AI 任务绑定；没有单独配置的项目会自动沿用",
     "ai.tasks": "AI 任务配置，每个步骤可指定使用哪个厂商和模型",
     # ai.providers.*
+    "ai.providers.{name}.name": "提供方名称，作为任务绑定引用的标识",
     "ai.providers.{name}.type": "AI 厂商类型：gemini（多模态视频理解）或 openai（纯文本兼容接口）",
+    "ai.providers.{name}.credential_ref": "凭证条目的引用名，指向 config.yaml 中 credentials 的登记项",
     "ai.providers.{name}.api_key_env": "API 密钥的环境变量名（如 GEMINI_API_KEY），而非密钥本身",
     "ai.providers.{name}.api_key": "API 密钥（直接填入，优先级低于 api_key_env）",
     "ai.providers.{name}.base_url": "API 基础地址，OpenAI 兼容接口需要填写",
     "ai.providers.{name}.poll_interval_sec": "Gemini 文件处理状态轮询间隔（秒）",
     "ai.providers.{name}.retry_attempts": "额外重试次数（默认 2，总计尝试 3 次）",
-    "ai.providers.{name}.timeout_sec": "OpenAI 兼容接口的 HTTP 超时时间（秒），默认 120",
+    "ai.providers.{name}.timeout_sec": "该提供方所有 HTTP 请求的超时时间（秒），默认 120；"
+    "兼容接口、Gemini 文件处理等请求均适用",
     "ai.providers.{name}.max_tokens": "单次生成最大 token 数；0 = 不限制（由模型/服务端决定，规划类任务推荐）",
+    "ai.providers.{name}.model_prices": "按模型名设置的 token 单价映射（USD / 100 万 token），覆盖提供方级旧字段",
     "ai.providers.{name}.video_upload_max_mb": "Gemini 视频上传上限（MB），超过则先压缩",
     "ai.providers.{name}.prompt_price_per_1m_usd": "每 100 万 prompt token 的美元单价（0 = 不估算费用）",
     "ai.providers.{name}.completion_price_per_1m_usd": "每 100 万 completion token 的美元单价（0 = 不估算费用）",
@@ -43,6 +50,7 @@ CONFIG_DESCRIPTIONS: dict[str, str] = {
     "ai.tasks.{name}.provider": "此任务使用的 AI 厂商名称（在 providers 中定义）",
     "ai.tasks.{name}.model": "模型名称，如 gemini-2.5-flash、deepseek-flash",
     "ai.tasks.{name}.temperature": "此任务的采样温度（0-2，越低越稳定）；留空使用模型默认值",
+    # Per-task timeout overrides the provider timeout; it is not OpenAI-only.
     "ai.tasks.{name}.timeout_sec": (
         "此任务的 HTTP 超时时间（秒）；留空沿用 provider 的超时设置。规划等长输出任务建议单独放宽"
     ),
@@ -53,7 +61,10 @@ CONFIG_DESCRIPTIONS: dict[str, str] = {
     "compress.max_width": "压缩后视频最大宽度（像素），高度按比例缩放；high 分析建议 960-1280",
     "compress.min_video_kbps": "视频最低目标码率（kbps），长片避免画面细节不足",
     "compress.max_video_kbps": "视频最高目标码率（kbps），短素材避免码率无限升高",
-    "compress.fps": "压缩后视频帧率；时间线分析建议 2-5",
+    "compress.fps": (
+        "压缩后视频帧率；默认 15（均衡）。三档参考：5 适合长片与省空间，15 为默认，"
+        "30 适合高速运动或更细的镜头边界；分析模型约按 3 fps 采样，高于 15 收益有限"
+    ),
     "compress.codec": "视频编码器，默认 libx264",
     "compress.crf": "CRF 压缩质量（0-51，越小质量越高，文件越大）",
     "compress.remove_audio": "是否移除音频（默认保留单声道 AAC 音频，64 kbps）",
@@ -87,6 +98,11 @@ CONFIG_DESCRIPTIONS: dict[str, str] = {
     "plan.max_candidate_clips": "超过该素材数时先进行候选筛选（0=关闭）",
     "plan.visual_transition_review": "规划完成后用 Gemini 对比相邻片段首尾帧，复核转场方式（默认关闭）",
     "plan.min_segment_sec": "最终时间轴单个片段的最短时长（秒）；片段必须完整覆盖所选关键瞬间",
+    # export
+    "export.canvas_ratio": "导出画布比例：16:9、9:16 或 1:1；必须用引号包裹，否则 YAML 会把 16:9 解析为数字",
+    "export.output_subdir": "兼容旧版导出的子目录名（已弃用，仅用于读取旧配置）",
+    "export.jianying_draft_dir": "剪映草稿目录，用于导出时写入草稿",
+    "export.auto_copy_draft": "导出后是否自动复制剪映草稿",
     # whisper
     "whisper.enabled": "是否启用语音转录（需安装 faster-whisper）",
     "whisper.model_size": "Whisper 模型大小。small（快速）、medium（平衡）、large-v3（高精度）",

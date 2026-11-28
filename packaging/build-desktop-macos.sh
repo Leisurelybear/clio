@@ -6,8 +6,8 @@
 # Requires (installed automatically when missing):
 #   - a universal2 CPython 3.11 (e.g. python.org pkg), because PyInstaller's
 #     --target-architecture universal2 needs a universal2 interpreter
-#   - pyinstaller, pywebview, pyobjc-core and the pyobjc frameworks (Cocoa,
-#     WebKit, Quartz, Security)
+#   - pyinstaller, the optional desktop extra (pywebview), pyobjc-core and the
+#     pyobjc frameworks (Cocoa, WebKit, Quartz, Security)
 #
 # Usage: bash packaging/build-desktop-macos.sh [--no-clean]
 set -euo pipefail
@@ -23,7 +23,7 @@ done
 
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 
-"$PYTHON_BIN" -m pip install --quiet pyinstaller "pywebview" \
+"$PYTHON_BIN" -m pip install --quiet pyinstaller "$ROOT[desktop]" \
     "pyobjc-core" "pyobjc-framework-Cocoa" "pyobjc-framework-WebKit" \
     "pyobjc-framework-Quartz" "pyobjc-framework-Security"
 

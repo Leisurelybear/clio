@@ -139,6 +139,8 @@ graph LR
 
 脚本自动：创建虚拟环境 → 安装依赖 → 安装 ffmpeg → 创建 `.env`。Windows/Linux 的包管理器安装失败或当前进程未刷新 PATH 时，会继续下载经过 SHA256 校验的静态构建；macOS 使用 Homebrew，失败时给出手动安装说明。
 
+> 💡 CLI、Web UI（`serve`）不需要 GUI 依赖。只有要用 `python main.py desktop` 打开原生窗口时，才需要安装桌面可选依赖：`python -m pip install '.[desktop]'`（会安装 pywebview）。`requirements-locked.txt` 是含桌面依赖的完整构建锁文件；只想跑 CLI 时用 `requirements.txt` 即可。
+
 ### 🔑 配置 API Key
 
 ```bash
