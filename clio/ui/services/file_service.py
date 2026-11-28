@@ -28,7 +28,7 @@ import yaml
 from clio._constants import VIDEO_EXTS
 from clio.config.loader import _filter_project_only
 from clio.identity import SEGMENT_SUFFIX_RE
-from clio.utils import path_write_lock
+from clio.utils import path_write_lock, validate_within_root
 from clio.vmeta import VideoIndex, VideoMeta
 from clio.yaml_io import YAMLError as RoundTripYAMLError
 from clio.yaml_io import dump_yaml_document, load_yaml_document
@@ -652,6 +652,20 @@ def send_video_range(handler, path: Path) -> None:
             return
 
 
+def _validated_artifact_file(candidate: Path, root: Path) -> Path | None:
+    """Return *candidate* only when it is a real file inside *root*.
+
+    Rejects relative symlinks (and symlinked parent directories) that would
+    otherwise let a texts/scripts link read or overwrite a file outside the
+    project output tree.
+    """
+    try:
+        resolved = validate_within_root(candidate, root)
+    except (ValueError, OSError):
+        return None
+    return resolved if resolved.is_file() else None
+
+
 def resolve_texts(
     basename: str,
     proj_out: Path | None,
@@ -672,9 +686,9 @@ def resolve_texts(
         if d.is_dir() and d not in candidates:
             candidates.append(d)
     for d in candidates:
-        p = d / basename
-        if p.is_file():
-            return p
+        found = _validated_artifact_file(d / basename, base)
+        if found is not None:
+            return found
     return None
 
 
@@ -699,5 +713,4 @@ def resolve_in(
         d = base / subdir
     if not d.is_dir():
         return None
-    p = d / basename
-    return p if p.is_file() else None
+    return _validated_artifact_file(d / basename, base)

@@ -258,9 +258,8 @@ export async function loadNotifications({ append = false, refresh = false, emitN
 
 function _startStream() {
   if (_stream) return;
-  let url = `/api/notifications/stream?after=${encodeURIComponent(_streamCursor)}`;
-  const token = sessionStorage.getItem('api_token');
-  if (token) url += `&token=${encodeURIComponent(token)}`;
+  // Authenticated via the HttpOnly cookie; no token in the SSE URL.
+  const url = `/api/notifications/stream?after=${encodeURIComponent(_streamCursor)}`;
   try { _stream = new EventSource(url); } catch { return; }
   _stream.onmessage = event => {
     try {

@@ -31,25 +31,28 @@ TERMINAL_TASK_STATUSES = frozenset(
     }
 )
 
-_PRIVATE_TASK_KEYS = frozenset(
-    {
-        "api_key",
-        "context_override",
-        "task_prompts",
-        "prompt",
-        "prompts",
-    }
-)
+# Prompt/context blobs are dropped entirely: they are large and never needed to
+# retry a persisted task. Secret-looking keys are masked with the same rule the
+# HTTP access log uses, instead of relying on a hardcoded list of five names.
+_PRIVATE_TASK_KEYS = frozenset({"context_override", "task_prompts", "prompt", "prompts"})
+_MASKED_SECRET = "***"
 
 
 def sanitize_task_payload(value: Any) -> Any:
-    """Keep task history retryable without persisting prompts, secrets, or paths."""
+    """Keep task history retryable without persisting prompts or secrets."""
+    from clio.http_access_log import _SENSITIVE_JSON_KEY
+
     if isinstance(value, dict):
-        return {
-            str(key): sanitize_task_payload(item)
-            for key, item in value.items()
-            if str(key).lower() not in _PRIVATE_TASK_KEYS
-        }
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            name = str(key)
+            if name.lower() in _PRIVATE_TASK_KEYS:
+                continue
+            if _SENSITIVE_JSON_KEY.search(name):
+                out[name] = _MASKED_SECRET
+            else:
+                out[name] = sanitize_task_payload(item)
+        return out
     if isinstance(value, list):
         return [sanitize_task_payload(item) for item in value]
     return value

@@ -1319,6 +1319,46 @@ class TestAuth:
         head = _response_head(handler)
         assert f"Set-Cookie: {API_TOKEN_COOKIE}=test-token-789; Path=/; HttpOnly; SameSite=Strict" in head
 
+    def test_bearer_login_also_sets_cookie(self, monkeypatch, handler_cls):
+        """Frontend bootstrap sends Bearer once; later requests use the cookie."""
+        monkeypatch.setattr(handler_cls, "_api_token", "test-token-789")
+        handler = _build_response_handler(handler_cls)
+        handler.path = "/api/project"
+        handler.headers = MagicMock()
+        handler.headers.get.side_effect = lambda key, default=None: (
+            "Bearer test-token-789" if key == "Authorization" else default
+        )
+
+        assert handler._require_auth() is True
+        handler._send_json({"ok": True})
+        assert f"Set-Cookie: {API_TOKEN_COOKIE}=test-token-789; Path=/; HttpOnly; SameSite=Strict" in _response_head(
+            handler
+        )
+
+    def test_sse_with_cookie_needs_no_query_token(self, monkeypatch, handler_cls):
+        """SSE/media requests authenticate with the cookie, not a URL token."""
+        monkeypatch.setattr(handler_cls, "_api_token", "test-token-789")
+        path = "/api/tasks/stream?after=0"
+        handler = _build_response_handler(handler_cls)
+        handler.path = path
+        handler.headers = MagicMock()
+        handler.headers.get.side_effect = lambda key, default=None: (
+            f"{API_TOKEN_COOKIE}=test-token-789" if key == "Cookie" else default
+        )
+        assert "token=" not in path
+        assert handler._require_auth() is True
+
+    def test_non_loopback_rejects_host_outside_allowlist(self, monkeypatch, handler_cls):
+        """A rebinding DNS name must fail even when Origin matches the Host."""
+        monkeypatch.setattr(handler_cls, "_enforce_local_session", False)
+        monkeypatch.setattr(handler_cls, "_enforce_request_origin", True)
+        monkeypatch.setattr(handler_cls, "_allowed_hosts", ("lan.local", "localhost"))
+        handler = _build_handler(handler_cls, path="/api/env")
+        values = {"Host": "attacker.example:8765", "Origin": "http://attacker.example:8765"}
+        handler.headers.get.side_effect = lambda key, default=None: values.get(key, default)
+        assert handler._require_local_session() is False
+        handler.send_response.assert_called_once_with(403)
+
     # --- No auth needed for default (empty token) ---
 
     def test_unprotected_default_no_auth(self, handler_cls):
@@ -1353,8 +1393,8 @@ class TestLocalSession:
     """Cross-origin protection and JSON content-type enforcement.
 
     ``make_handler`` keeps the policy off by default for legacy tests; ``run()``
-    enables origin + JSON checks for every bind and adds the loopback Host
-    allowlist only for loopback binds. The desktop host enables all three.
+    enables origin + JSON checks for every bind and a Host allowlist derived
+    from the bound interface. The desktop host enables all three.
     """
 
     @pytest.fixture
@@ -1374,7 +1414,7 @@ class TestLocalSession:
         handler_cls._enforce_local_session = False
         handler_cls._enforce_request_origin = True
         handler_cls._enforce_json_ct = True
-        handler_cls._allowed_hosts = ()
+        handler_cls._allowed_hosts = ("192.168.1.5",)
         yield handler_cls
         handler_cls._enforce_local_session = False
         handler_cls._enforce_request_origin = False

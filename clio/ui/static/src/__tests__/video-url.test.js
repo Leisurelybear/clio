@@ -5,12 +5,10 @@ import { videoUrlFor } from '../video-url.js';
 describe('videoUrlFor', () => {
   beforeEach(() => sessionStorage.clear());
 
-  it('builds a source URL with abs path, project, and token', () => {
-    sessionStorage.setItem('api_token', 'tok en');
+  it('builds a source URL with abs path and project but no token', () => {
     const url = videoUrlFor({ file: 'a b.mp4', abs_path: '/x/y.mp4' }, 'original', 'Paris');
-    expect(url).toBe(
-      '/api/video?file=a%20b.mp4&source=original&abspath=%2Fx%2Fy.mp4&project=Paris&token=tok%20en',
-    );
+    expect(url).toBe('/api/video?file=a%20b.mp4&source=original&abspath=%2Fx%2Fy.mp4&project=Paris');
+    expect(url).not.toContain('token=');
   });
 
   it('builds a cut URL with day and revision', () => {

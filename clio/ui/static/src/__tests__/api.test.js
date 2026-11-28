@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { api, apiWithMeta } from '../api.js';
+import { api, apiWithMeta, establishApiToken } from '../api.js';
 import { state } from '../state.js';
 
 function mockResponse({
@@ -34,19 +34,19 @@ beforeEach(() => {
 });
 
 describe('api()', () => {
-  it('sends the stored API token as a Bearer header', async () => {
-    sessionStorage.setItem('api_token', 'abc123');
-    global.fetch.mockResolvedValue(mockResponse({ jsonBody: {} }));
-    await api('GET', '/api/something');
-    const [, opts] = global.fetch.mock.calls[0];
-    expect(opts.headers.Authorization).toBe('Bearer abc123');
-  });
-
-  it('omits the Authorization header when no token is stored', async () => {
+  it('relies on the HttpOnly cookie instead of a stored token', async () => {
     global.fetch.mockResolvedValue(mockResponse({ jsonBody: {} }));
     await api('GET', '/api/something');
     const [, opts] = global.fetch.mock.calls[0];
     expect(opts.headers.Authorization).toBeUndefined();
+    expect(opts.credentials).toBe('same-origin');
+  });
+
+  it('keeps explicit Bearer support for one-time token bootstrap', async () => {
+    global.fetch.mockResolvedValue(mockResponse({ jsonBody: {} }));
+    await api('GET', '/api/something', undefined, { headers: { Authorization: 'Bearer abc123' } });
+    const [, opts] = global.fetch.mock.calls[0];
+    expect(opts.headers.Authorization).toBe('Bearer abc123');
   });
 
   it('serializes a body as JSON and sets Content-Type', async () => {
@@ -125,6 +125,22 @@ describe('api()', () => {
   it('returns text when Content-Type is not JSON', async () => {
     global.fetch.mockResolvedValue(mockResponse({ body: 'plain', ct: 'text/plain' }));
     await expect(api('GET', '/api/x')).resolves.toBe('plain');
+  });
+});
+
+describe('establishApiToken()', () => {
+  it('exchanges a one-time token for a cookie without storing it in the page', async () => {
+    global.fetch.mockResolvedValue(mockResponse({ jsonBody: { name: 'trip' } }));
+    await expect(establishApiToken('one-time')).resolves.toBe(true);
+    const [url, opts] = global.fetch.mock.calls[0];
+    expect(url).toBe('/api/project');
+    expect(opts.headers.Authorization).toBe('Bearer one-time');
+    expect(sessionStorage.getItem('api_token')).toBeNull();
+  });
+
+  it('reports failure when the token is rejected', async () => {
+    global.fetch.mockResolvedValue(mockResponse({ status: 401 }));
+    await expect(establishApiToken('bad')).resolves.toBe(false);
   });
 });
 

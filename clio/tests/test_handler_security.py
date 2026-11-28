@@ -78,3 +78,18 @@ def test_validate_local_session(headers, expected):
 )
 def test_validate_request_origin_for_lan(headers, expected):
     assert validate_request_origin(headers) == expected
+
+
+def test_non_loopback_host_must_be_in_allowlist():
+    allowed = ("127.0.0.1", "localhost", "::1", "lan.local")
+    assert validate_request_origin({"Host": "lan.local:8765", "Origin": "http://lan.local:8765"}, allowed) is None
+    assert (
+        validate_request_origin({"Host": "evil.example:8765", "Origin": "http://evil.example:8765"}, allowed)
+        == "api.invalid_host"
+    )
+
+
+def test_sse_request_authenticates_with_cookie_and_no_query_token():
+    path = "/api/tasks/stream?after=12"
+    assert "token=" not in path
+    assert api_token_source({"Cookie": f"{API_TOKEN_COOKIE}=secret"}, path, "secret") == "cookie"

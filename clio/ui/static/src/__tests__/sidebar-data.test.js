@@ -238,7 +238,6 @@ describe('videoThumbHtml', () => {
     const { state } = await import('../state.js');
     state.currentProjectName = 'France';
     state.currentProjectDir = 'D:/vlog/France';
-    sessionStorage.setItem('api_token', 'tok123');
 
     const { videoThumbHtml } = await import('../sidebar-data.js');
     const html = videoThumbHtml({ cover_file: 'covers/001_title.jpg' });
@@ -246,7 +245,7 @@ describe('videoThumbHtml', () => {
     expect(html).toContain('/api/cover?');
     expect(html).toContain('file=001_title.jpg');
     expect(html).toContain('project=France');
-    expect(html).toContain('token=tok123');
+    expect(html).not.toContain('token=');
     expect(html).toContain('video-thumb-fallback');
   });
 });

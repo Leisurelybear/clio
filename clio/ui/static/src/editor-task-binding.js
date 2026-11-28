@@ -4,7 +4,7 @@
 import { confirmDialog } from './confirm.js';
 import { hasKey, t } from './i18n.js';
 import { state } from './state.js';
-import { clearDirty, escapeHtml, markDirty, setDeep } from './utils.js';
+import { clearDirty, escapeHtml, markDirty, setDeep, setStatus } from './utils.js';
 import { providerCapabilities, providerTypeLabel } from './editor-providers.js';
 import { configuredModelPrice, formatModelPrice } from './editor-model-prices.js';
 
@@ -171,8 +171,15 @@ export function attachTaskBindingHandlers(pane, cfg, opts = {}, reRender = () =>
   pane.querySelectorAll('.task-provider-select').forEach(sel => {
     sel.onchange = () => {
       const taskKey = sel.dataset.task;
-      setDeep(cfg, `${taskBase}.${taskKey}.provider`, sel.value);
-      setDeep(cfg, `${taskBase}.${taskKey}.model`, '');
+      if (!sel.value) {
+        // Empty placeholder means "no override"; never persist an empty
+        // provider that the backend must reject.
+        if (cfg.ai?.[tasksField]) delete cfg.ai[tasksField][taskKey];
+      } else {
+        setDeep(cfg, `${taskBase}.${taskKey}.provider`, sel.value);
+        // Drop any previous model: it does not belong to the new provider.
+        if (cfg.ai?.[tasksField]?.[taskKey]) delete cfg.ai[tasksField][taskKey].model;
+      }
       markDirty();
       reRender();
     };
@@ -181,7 +188,11 @@ export function attachTaskBindingHandlers(pane, cfg, opts = {}, reRender = () =>
   pane.querySelectorAll('.task-model-select').forEach(sel => {
     sel.onchange = () => {
       const taskKey = sel.dataset.task;
-      setDeep(cfg, `${taskBase}.${taskKey}.model`, sel.value);
+      if (!sel.value) {
+        if (cfg.ai?.[tasksField]?.[taskKey]) delete cfg.ai[tasksField][taskKey].model;
+      } else {
+        setDeep(cfg, `${taskBase}.${taskKey}.model`, sel.value);
+      }
       markDirty();
     };
   });
@@ -241,7 +252,17 @@ export function attachTaskBindingHandlers(pane, cfg, opts = {}, reRender = () =>
       if (cb.checked) {
         delete cfg.ai[tasksField].refine_text;
       } else {
-        cfg.ai[tasksField].refine_text = { provider: '', model: '' };
+        // An unchecked box needs a real provider/model. Prefer the video
+        // analysis binding; if none exists, keep following and explain why.
+        const inherited = (opts.defaults || {}).video_analyze || cfg.ai?.[tasksField]?.video_analyze || {};
+        const provider = inherited.provider || '';
+        const model = inherited.model || '';
+        if (!provider || !model) {
+          cb.checked = true;
+          setStatus(t('settings.task_binding.need_provider'), 'warn');
+          return;
+        }
+        cfg.ai[tasksField].refine_text = { provider, model };
       }
       markDirty();
       reRender();
