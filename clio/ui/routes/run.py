@@ -18,6 +18,7 @@ from clio.pipeline import (
     run_compress_all,
     run_generate_scripts,
     run_pipeline_steps,
+    should_skip_transcribe,
 )
 from clio.progress import ProgressTracker
 from clio.task_center.executor import project_artifact_key
@@ -27,7 +28,7 @@ from clio.task_center.reporter import TaskCancelled, TaskProgressReporter
 from clio.task_center.store import TaskQuery
 from clio.tasks._video_loader import load_selected_videos
 from clio.tasks.plan import plan_overwrite_confirmation_required
-from clio.tasks.transcribe import run_transcribe_one
+from clio.tasks.transcribe import find_compressed_videos_for_original, run_transcribe_one
 from clio.ui.services.file_service import _find_original_for_compressed, _find_texts_dirs, _is_safe_basename
 from clio.ui.services.project_service import _project_output_dir, collect_allowed_project_paths
 from clio.ui.services.run_preview import (
@@ -98,8 +99,13 @@ def _task_config(context) -> Any:
     return cfg
 
 
-def _prepare_pipeline_retry(task, cfg=None) -> dict[str, Any]:
-    """Continue validated caches, without carrying old overwrite approvals forward."""
+def _prepare_pipeline_retry(task, cfg=None, *, confirm: bool = False) -> dict[str, Any]:
+    """Continue validated caches, without carrying old overwrite approvals forward.
+
+    An explicit ``confirm`` (or a ``confirm`` field carried on the retry input)
+    re-validates the overwrite gates for the replayed run instead of blocking
+    file-scoped plan retries forever.
+    """
     data = dict(task.input_data)
     if cfg is None:
         cfg = load_config(
@@ -115,13 +121,14 @@ def _prepare_pipeline_retry(task, cfg=None) -> dict[str, Any]:
     # continuation still has to process, so a stale artifact cannot make an
     # unfinished item look complete. Approvals are never carried forward.
     force = bool(data.get("overwrite", False))
+    confirmed = bool(confirm) or bool(data.get("confirm", False))
     for key in (
         "confirm_plan_overwrite",
         "confirm_artifact_overwrite",
         "confirm_legacy_audio_removal",
         "confirm_analysis_rerun",
     ):
-        data[key] = False
+        data[key] = confirmed
     data["overwrite"] = force
     data["resume"] = True
     options = _RunStartOptions(
@@ -133,10 +140,10 @@ def _prepare_pipeline_retry(task, cfg=None) -> dict[str, Any]:
         files_list=data.get("files"),
         all_days=bool(data.get("all_days")),
         overwrite=force,
-        confirm_plan_overwrite=False,
-        confirm_artifact_overwrite=False,
-        confirm_legacy_audio_removal=False,
-        confirm_analysis_rerun=False,
+        confirm_plan_overwrite=confirmed,
+        confirm_artifact_overwrite=confirmed,
+        confirm_legacy_audio_removal=confirmed,
+        confirm_analysis_rerun=confirmed,
         context_override=None,
         task_prompts=None,
     )
@@ -256,20 +263,37 @@ def _run_rerun_task(context) -> dict[str, Any]:
         )
 
     def _run_transcribe_step() -> Any:
-        result = run_transcribe_one(
+        # R-15: transcribe the numbered compressed artifacts so the updated
+        # transcript is the one analysis consumers actually read.
+        targets = find_compressed_videos_for_original(cfg, original_video) or [original_video]
+        last_result: Any = None
+        for target in targets:
+            result = run_transcribe_one(
+                cfg,
+                target,
+                cancel_event=context.cancel_event,
+                progress_callback=lambda pct: tracker.update(
+                    phase="transcribe",
+                    current=pct,
+                    total=100,
+                    message=t("task.transcribing", {"video": video_basename, "pct": pct}),
+                ),
+            )
+            if "error" in result:
+                raise RuntimeError(result["error"])
+            last_result = result
+        return last_result
+
+    def _run_analyze_step() -> Any:
+        return run_analyze_all(
             cfg,
-            original_video,
+            tracker=tracker,
+            single_file=original_video,
             cancel_event=context.cancel_event,
-            progress_callback=lambda pct: tracker.update(
-                phase="transcribe",
-                current=pct,
-                total=100,
-                message=t("task.transcribing", {"video": video_basename, "pct": pct}),
-            ),
+            confirm_artifact_overwrite=confirm_artifact_overwrite,
+            use_transcripts=bool(input_data.get("use_transcripts", cfg.plan.use_transcripts)),
+            strict=True,
         )
-        if "error" in result:
-            raise RuntimeError(result["error"])
-        return result
 
     step_runners = {
         "compress": lambda: run_compress_all(
@@ -280,13 +304,7 @@ def _run_rerun_task(context) -> dict[str, Any]:
             overwrite=True,
         ),
         "transcribe": _run_transcribe_step,
-        "analyze": lambda: run_analyze_all(
-            cfg,
-            tracker=tracker,
-            single_file=original_video,
-            cancel_event=context.cancel_event,
-            confirm_artifact_overwrite=confirm_artifact_overwrite,
-        ),
+        "analyze": _run_analyze_step,
         "voiceover": _run_voiceover_step,
     }
     step_labels = {
@@ -300,6 +318,10 @@ def _run_rerun_task(context) -> dict[str, Any]:
         _log(f"▶ Starting rerun {task_name} — {video_basename}")
         for step_name in SINGLE_VIDEO_RERUN_STEPS:
             if task_name not in (step_name, "all"):
+                continue
+            # R-18: reuse the main pipeline's runtime skip decision.
+            if step_name == "transcribe" and should_skip_transcribe(cfg):
+                _log(f"✓ {step_labels[step_name]} skipped")
                 continue
             context.reporter.raise_if_cancelled()
             step_label = step_labels[step_name]
@@ -437,6 +459,18 @@ class _RunStartOptions:
     @property
     def selected_steps(self) -> list[str]:
         return self.steps if self.steps is not None else list(PIPELINE_STEPS)
+
+    @property
+    def retryable(self) -> bool:
+        """R-14: file-scoped plan runs need a fresh confirmation on replay.
+
+        Marking them non-retryable keeps the task API and the UI retry button
+        consistent instead of accepting a retry that is rejected forever by
+        the restored overwrite gate.
+        """
+        if self.context_override or self.task_prompts:
+            return False
+        return not (self.files_list is not None and "plan" in self.selected_steps)
 
 
 def _bool_field(obj: dict[str, Any], key: str, default: bool = False) -> tuple[bool | None, str | None]:
@@ -713,7 +747,7 @@ def _submit_run_start(handler: HandlerProtocol, options: _RunStartOptions) -> No
         "use_transcripts": options.cfg.plan.use_transcripts,
         "run_config_fingerprint": pipeline_config_fingerprint(options.cfg),
     }
-    retryable = not (options.context_override or options.task_prompts)
+    retryable = options.retryable
     input_summary = {
         "steps": options.selected_steps,
         "file_count": len(options.files_list) if options.files_list is not None else None,
@@ -858,6 +892,7 @@ class _RerunOptions:
     index_value: str | None
     abspath_raw: str
     confirm_artifact_overwrite: bool
+    use_transcripts: bool = True
 
     @property
     def stem(self) -> str:
@@ -910,6 +945,10 @@ def _parse_rerun_options(handler: HandlerProtocol, qs: dict[str, Any], obj: dict
     if not isinstance(confirm_artifact_overwrite, bool):
         handler._send_json({"ok": False, "error": "confirm_artifact_overwrite must be a boolean"}, 400)
         return None
+    use_transcripts = obj.get("use_transcripts", True)
+    if not isinstance(use_transcripts, bool):
+        handler._send_json({"ok": False, "error": "use_transcripts must be a boolean"}, 400)
+        return None
     return _RerunOptions(
         proj_dir=proj_dir,
         cfg=cfg,
@@ -921,6 +960,7 @@ def _parse_rerun_options(handler: HandlerProtocol, qs: dict[str, Any], obj: dict
         index_value=index_value,
         abspath_raw=(abspath_value or "").strip(),
         confirm_artifact_overwrite=confirm_artifact_overwrite,
+        use_transcripts=use_transcripts,
     )
 
 
@@ -1020,7 +1060,7 @@ def _rerun_artifact_confirmation(
         artifact_cfg,
         artifact_steps,
         force=False,
-        use_transcripts=bool(getattr(options.cfg.plan, "use_transcripts", True)),
+        use_transcripts=options.use_transcripts,
         files=[str(original_video)],
     )
     if not artifact_paths or options.confirm_artifact_overwrite:
@@ -1067,6 +1107,7 @@ def _submit_rerun(
                 "original_video": str(original_video),
                 "texts_json": str(texts_json) if texts_json is not None else None,
                 "confirm_artifact_overwrite": options.confirm_artifact_overwrite,
+                "use_transcripts": options.use_transcripts,
             },
             private_input_data={"_config": options.cfg},
             input_summary={"task": options.task, "video": options.video_basename},

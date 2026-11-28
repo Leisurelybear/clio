@@ -106,6 +106,40 @@ def _build_original_stem_map(project_dir: Path | None = None) -> dict[str, Path 
     return stem_to_path_map(load_selected_videos(project_dir))
 
 
+def _transcript_output_path(transcripts_dir: Path, stem: str) -> Path:
+    """Single naming rule for transcript artifacts (batch and rerun)."""
+    return transcripts_dir / f"{stem}_transcript.json"
+
+
+def find_compressed_videos_for_original(config: AppConfig, original: Path) -> list[Path]:
+    """Resolve the compressed artifacts (numbered stems) for an original.
+
+    R-15: a rerun must write the transcript name that batch transcription and
+    downstream analysis consumers use. The vmeta/vindex source lookup is the
+    same one batch transcription relies on.
+    """
+    compressed_dir = getattr(config, "compressed_dir", None)
+    if compressed_dir is None or not Path(compressed_dir).is_dir():
+        return []
+    compressed_dir = Path(compressed_dir)
+    try:
+        original_key = original.resolve()
+    except OSError:
+        original_key = original.absolute()
+    matches: list[Path] = []
+    for candidate in sorted(find_videos(compressed_dir)):
+        source = _artifact_source_path(candidate)
+        if source is None:
+            continue
+        try:
+            source_key = source.resolve()
+        except OSError:
+            source_key = source.absolute()
+        if source_key == original_key:
+            matches.append(candidate)
+    return matches
+
+
 def _transcript_cache_mismatches(
     existing: dict[str, Any],
     *,
@@ -422,7 +456,7 @@ def _process_transcribe_item(
 ) -> str:
     """Transcribe one compressed video and return its batch outcome."""
     compressed_stem = compressed_video.stem
-    out_path = transcripts_dir / f"{compressed_stem}_transcript.json"
+    out_path = _transcript_output_path(transcripts_dir, compressed_stem)
     original_video = _find_original_video(compressed_stem, original_cache, compressed_video, selected_paths)
     if original_video is None:
         orig_stem = _extract_orig_stem(compressed_stem)
@@ -623,6 +657,10 @@ def run_transcribe_one(
         return {"error": t("task.transcribe.one_file_missing", {"path": video_path})}
     if cancel_event and cancel_event.is_set():
         return {"error": t("task.transcribe.one_cancelled")}
+    # R-15: callers may hand us an original path; resolve its numbered
+    # compressed artifact so identity and the transcript filename match the
+    # batch pipeline. A compressed input stays untouched (no vmeta match).
+    transcript_video = next(iter(find_compressed_videos_for_original(config, video_path)), video_path)
     readiness = check_asr_ready(config)
     if not readiness.ready:
         return {"error": t("task.transcribe.not_ready", {"engine": readiness.display_name, "error": readiness.error})}
@@ -669,21 +707,21 @@ def run_transcribe_one(
         took_s = f"{t2 - t1:.1f}"
         print(t("task.transcribe.one_done", {"count": len(segments), "seconds": took_s}))
         transcript: dict[str, Any] = {
-            "source_video": video_path.name,
-            "source_stem": video_path.stem,
+            "source_video": transcript_video.name,
+            "source_stem": transcript_video.stem,
             "language": config.whisper.language,
             "model_size": config.whisper.model_size,
             "engine": getattr(config.whisper, "engine", "local"),
             "segments": segments,
             "generated_at": datetime.now().isoformat(),
         }
-        idx = video_path.stem.split("_", 1)[0] if "_" in video_path.stem else ""
-        transcript_identity = resolve_identity(video_path, idx, project_dir=config.project_dir)
+        idx = transcript_video.stem.split("_", 1)[0] if "_" in transcript_video.stem else ""
+        transcript_identity = resolve_identity(transcript_video, idx, project_dir=config.project_dir)
         add_schema_version(transcript)
         transcript["media_identity"] = _identity_to_dict(transcript_identity)
         transcripts_dir = config.transcripts_dir
         transcripts_dir.mkdir(parents=True, exist_ok=True)
-        out_path = transcripts_dir / f"{video_path.stem}_transcript.json"
+        out_path = _transcript_output_path(transcripts_dir, transcript_video.stem)
         write_json_atomic(out_path, transcript)
         enrich_matching_analysis_files(config, transcript)
         print(t("task.transcribe.one_saved", {"path": out_path}))
