@@ -9,10 +9,18 @@ const KIND_KEYS = ['pipeline', 'rerun', 'cut_export', 'export', 'whisper_install
 const ACTIVE = new Set(['queued', 'running', 'cancelling']);
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
 let _stream = null;
+let _streamStarting = null;
 let _streamCursor = 0;
 let _detailRequest = 0;
 const _eventListeners = new Set();
 const _taskEventSeq = new Map();
+// Render coalescing: a burst of stream events produces one animation-frame
+// render, and unchanged task rows keep their DOM nodes (and focus/scroll).
+let _renderFrame = null;
+let _listEl = null;
+let _lastToolbarHtml = '';
+let _lastDetailHtml = '';
+const _rowNodes = new Map();
 
 export function statusLabel(status) {
   return STATUS_KEYS.includes(status) ? t(`task.status.${status}`) : (status || t('task.unknown'));
@@ -75,19 +83,6 @@ function _progress(task) {
   return `<div class="task-progress"><div class="task-progress-fill" style="width:${width}%"></div></div>`;
 }
 
-function _taskRow(task) {
-  const selected = task.id === state.selectedTaskId ? ' selected' : '';
-  const status = task.status || 'unknown';
-  const pct = Number.isFinite(task.progress_pct) ? `${Math.round(task.progress_pct)}%` : '';
-  const project = task.project_name || task.project_id || t('task.global');
-  return `<button type="button" class="task-row${selected}" data-task-id="${escapeHtml(task.id)}">
-    <span class="task-row-main"><strong>${escapeHtml(task.title || kindLabel(task.kind))}</strong>
-      <span class="task-row-meta">${escapeHtml(kindLabel(task.kind))} · ${escapeHtml(project)}</span></span>
-    <span class="task-row-state task-status-${escapeHtml(status)}">${escapeHtml(statusLabel(status))}${pct ? ` · ${pct}` : ''}</span>
-    <span class="task-row-time">${escapeHtml(_time(task.created_at))}</span>
-  </button>`;
-}
-
 function _detailHtml(detail) {
   if (!detail) return `<p class="muted task-empty-detail">${t('task.empty_detail')}</p>`;
   const task = detail.task || detail;
@@ -111,28 +106,119 @@ function _detailHtml(detail) {
     <h4>${t('task.events')}</h4><ol class="task-events">${timeline}</ol>`;
 }
 
+function _toolbarHtml(activeCount, projects) {
+  const projectOptions = [`<option value="all">${t('task.filter.all_projects')}</option>`, ...projects.map(project => `<option value="${escapeHtml(project)}" ${state.taskFilters.project === project ? 'selected' : ''}>${escapeHtml(project)}</option>`)].join('');
+  const kindOptions = [`<option value="all">${t('task.filter.all_kinds')}</option>`, ...KIND_KEYS.map(key => `<option value="${key}" ${state.taskFilters.kind === key ? 'selected' : ''}>${escapeHtml(kindLabel(key))}</option>`)].join('');
+  return `<div class="task-center-toolbar"><div class="task-center-title">${t('task.center_title')} ${activeCount ? `<span class="task-count-badge">${activeCount}</span>` : ''}</div>
+    <select class="task-filter-status"><option value="all">${t('task.filter.status_all')}</option><option value="active">${t('task.filter.status_active')}</option><option value="failed">${t('task.filter.status_failed')}</option><option value="done">${t('task.filter.status_done')}</option></select>
+    <select class="task-filter-kind">${kindOptions}</select><select class="task-filter-project">${projectOptions}</select>
+    <button type="button" class="btn-secondary task-refresh">${t('common.refresh')}</button></div>`;
+}
+
+/** Build a row once; later events only patch the fields that changed. */
+function _updateRow(row, task) {
+  const status = task.status || 'unknown';
+  const className = `task-row${task.id === state.selectedTaskId ? ' selected' : ''}`;
+  const stateClass = `task-row-state task-status-${status}`;
+  const title = task.title || kindLabel(task.kind);
+  const meta = `${kindLabel(task.kind)} · ${task.project_name || task.project_id || t('task.global')}`;
+  const pct = Number.isFinite(task.progress_pct) ? `${Math.round(task.progress_pct)}%` : '';
+  const stateText = `${statusLabel(status)}${pct ? ` · ${pct}` : ''}`;
+  const time = _time(task.created_at);
+  if (row.className !== className) row.className = className;
+  const titleEl = row.querySelector('strong');
+  const metaEl = row.querySelector('.task-row-meta');
+  const stateEl = row.querySelector('.task-row-state');
+  const timeEl = row.querySelector('.task-row-time');
+  if (titleEl.textContent !== title) titleEl.textContent = title;
+  if (metaEl.textContent !== meta) metaEl.textContent = meta;
+  if (stateEl.className !== stateClass) stateEl.className = stateClass;
+  if (stateEl.textContent !== stateText) stateEl.textContent = stateText;
+  if (timeEl.textContent !== time) timeEl.textContent = time;
+}
+
+function _createRow(task) {
+  const row = document.createElement('button');
+  row.type = 'button';
+  row.dataset.taskId = task.id;
+  row.innerHTML = '<span class="task-row-main"><strong></strong><span class="task-row-meta"></span></span><span class="task-row-state"></span><span class="task-row-time"></span>';
+  row.onclick = () => selectTask(row.dataset.taskId);
+  _updateRow(row, task);
+  return row;
+}
+
+function _renderList(pane, filtered) {
+  const list = pane.querySelector('.task-list');
+  if (!list) return;
+  if (list !== _listEl) { _rowNodes.clear(); _listEl = list; }
+  if (!filtered.length) {
+    if (!list.querySelector('.task-empty')) {
+      const empty = document.createElement('p');
+      empty.className = 'muted task-empty';
+      empty.textContent = t('task.empty');
+      list.replaceChildren(empty);
+    }
+    _rowNodes.clear();
+    return;
+  }
+  list.querySelector('.task-empty')?.remove();
+  const wanted = new Set(filtered.map(task => task.id));
+  for (const [id, node] of _rowNodes) {
+    if (!wanted.has(id)) { node.remove(); _rowNodes.delete(id); }
+  }
+  filtered.forEach((task, index) => {
+    let row = _rowNodes.get(task.id);
+    if (!row) { row = _createRow(task); _rowNodes.set(task.id, row); }
+    else _updateRow(row, task);
+    if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
+  });
+  while (list.children.length > filtered.length) list.lastElementChild.remove();
+}
+
+/** Coalesce burst updates into a single animation frame. */
+function _scheduleRender() {
+  if (_renderFrame !== null) return;
+  const flush = () => { _renderFrame = null; _render(); };
+  if (typeof requestAnimationFrame === 'function') _renderFrame = requestAnimationFrame(flush);
+  else _renderFrame = setTimeout(flush, 0);
+}
+
 function _render() {
   const pane = $('tab-tasks');
   if (!pane) return;
   const filtered = filterTasks(state.tasks);
   const projects = [...new Set(state.tasks.map(task => task.project_name || task.project_id || t('task.unnamed')))].sort();
   const activeCount = state.tasks.filter(task => ACTIVE.has(task.status)).length;
-  const projectOptions = [`<option value="all">${t('task.filter.all_projects')}</option>`, ...projects.map(project => `<option value="${escapeHtml(project)}" ${state.taskFilters.project === project ? 'selected' : ''}>${escapeHtml(project)}</option>`)].join('');
-  const kindOptions = [`<option value="all">${t('task.filter.all_kinds')}</option>`, ...KIND_KEYS.map(key => `<option value="${key}" ${state.taskFilters.kind === key ? 'selected' : ''}>${escapeHtml(kindLabel(key))}</option>`)].join('');
-  pane.innerHTML = `<div class="task-center-toolbar"><div class="task-center-title">${t('task.center_title')} ${activeCount ? `<span class="task-count-badge">${activeCount}</span>` : ''}</div>
-    <select class="task-filter-status"><option value="all">${t('task.filter.status_all')}</option><option value="active">${t('task.filter.status_active')}</option><option value="failed">${t('task.filter.status_failed')}</option><option value="done">${t('task.filter.status_done')}</option></select>
-    <select class="task-filter-kind">${kindOptions}</select><select class="task-filter-project">${projectOptions}</select>
-    <button type="button" class="btn-secondary task-refresh">${t('common.refresh')}</button></div>
-    <div class="task-center-layout"><div class="task-list">${filtered.length ? filtered.map(_taskRow).join('') : `<p class="muted task-empty">${t('task.empty')}</p>`}</div><section class="task-detail">${_detailHtml(state.taskDetail)}</section></div>`;
-  pane.querySelector('.task-filter-status').value = state.taskFilters.status;
-  pane.querySelector('.task-filter-status').onchange = event => { state.taskFilters.status = event.target.value; _render(); };
-  pane.querySelector('.task-filter-kind').onchange = event => { state.taskFilters.kind = event.target.value; _render(); };
-  pane.querySelector('.task-filter-project').onchange = event => { state.taskFilters.project = event.target.value; _render(); };
-  pane.querySelector('.task-refresh').onclick = () => loadTasks();
-  pane.querySelectorAll('.task-row').forEach(row => row.onclick = () => selectTask(row.dataset.taskId));
+  const toolbarHtml = _toolbarHtml(activeCount, projects);
+  let toolbar = pane.querySelector('.task-center-toolbar');
+  if (!toolbar || _lastToolbarHtml !== toolbarHtml) {
+    if (!pane.querySelector('.task-center-layout')) {
+      pane.innerHTML = '';
+      pane.insertAdjacentHTML('beforeend', toolbarHtml);
+      pane.insertAdjacentHTML('beforeend', '<div class="task-center-layout"><div class="task-list"></div><section class="task-detail"></section></div>');
+      _listEl = null;
+    } else {
+      toolbar?.remove();
+      pane.insertAdjacentHTML('afterbegin', toolbarHtml);
+    }
+    toolbar = pane.querySelector('.task-center-toolbar');
+    _lastToolbarHtml = toolbarHtml;
+  }
+  toolbar.querySelector('.task-filter-status').value = state.taskFilters.status;
+  toolbar.querySelector('.task-filter-status').onchange = event => { state.taskFilters.status = event.target.value; _render(); };
+  toolbar.querySelector('.task-filter-kind').onchange = event => { state.taskFilters.kind = event.target.value; _render(); };
+  toolbar.querySelector('.task-filter-project').onchange = event => { state.taskFilters.project = event.target.value; _render(); };
+  toolbar.querySelector('.task-refresh').onclick = () => loadTasks();
+  _renderList(pane, filtered);
+  const detail = pane.querySelector('.task-detail');
+  const detailHtml = _detailHtml(state.taskDetail);
+  if (detail && (!detail.firstChild || _lastDetailHtml !== detailHtml)) {
+    detail.innerHTML = detailHtml;
+    detail.querySelector('.task-cancel')?.addEventListener('click', () => mutateTask('cancel'));
+    detail.querySelector('.task-retry')?.addEventListener('click', () => mutateTask('retry'));
+    _lastDetailHtml = detailHtml;
+  }
   _updateNavBadge();
-  pane.querySelector('.task-cancel')?.addEventListener('click', () => mutateTask('cancel'));
-  pane.querySelector('.task-retry')?.addEventListener('click', () => mutateTask('retry'));
 }
 
 export async function loadTasks() {
@@ -200,13 +286,25 @@ async function mutateTask(action) {
   }
 }
 
-export function startTaskStream() {
-  if (_stream) return;
-  // EventSource sends the HttpOnly auth cookie automatically; never put the
-  // token in the query string where it would leak into proxy/access logs.
-  const url = `/api/tasks/stream?after=${encodeURIComponent(_streamCursor)}`;
-  try { _stream = new EventSource(url); } catch { return; }
-  _stream.onmessage = event => {
+/**
+ * Read the task snapshot before opening the stream. Without this a fresh page
+ * starts at cursor 0 and replays the whole retention window on every load.
+ */
+async function _primeStreamCursor() {
+  try {
+    const result = await api('GET', '/api/tasks?visibility=all&limit=1');
+    const seq = Number(result?.latest_seq) || 0;
+    if (seq > _streamCursor) _streamCursor = seq;
+  } catch { /* the stream still works from the current cursor */ }
+}
+
+/** Resolve once the snapshot-primed EventSource has been created. */
+export async function _waitForTaskStream() {
+  if (_streamStarting) await _streamStarting;
+}
+
+function _attachStreamHandler(stream) {
+  stream.onmessage = event => {
     try {
       const payload = JSON.parse(event.data);
       const seq = Number(payload.seq) || 0;
@@ -225,13 +323,29 @@ export function startTaskStream() {
           state.taskDetail = { ...state.taskDetail, task: payload.task, events };
         }
         _updateNavBadge();
-        if (state.currentEntity === 'tasks') _render();
+        // Many events can land in one tick; paint the list only once.
+        if (state.currentEntity === 'tasks') _scheduleRender();
       }
       _eventListeners.forEach(listener => {
         try { listener(payload); } catch { /* one consumer must not break the stream */ }
       });
     } catch { /* ignore malformed event */ }
   };
+}
+
+export function startTaskStream() {
+  if (_stream || _streamStarting) return;
+  _streamStarting = _primeStreamCursor().then(() => {
+    if (_stream) { _streamStarting = null; return; }
+    // EventSource sends the HttpOnly auth cookie automatically; never put the
+    // token in the query string where it would leak into proxy/access logs.
+    const url = `/api/tasks/stream?after=${encodeURIComponent(_streamCursor)}`;
+    try {
+      _stream = new EventSource(url);
+      _attachStreamHandler(_stream);
+    } catch { /* no streaming support */ }
+    _streamStarting = null;
+  });
 }
 
 /** Subscribe to the process-wide task event stream without owning its EventSource. */
@@ -302,8 +416,8 @@ export async function waitForTask(taskId) {
 }
 
 export function renderTasks() {
-  startTaskStream();
   _render();
+  startTaskStream();
   if (!state.tasks.length) loadTasks();
 }
 
