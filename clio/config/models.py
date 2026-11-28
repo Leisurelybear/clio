@@ -265,7 +265,7 @@ class ProjectAIConfig:
 
 @dataclass
 class ProjectCompressConfig:
-    target_size_mb: float = 5
+    target_size_mb: float = 5.0
     max_width: int = 640
     min_video_kbps: int = 800
     max_video_kbps: int = 8000
@@ -393,7 +393,7 @@ class CombinedCompressConfig:
 
     @property
     def target_size_mb(self) -> float:
-        return self._project.target_size_mb if self._project else 5
+        return self._project.target_size_mb if self._project else 5.0
 
     @property
     def max_width(self) -> int:

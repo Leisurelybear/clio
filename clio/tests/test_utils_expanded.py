@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
+import sys
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -275,6 +278,32 @@ class TestRunFfmpeg:
 
         run_ffmpeg(["-i", "in.mp4", "out.mp4"], "ffmpeg", progress_callback=callback)
         assert callback.call_count >= 1
+
+    def test_progress_callback_errors_do_not_hang_or_kill_reader(self, tmp_path: Path, caplog):
+        """A callback that always raises must not block ffmpeg on a full pipe."""
+        out = tmp_path / "out.mp4"
+        fake_ffmpeg = tmp_path / "fake_ffmpeg.py"
+        fake_ffmpeg.write_text(
+            "import sys\n"
+            "for i in range(5000):\n"
+            "    sys.stderr.write(f'frame={i} time=00:00:{i % 60:06.3f}\\n')\n"
+            "    sys.stderr.flush()\n"
+            "open(sys.argv[1], 'wb').write(b'done')\n",
+            encoding="utf-8",
+        )
+
+        def always_raises(_seconds: float) -> None:
+            raise RuntimeError("callback broken")
+
+        started = time.monotonic()
+        with caplog.at_level(logging.ERROR, logger="clio.utils"):
+            run_ffmpeg([str(fake_ffmpeg), str(out)], sys.executable, progress_callback=always_raises)
+
+        assert time.monotonic() - started < 10
+        assert out.read_bytes() == b"done"
+        errors = [r for r in caplog.records if r.name == "clio.utils" and r.levelno >= logging.ERROR]
+        assert len(errors) == 1
+        assert "progress callback" in errors[0].getMessage()
 
 
 class TestWriteSecretAtomic:

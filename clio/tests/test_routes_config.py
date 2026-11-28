@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import yaml
 
 from clio import i18n
+from clio.config import load_project_config
 from clio.ui.routes.config_routes import (
     _merge_project_with_defaults,
     handle_delete_provider,
@@ -1300,6 +1301,28 @@ class TestHandlePutConfigProject:
         assert args[0][0]["ok"] is True, args[0][0]
         data = yaml.safe_load((proj_dir / "project.yaml").read_text(encoding="utf-8"))
         assert data["compress"] == {"target_size_mb": 10, "max_width": 1280}
+
+    def test_decimal_target_size_survives_save_and_reload(self, tmp_path: Path):
+        """target_size_mb is float-annotated; 0.5 must not be truncated to 0."""
+        handler = MagicMock()
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(yaml.dump({"paths": {"input_dir": "./in"}}), encoding="utf-8")
+        proj_dir = tmp_path / "project"
+        proj_dir.mkdir()
+        handler.config_path = cfg
+        handler.project_dir = tmp_path
+        handler._resolve_project_dir.return_value = proj_dir
+        handler.__class__._config_cache = MagicMock()
+        handler._send_json = MagicMock()
+
+        handle_put_config_project(handler, {}, {"compress": {"target_size_mb": 0.5}})
+
+        assert handler._send_json.call_args[0][0]["ok"] is True
+        saved = yaml.safe_load((proj_dir / "project.yaml").read_text(encoding="utf-8"))
+        assert saved["compress"]["target_size_mb"] == 0.5
+        loaded = load_project_config(proj_dir, config_path=cfg)
+        assert loaded is not None
+        assert loaded.compress.target_size_mb == 0.5
 
     def test_non_numeric_value_reports_clear_error(self, tmp_path: Path):
         handler = MagicMock()

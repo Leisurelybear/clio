@@ -10,7 +10,8 @@ import math
 import tempfile
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from types import UnionType
+from typing import TYPE_CHECKING, Any, get_args, get_type_hints
 from urllib.parse import unquote
 
 import yaml
@@ -262,16 +263,47 @@ _DEPRECATED_FIELDS: dict[str, set[str]] = {
 }
 
 
-def _json_safe(value: Any) -> Any:
-    """Convert dataclass/Path defaults into plain JSON-serializable structures."""
+def _unwrap_optional(hint: Any) -> Any:
+    """Reduce `X | None` to `X` so optional scalars keep their value type."""
+    if isinstance(hint, UnionType):
+        args = [a for a in get_args(hint) if a is not type(None)]
+        if len(args) == 1:
+            return args[0]
+    return hint
+
+
+def _dataclass_hints(dc: type) -> dict[str, Any]:
+    try:
+        return get_type_hints(dc)
+    except (NameError, TypeError):
+        return {}
+
+
+def _json_safe(value: Any, hint: Any = None) -> Any:
+    """Convert dataclass/Path defaults into plain JSON-serializable structures.
+
+    Numeric placeholder types follow the dataclass annotations instead of the
+    runtime type of the default: ``target_size_mb: float = 5`` must still
+    coerce a saved ``0.5`` as float rather than truncating it to an int.
+    """
     if is_dataclass(value) and not isinstance(value, type):
-        return _json_safe(asdict(value))
+        hints = _dataclass_hints(type(value))
+        return {k: _json_safe(v, hints.get(k)) for k, v in asdict(value).items()}
+    if isinstance(value, dict) and isinstance(hint, type) and is_dataclass(hint):
+        hints = _dataclass_hints(hint)
+        return {str(k): _json_safe(v, hints.get(k)) for k, v in value.items()}
     if isinstance(value, Path):
         return str(value)
+    hint = _unwrap_optional(hint)
+    args = get_args(hint)
     if isinstance(value, dict):
-        return {str(k): _json_safe(v) for k, v in value.items()}
+        item_hint = args[1] if len(args) == 2 else None
+        return {str(k): _json_safe(v, item_hint) for k, v in value.items()}
     if isinstance(value, list):
-        return [_json_safe(v) for v in value]
+        item_hint = args[0] if args else None
+        return [_json_safe(v, item_hint) for v in value]
+    if hint is float and isinstance(value, int) and not isinstance(value, bool):
+        return float(value)
     return value
 
 
