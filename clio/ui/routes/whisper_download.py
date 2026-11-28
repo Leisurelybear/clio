@@ -43,6 +43,11 @@ from clio.whisper_cache import (
 
 _INSTALL_LOCK = threading.Lock()
 
+# Runtime installs write into the running interpreter, so every artifact must
+# come from a hash-locked requirement file rather than a mutable package name.
+_WHISPER_REQUIREMENTS = PROJECT_ROOT / "requirements-whisper.txt"
+_CUBLAS_REQUIREMENTS = PROJECT_ROOT / "requirements-cublas.txt"
+
 # httpx equivalents of the former (connect, read) timeout tuples used for
 # Hugging Face HEAD probes and streamed model downloads.
 _HEAD_TIMEOUT = _http.Timeout(15.0, read=60.0)
@@ -133,7 +138,7 @@ def _pip_install_streaming(
     """
     if _is_frozen():
         return False, t("api.whisper_frozen_install")
-    cmd = [_sys.executable, "-m", "pip", "install", "--no-input"]
+    cmd = [_sys.executable, "-m", "pip", "install", "--no-input", "--require-hashes"]
     if pip_index:
         cmd += ["-i", pip_index]
     cmd += [*packages]
@@ -580,8 +585,19 @@ def _ensure_hf_hub() -> None:
     try:
         import huggingface_hub  # noqa: F401
     except ImportError:
+        # huggingface-hub is part of the whisper hash lock, so the same
+        # --require-hashes install path covers this download prerequisite.
         r = run_subprocess(
-            [_sys.executable, "-m", "pip", "install", "huggingface_hub", "-q"],
+            [
+                _sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--no-input",
+                "--require-hashes",
+                "-r",
+                str(_WHISPER_REQUIREMENTS),
+            ],
             capture_output=True,
             text=True,
         )
@@ -599,11 +615,14 @@ def _install_whisper_packages(progress_path: Path, cancel: threading.Event, pip_
             "message": t("api.whisper_install_faster_whisper"),
         },
     )
-    req_txt = PROJECT_ROOT / "requirements-whisper.txt"
-    if not req_txt.is_file():
+    if not _WHISPER_REQUIREMENTS.is_file():
         return True
     ok, err = _pip_install_streaming(
-        ["-r", str(req_txt)], progress_path, t("api.whisper_install_faster_whisper_label"), cancel, pip_index
+        ["-r", str(_WHISPER_REQUIREMENTS)],
+        progress_path,
+        t("api.whisper_install_faster_whisper_label"),
+        cancel,
+        pip_index,
     )
     if not ok:
         _write_install_progress(
@@ -628,18 +647,14 @@ def _install_cublas_packages(progress_path: Path, cancel: threading.Event, pip_i
             "message": t("api.whisper_install_cublas"),
         },
     )
-    cublas_pkgs = ["nvidia-cublas-cu12"]
-    try:
-        from ctranslate2 import get_cuda_device_count
-
-        if get_cuda_device_count() > 0:
-            cublas_pkgs.append("nvidia-cudnn-cu12")
-    except (ImportError, OSError):
-        pass
-    if not cublas_pkgs:
+    if not _CUBLAS_REQUIREMENTS.is_file():
         return
     ok, err = _pip_install_streaming(
-        cublas_pkgs, progress_path, t("api.whisper_install_cublas_label"), cancel, pip_index
+        ["-r", str(_CUBLAS_REQUIREMENTS)],
+        progress_path,
+        t("api.whisper_install_cublas_label"),
+        cancel,
+        pip_index,
     )
     if not ok:
         _write_install_progress(

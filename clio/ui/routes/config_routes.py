@@ -118,6 +118,87 @@ def _advice_response(handler: HandlerProtocol, payload: dict[str, Any], warnings
     handler._send_json(payload)
 
 
+# Config fields whose next change makes previously computed artifacts stale.
+# Prefixes cover both global and project layers (split sections included).
+_INVALIDATE_STEP_PREFIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "compress",
+        ("compress", "paths.compressed_dir", "analyze.compressed_subdir", "naming"),
+    ),
+    (
+        "analyze",
+        (
+            "analyze",
+            "asr",
+            "whisper",
+            "paths.texts_dir",
+            "paths.transcripts_dir",
+            "ai.default_tasks.video_analyze",
+            "ai.tasks.video_analyze",
+        ),
+    ),
+    (
+        "plan",
+        (
+            "plan",
+            "script",
+            "paths.plans_dir",
+            "ai.default_tasks.vlog_plan",
+            "ai.tasks.vlog_plan",
+        ),
+    ),
+)
+
+
+def _flatten_config_values(obj: Any, prefix: str = "") -> dict[str, Any]:
+    """Flatten a config mapping into dotted paths for change comparison."""
+    flat: dict[str, Any] = {}
+    if not isinstance(obj, dict):
+        return flat
+    for key, value in obj.items():
+        path = f"{prefix}.{key}" if prefix else str(key)
+        if isinstance(value, dict):
+            flat.update(_flatten_config_values(value, path))
+        else:
+            flat[path] = value
+    return flat
+
+
+def _config_invalidate_steps(previous: dict[str, Any], candidate: dict[str, Any]) -> list[str]:
+    """Pipeline steps whose artifacts must be recomputed after this save."""
+    old = _flatten_config_values(previous)
+    new = _flatten_config_values(candidate)
+    changed = {key for key in old.keys() | new.keys() if old.get(key) != new.get(key)}
+    steps: list[str] = []
+    for step, prefixes in _INVALIDATE_STEP_PREFIXES:
+        if any(key == prefix or key.startswith(f"{prefix}.") for key in changed for prefix in prefixes):
+            steps.append(step)
+    return steps
+
+
+def _task_binding_error(raw: dict[str, Any]) -> str | None:
+    """Reject explicitly empty task provider/model values (C-12).
+
+    A task that is absent from the mapping means "follow video analysis" and is
+    valid; a present binding with an empty selector is not.
+    """
+    ai = raw.get("ai")
+    if not isinstance(ai, dict):
+        return None
+    for layer in ("default_tasks", "tasks"):
+        tasks = ai.get(layer)
+        if not isinstance(tasks, dict):
+            continue
+        for name, binding in tasks.items():
+            if not isinstance(binding, dict):
+                continue
+            for field in ("provider", "model"):
+                value = binding.get(field)
+                if field in binding and (not isinstance(value, str) or not value.strip()):
+                    return f"ai.{layer}.{name}.{field} must not be empty"
+    return None
+
+
 def handle_get_config(handler: HandlerProtocol, qs: dict[str, Any]) -> None:
     """Handle GET /api/config."""
     proj_dir = handler._resolve_project_dir(qs)
@@ -211,6 +292,9 @@ def handle_put_config_raw(handler: HandlerProtocol, qs: dict[str, Any], obj: dic
         obj = _coerce_config_types(obj, _project_type_reference(target_path))
         warnings = _config_compress_advice(handler, qs, overlay=obj)
         _strip_derived_advice(obj)
+        if error := _task_binding_error(obj):
+            return handler._send_json({"ok": False, "error": error}, 400)
+        invalidate = _config_invalidate_steps(_read_yaml_mapping(target_path), obj)
         try:
             yml = sync_yaml_document(target_path, obj)
         except _YAML_WRITE_ERRORS as e:
@@ -227,7 +311,7 @@ def handle_put_config_raw(handler: HandlerProtocol, qs: dict[str, Any], obj: dic
             return handler._send_json({"ok": False, "error": f"config validation failed: {e}"}, 400)
         handler.__class__._config_cache.invalidate_key(str(proj_dir.resolve()))
         _clear_provider_cache()
-        return _advice_response(handler, {"ok": True, "path": str(target_path)}, warnings)
+        return _advice_response(handler, {"ok": True, "path": str(target_path), "invalidate": invalidate}, warnings)
     # Global config.yaml write (original logic)
     try:
         with open(config_path, encoding="utf-8") as f:
@@ -240,6 +324,9 @@ def handle_put_config_raw(handler: HandlerProtocol, qs: dict[str, Any], obj: dic
     _coerce_provider_entries(coerced)
     if error := _validate_provider_bindings(ref_raw, coerced, config_path.parent):
         return handler._send_json({"ok": False, "error": error}, 400)
+    if error := _task_binding_error(coerced):
+        return handler._send_json({"ok": False, "error": error}, 400)
+    invalidate = _config_invalidate_steps(ref_raw, coerced)
     _strip_provider_api_keys(coerced)
     try:
         yml = sync_yaml_document(config_path, coerced)
@@ -268,7 +355,7 @@ def handle_put_config_raw(handler: HandlerProtocol, qs: dict[str, Any], obj: dic
         tmp_path.unlink()
     handler.__class__._config_cache.invalidate_all()
     _clear_provider_cache()
-    _advice_response(handler, {"ok": True, "path": str(config_path)}, warnings)
+    _advice_response(handler, {"ok": True, "path": str(config_path), "invalidate": invalidate}, warnings)
 
 
 def handle_post_config_init(handler: HandlerProtocol, qs: dict[str, Any], obj: dict) -> None:
@@ -640,6 +727,9 @@ def handle_put_config_global(handler: HandlerProtocol, qs: dict[str, Any], obj: 
     _coerce_provider_entries(coerced)
     if error := _validate_provider_bindings(ref_raw, coerced, config_path.parent):
         return handler._send_json({"ok": False, "error": error}, 400)
+    if error := _task_binding_error(coerced):
+        return handler._send_json({"ok": False, "error": error}, 400)
+    invalidate = _config_invalidate_steps(ref_raw, coerced)
     _strip_provider_api_keys(coerced)
     try:
         yml = sync_yaml_document(config_path, coerced)
@@ -669,7 +759,7 @@ def handle_put_config_global(handler: HandlerProtocol, qs: dict[str, Any], obj: 
     set_active_locale(getattr(getattr(validated, "ui", None), "language", None))
     handler.__class__._config_cache.invalidate_all()
     _clear_provider_cache()
-    _advice_response(handler, {"ok": True, "path": str(config_path)}, warnings)
+    _advice_response(handler, {"ok": True, "path": str(config_path), "invalidate": invalidate}, warnings)
 
 
 def handle_put_config_project(handler: HandlerProtocol, qs: dict[str, Any], obj: dict) -> None:
@@ -687,6 +777,9 @@ def handle_put_config_project(handler: HandlerProtocol, qs: dict[str, Any], obj:
     obj = _coerce_config_types(obj, _project_type_reference(proj_yaml))
     warnings = _config_compress_advice(handler, qs, overlay=obj)
     _strip_derived_advice(obj)
+    if error := _task_binding_error(obj):
+        return handler._send_json({"ok": False, "error": error}, 400)
+    invalidate = _config_invalidate_steps(_read_yaml_mapping(proj_yaml), obj)
     try:
         yml = sync_yaml_document(proj_yaml, obj)
     except _YAML_WRITE_ERRORS as e:
@@ -703,7 +796,7 @@ def handle_put_config_project(handler: HandlerProtocol, qs: dict[str, Any], obj:
         return handler._send_json({"ok": False, "error": f"config validation failed: {e}"}, 400)
     handler.__class__._config_cache.invalidate_key(str(proj_dir.resolve()))
     _clear_provider_cache()
-    _advice_response(handler, {"ok": True, "path": str(proj_yaml)}, warnings)
+    _advice_response(handler, {"ok": True, "path": str(proj_yaml), "invalidate": invalidate}, warnings)
 
 
 # ---------------------------------------------------------------------------
@@ -733,6 +826,8 @@ def _provider_error(name: str, provider: dict[str, Any]) -> str | None:
     models = provider.get("models", [])
     if not isinstance(models, list) or any(not isinstance(m, str) for m in models):
         return "models must be a list of strings"
+    if any(not m.strip() for m in models):
+        return "models must not contain empty values"
     if error := provider_key_env_error(name, provider.get("api_key_env", "")):
         return error
     capabilities = provider.get("capabilities")

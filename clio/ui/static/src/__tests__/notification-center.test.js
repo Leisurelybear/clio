@@ -525,12 +525,12 @@ describe('notification center', () => {
   });
 
   it('streams individual notifications and ignores stale revisions', async () => {
-    sessionStorage.setItem('api_token', 'sekret');
     api.mockResolvedValue({ notifications: [], unread_count: 0, latest_seq: 3, total_count: 0 });
     const { initNotificationCenter } = await import('../notification-center.js');
     initNotificationCenter();
     await vi.waitFor(() => expect(eventSource).toBeTruthy());
-    expect(eventSource.url).toContain('token=sekret');
+    expect(eventSource.url).toBe('/api/notifications/stream?after=3');
+    expect(eventSource.url).not.toContain('token=');
 
     eventSource.onmessage({ data: JSON.stringify({ seq: 2, notification: { id: 'old', seq: 2, message: 'm' } }) });
     expect(state.notifications).toHaveLength(0);

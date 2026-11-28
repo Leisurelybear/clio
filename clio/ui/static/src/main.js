@@ -1,6 +1,6 @@
 import { state, setArtifactVersion } from './state.js';
 import { $, $$, escapeHtml, setStatus, updateSidebarDay, clearDirty } from './utils.js';
-import { api, apiWithMeta, submitToken } from './api.js';
+import { api, apiWithMeta, establishApiToken, submitToken } from './api.js';
 import { initLayout } from './layout.js';
 import { initTheme, toggleTheme } from './theme.js';
 import { initLanguageSwitcher } from './language-switcher.js';
@@ -71,10 +71,11 @@ async function init() {
     state.currentProjectDir = urlProjectDir;
   }
 
-  // Auto-capture token from URL (keep project selectors; only drop token).
+  // Exchange the one-time URL token for the HttpOnly cookie, then scrub it
+  // from the address bar (project selectors are kept).
   const urlToken = urlParams.get('token');
   if (urlToken) {
-    sessionStorage.setItem('api_token', urlToken);
+    await establishApiToken(urlToken);
     const cleaned = stripQueryParams(location.search, ['token']);
     history.replaceState(null, '', location.pathname + cleaned + (location.hash || ''));
   }

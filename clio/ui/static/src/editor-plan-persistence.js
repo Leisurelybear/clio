@@ -12,17 +12,22 @@ import { applyLocale, getLocale, t } from './i18n.js';
 import { state, artifactVersion, setArtifactVersion, clearArtifactVersion } from './state.js';
 import { clearDirty, setStatus, updateSidebarDay } from './utils.js';
 
-export function configSaveStatusForTab(tab) {
+export function configSaveStatusForTab(tab, invalidate = []) {
+  let base;
   if (tab === 'project') {
-    return { message: t('plan.config_saved_project'), level: 'ok' };
+    base = t('plan.config_saved_project');
+  } else if (tab === 'global') {
+    base = t('plan.config_saved_global');
+  } else {
+    return { message: t('plan.config_readonly'), level: 'warn' };
   }
-  if (tab === 'global') {
-    return {
-      message: t('plan.config_saved_global'),
-      level: 'ok',
-    };
-  }
-  return { message: t('plan.config_readonly'), level: 'warn' };
+  const steps = Array.isArray(invalidate) ? invalidate.filter(Boolean) : [];
+  return {
+    message: steps.length
+      ? `${base} ${t('plan.config_saved_invalidate', { steps: steps.join(', ') })}`
+      : base,
+    level: 'ok',
+  };
 }
 
 /** Apply `ui.language` from a freshly saved global config without a reload. */
@@ -114,7 +119,7 @@ export async function saveEditorPlan(options = {}) {
       if (generation !== _saveGeneration) return;
       clearDirty();
       if (ct === 'global') applySavedConfigLanguage();
-      const status = configSaveStatusForTab(ct);
+      const status = configSaveStatusForTab(ct, r.invalidate);
       setStatus(status.message, status.level);
       addToast(status.message, status.level === 'ok' ? 'success' : 'warning', undefined, { persist: false });
       try {

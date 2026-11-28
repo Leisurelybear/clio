@@ -60,11 +60,30 @@ def has_valid_api_token(headers: HeaderLookup, path: str, token: str | None) -> 
     return api_token_source(headers, path, token) is not None
 
 
+def validate_request_host(headers: HeaderLookup, allowed_hosts: tuple[str, ...]) -> LocalSessionError | None:
+    """Reject Host headers outside the configured allowlist (DNS-rebinding guard).
+
+    Origin/Host equality alone is not enough: an attacker can point a DNS name
+    at the listener and make the browser send a matching Origin. The Host must
+    also be one of the hostnames the server was configured to serve.
+    """
+    hostname, _ = _host_and_port(headers.get("Host", "") or "")
+    if hostname and hostname not in allowed_hosts and hostname != "localhost":
+        return "api.invalid_host"
+    return None
+
+
 def validate_request_origin(
     headers: HeaderLookup,
     allowed_hosts: tuple[str, ...] | None = None,
 ) -> LocalSessionError | None:
-    """Reject opaque or cross-origin requests by comparing Origin/Referer to Host."""
+    """Reject opaque or cross-origin requests by comparing Origin/Referer to Host.
+
+    When *allowed_hosts* is supplied (non-loopback listeners), the Host header
+    must also be in that allowlist so a rebinding DNS name cannot be used.
+    """
+    if allowed_hosts is not None and (error := validate_request_host(headers, allowed_hosts)):
+        return error
     origin_header = headers.get("Origin")
     if isinstance(origin_header, str) and origin_header.strip().lower() == "null":
         return "api.invalid_origin"
@@ -91,9 +110,6 @@ def validate_request_origin(
 
 def validate_local_session(headers: HeaderLookup, allowed_hosts: tuple[str, ...]) -> LocalSessionError | None:
     """Reject non-loopback hosts and cross-origin requests to a loopback server."""
-    hostname, _ = _host_and_port(headers.get("Host", "") or "")
-    if hostname and hostname not in allowed_hosts and hostname != "localhost":
-        return "api.invalid_host"
     return validate_request_origin(headers, allowed_hosts)
 
 

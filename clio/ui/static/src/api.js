@@ -3,15 +3,33 @@ import { t } from './i18n.js';
 
 let _showingAuth = false;
 
+/**
+ * Exchange a one-time token (URL link or auth prompt) for the HttpOnly cookie.
+ * The server sets the cookie on any Bearer-authenticated response, so no token
+ * needs to be stored in page-readable state or appended to later URLs.
+ * @param {string} token
+ * @returns {Promise<boolean>}
+ */
+export async function establishApiToken(token) {
+  if (!token) return false;
+  try {
+    const r = await fetch('/api/project', {
+      headers: { Authorization: `Bearer ${token}` },
+      credentials: 'same-origin',
+    });
+    return r.ok;
+  } catch {
+    return false;
+  }
+}
+
 async function request(method, url, body, options = {}) {
-  const opts = { method, headers: { ...(options.headers || {}) } };
+  const opts = { method, headers: { ...(options.headers || {}) }, credentials: 'same-origin' };
   if (options.signal) {
     opts.signal = options.signal;
   }
-  const token = sessionStorage.getItem('api_token');
-  if (token) {
-    opts.headers['Authorization'] = `Bearer ${token}`;
-  }
+  // Authentication travels in the HttpOnly cookie set during login. Callers
+  // that hold a one-time token can still opt into Bearer via options.headers.
   if (body !== undefined) {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body);
@@ -93,11 +111,14 @@ function icon(name, size = 18) {
   return `<span class="icon"><svg viewBox="0 0 24 24">${d}</svg></span>`;
 }
 
-function submitToken() {
+async function submitToken() {
   const input = document.getElementById('auth-token-input');
-  const token = input.value.trim();
+  const token = input?.value.trim() || '';
   if (!token) return;
-  sessionStorage.setItem('api_token', token);
+  if (!(await establishApiToken(token))) {
+    if (input) input.focus();
+    return;
+  }
   _showingAuth = false;
   location.reload();
 }

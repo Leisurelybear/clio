@@ -8,6 +8,7 @@ import logging
 import mimetypes
 import secrets
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -76,10 +77,16 @@ def _setting_int(value: Any, default: int) -> int:
     return max(0, value)
 
 
-def _loopback_hosts(host: str, port: int) -> tuple[str, ...]:
-    """Hostnames accepted as local by the desktop session gate."""
+def _allowed_request_hosts(host: str, port: int) -> tuple[str, ...]:
+    """Hostnames accepted by the session gate, including the bound interface.
+
+    Loopback names are always accepted; for a LAN bind the bound host and this
+    machine's local addresses keep normal clients working while arbitrary DNS
+    names (DNS rebinding) stay outside the allowlist.
+    """
     del port
     base: set[str] = {"127.0.0.1", "localhost", "::1"}
+    loopback_bound = True
     if host:
         normalized = host.strip()
         if normalized.startswith("["):
@@ -88,6 +95,13 @@ def _loopback_hosts(host: str, port: int) -> tuple[str, ...]:
             normalized = normalized.split(":", 1)[0]
         if normalized and normalized not in base:
             base.add(normalized)
+        loopback_bound = normalized in {"", "127.0.0.1", "localhost", "::1"}
+    if not loopback_bound:
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, family=socket.AF_INET):
+                base.add(info[4][0])
+        except OSError:
+            pass
     return tuple(sorted(base))
 
 
@@ -335,7 +349,7 @@ class _RequestHandler(BaseHTTPRequestHandler, HandlerProtocol):
         if self.__class__._enforce_local_session:
             error = validate_local_session(self.headers, self.__class__._allowed_hosts)
         elif self.__class__._enforce_request_origin:
-            error = validate_request_origin(self.headers)
+            error = validate_request_origin(self.headers, self.__class__._allowed_hosts)
         else:
             error = None
         if error is None:
@@ -621,6 +635,7 @@ def build_handler_class(
     api_token: str = "",
     bound_host: str = "127.0.0.1",
     bound_port: int = 0,
+    allowed_hosts: tuple[str, ...] | None = None,
     enforce_local_session: bool = False,
     enforce_json_content_type: bool | None = None,
     enforce_request_origin: bool | None = None,
@@ -681,7 +696,7 @@ def build_handler_class(
     handler_cls.project_dir = project_dir
     handler_cls.output_dir = output_dir
     handler_cls.config_path = config_path
-    handler_cls._allowed_hosts = _loopback_hosts(bound_host, bound_port)
+    handler_cls._allowed_hosts = allowed_hosts or _allowed_request_hosts(bound_host, bound_port)
     handler_cls._enforce_local_session = enforce_local_session
     handler_cls._enforce_request_origin = (
         enforce_local_session if enforce_request_origin is None else enforce_request_origin

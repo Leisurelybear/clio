@@ -202,9 +202,9 @@ async function mutateTask(action) {
 
 export function startTaskStream() {
   if (_stream) return;
-  let url = `/api/tasks/stream?after=${encodeURIComponent(_streamCursor)}`;
-  const token = sessionStorage.getItem('api_token');
-  if (token) url += `&token=${encodeURIComponent(token)}`;
+  // EventSource sends the HttpOnly auth cookie automatically; never put the
+  // token in the query string where it would leak into proxy/access logs.
+  const url = `/api/tasks/stream?after=${encodeURIComponent(_streamCursor)}`;
   try { _stream = new EventSource(url); } catch { return; }
   _stream.onmessage = event => {
     try {

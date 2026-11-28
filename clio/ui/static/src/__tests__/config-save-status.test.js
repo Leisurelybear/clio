@@ -18,4 +18,11 @@ describe('configSaveStatusForTab', () => {
     expect(result.message).toContain('热加载');
     expect(result.message).not.toContain('重启');
   });
+
+  it('reports the steps the server marked for recomputation', () => {
+    const result = configSaveStatusForTab('project', ['compress', 'analyze']);
+
+    expect(result.message).toContain('下次运行需要重算');
+    expect(result.message).toContain('compress, analyze');
+  });
 });

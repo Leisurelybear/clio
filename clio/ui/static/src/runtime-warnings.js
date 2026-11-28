@@ -182,7 +182,8 @@ function updateRuntimeWarnings(config, opts = {}) {
   const warnings = buildRuntimeWarnings({
     config,
     hostname: window.location.hostname,
-    hasToken: Boolean(sessionStorage.getItem('api_token')),
+    // Auth is cookie-based; if the UI loaded, the token was already accepted.
+    hasToken: true,
     orphanedCutBackups: opts.orphanedCutBackups,
     ffmpegDeps: opts.ffmpegDeps ?? null,
     missingKeys: opts.missingKeys ?? null,
