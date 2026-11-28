@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import threading
 import time
 from collections.abc import Sequence
@@ -11,8 +12,19 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+from clio.ai.base import TaskName
+from clio.ai.factory import get_task_provider, provider_use
 from clio.ai.token_usage import FileTokenUsageStore
-from clio.analyze import generate_plan_voiceover, generate_voiceover
+from clio.analyze import (
+    _call_ai,
+    _system_context,
+    _task_temperature,
+    _usage_meta,
+    _wrap_with_context,
+    extract_json,
+    generate_plan_voiceover,
+    generate_voiceover,
+)
 from clio.artifact_guard import (
     ArtifactOverwriteConfirmationRequired,
     backup_artifacts,
@@ -25,7 +37,8 @@ from clio.i18n import t
 from clio.log import timed
 from clio.processing_state import ProcessingState
 from clio.progress import ProgressReporter
-from clio.prompts import PLAN_VOICEOVER_PROMPT, SCRIPT_PROMPT
+from clio.prompt_overrides import format_prompt_template, resolve_prompt_template
+from clio.prompts import PLAN_VOICEOVER_PROMPT, PLAN_VOICEOVER_REVIEW_PROMPT, SCRIPT_PROMPT
 from clio.resources import find_resource
 from clio.schema import add_schema_version
 from clio.tasks._helpers import (
@@ -37,6 +50,9 @@ from clio.tasks._helpers import (
     _task_lineage_settings,
 )
 from clio.utils import plan_day_stem, write_json_atomic, write_text_atomic
+
+_PLAN_VOICEOVER_MAX_CHARS_PER_SEC = 3.5
+_PLAN_VOICEOVER_MAX_ISSUES = 20
 
 
 def _load_script_template(config: AppConfig) -> str:
@@ -760,11 +776,15 @@ def run_generate_plan_voiceovers(
             state.mark(stem, "voiceover", "skipped")
         return None
 
+    review = _check_plan_voiceover(
+        config, plan, result_segments, day_label, context_override, task_prompts, cancel_event
+    )
     result: dict[str, Any] = {
         "_schema_version": 2,
         "_lineage": current_lineage,
         "day_label": day_label,
         "segments": result_segments,
+        "review": review,
     }
     if protected_overwrite:
         backup_artifacts([out_json, out_md])
@@ -919,6 +939,168 @@ def _generate_plan_voiceover_segments(
     return result_segments
 
 
+def _plan_voiceover_speed_issues(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Flag segments whose non-space character rate exceeds the speaking limit."""
+    issues: list[dict[str, Any]] = []
+    for segment in segments:
+        if not isinstance(segment, dict):
+            continue
+        text = str(segment.get("voiceover") or "")
+        raw_duration = segment.get("duration_sec")
+        if raw_duration is None:
+            continue
+        try:
+            duration_sec = float(raw_duration)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(duration_sec) or duration_sec <= 0:
+            continue
+        char_count = sum(1 for char in text if not char.isspace())
+        if not char_count:
+            continue
+        ratio = char_count / duration_sec
+        if ratio <= _PLAN_VOICEOVER_MAX_CHARS_PER_SEC:
+            continue
+        issues.append(
+            {
+                "source": "speed",
+                "code": "fast_voiceover",
+                "position": segment.get("position"),
+                "index": segment.get("index", ""),
+                "title": segment.get("title", ""),
+                "char_count": char_count,
+                "duration_sec": round(duration_sec, 2),
+                "chars_per_sec": round(ratio, 2),
+                "message": t(
+                    "task.plan_voiceover.review_speed",
+                    {
+                        "position": segment.get("position", ""),
+                        "chars": char_count,
+                        "duration": f"{duration_sec:.1f}",
+                        "ratio": f"{ratio:.1f}",
+                    },
+                ),
+            }
+        )
+    return issues
+
+
+def _normalize_plan_voiceover_ai_issues(payload: Any, segment_count: int) -> list[dict[str, Any]]:
+    """Accept either an issue list or an object with an ``issues`` list."""
+    raw = payload.get("issues") if isinstance(payload, dict) else payload
+    if not isinstance(raw, list):
+        return []
+    issues: list[dict[str, Any]] = []
+    for item in raw:
+        if isinstance(item, str):
+            message = item.strip()
+            position = None
+            code = "ai_issue"
+        elif isinstance(item, dict):
+            message = str(item.get("message") or "").strip()
+            code = str(item.get("code") or "ai_issue").strip()[:40] or "ai_issue"
+            position = item.get("position")
+            if isinstance(position, bool) or not isinstance(position, (int, float)):
+                position = None
+            else:
+                position = int(position)
+                if not 0 <= position < segment_count:
+                    position = None
+        else:
+            continue
+        if not message:
+            continue
+        issues.append({"source": "ai", "code": code, "position": position, "message": message[:500]})
+        if len(issues) >= _PLAN_VOICEOVER_MAX_ISSUES:
+            break
+    return issues
+
+
+def _plan_voiceover_ai_issues(
+    config: AppConfig,
+    plan: dict[str, Any],
+    segments: list[dict[str, Any]],
+    speed_issues: list[dict[str, Any]],
+    day_label: str,
+    context_override: str | None,
+    task_prompts: dict[str, str] | None,
+    cancel_event: threading.Event | None,
+    token_store: FileTokenUsageStore,
+) -> list[dict[str, Any]]:
+    """One advisory AI pass that returns issues only, never rewritten text."""
+    try:
+        template = resolve_prompt_template(
+            "plan_voiceover_review", PLAN_VOICEOVER_REVIEW_PROMPT, config, task_prompts=task_prompts
+        )
+        base = format_prompt_template(
+            "plan_voiceover_review",
+            template,
+            day_label=day_label,
+            plan_json=json.dumps(
+                {
+                    "day_title": plan.get("day_title", day_label),
+                    "theme": plan.get("theme", ""),
+                    "sequence": plan.get("sequence", []),
+                },
+                ensure_ascii=False,
+            ),
+            segments_json=json.dumps(segments, ensure_ascii=False, default=str),
+            speed_issues_json=json.dumps(speed_issues, ensure_ascii=False, default=str),
+        )
+        system = _system_context(config)
+        prompt = _wrap_with_context(base, config, context_override=context_override, include_spec=False)
+        provider, model = get_task_provider(config, TaskName.REFINE_TEXT)
+        with provider_use(provider, acquire=lambda: get_task_provider(config, TaskName.REFINE_TEXT)[0]) as provider:
+            text = _call_ai(
+                t("analyze.label.plan_voiceover"),
+                provider.provider_id,
+                model,
+                prompt,
+                lambda: provider.generate_text(
+                    prompt,
+                    model,
+                    cancel_event=cancel_event,
+                    temperature=_task_temperature(config, TaskName.REFINE_TEXT),
+                    system=system,
+                ),
+                token_store=token_store,
+                task_name=TaskName.REFINE_TEXT,
+                cancel_event=cancel_event,
+                system_message=system,
+                **_usage_meta(config, TaskName.REFINE_TEXT),
+            )
+        return _normalize_plan_voiceover_ai_issues(extract_json(text), len(segments))
+    except Exception as exc:  # noqa: BLE001 - review is advisory and must not lose generated scripts
+        print(t("task.plan_voiceover.review_ai_failed", {"detail": exc}))
+        return []
+
+
+def _check_plan_voiceover(
+    config: AppConfig,
+    plan: dict[str, Any],
+    segments: list[dict[str, Any]],
+    day_label: str,
+    context_override: str | None,
+    task_prompts: dict[str, str] | None,
+    cancel_event: threading.Event | None,
+) -> dict[str, Any]:
+    """Run deterministic and AI review after generation, without editing text."""
+    speed_issues = _plan_voiceover_speed_issues(segments)
+    ai_issues = _plan_voiceover_ai_issues(
+        config,
+        plan,
+        segments,
+        speed_issues,
+        day_label,
+        context_override,
+        task_prompts,
+        cancel_event,
+        FileTokenUsageStore(str(config.paths.output_dir)),
+    )
+    issues = [*speed_issues, *ai_issues]
+    return {"issues": issues, "issue_count": len(issues), "checked_segments": len(segments)}
+
+
 def _plan_voiceover_clip_inputs(
     clip_data: dict[str, Any],
     source: dict[str, Any],
@@ -982,6 +1164,14 @@ def _write_plan_voiceover_artifacts(
                 "",
             ]
         )
+    issues = (result.get("review") or {}).get("issues") or []
+    if issues:
+        md_lines.extend(["", t("md.plan_voiceover_review_title"), ""])
+        for issue in issues:
+            if not isinstance(issue, dict):
+                continue
+            md_lines.append(f"- {issue.get('message', '')}")
+        md_lines.append("")
     write_text_atomic(out_md, "\n".join(md_lines).rstrip() + "\n")
     state = ProcessingState(config.paths.output_dir)
     for stem in state_stems:

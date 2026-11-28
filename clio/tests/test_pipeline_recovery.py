@@ -61,7 +61,7 @@ def test_partial_analysis_fails_and_preserves_counts_without_running_downstream(
 
 
 @pytest.mark.parametrize("restart", [False, True, "interrupted"])
-def test_retry_after_partial_compression_reuses_success_and_clears_force(managed, monkeypatch, restart):
+def test_retry_after_partial_compression_preserves_force_and_marks_incremental(managed, monkeypatch, restart):
     cfg, manager, handler = managed
     cfg.analyze.skip_existing = False
     originals = [cfg.project_dir / "A.mp4", cfg.project_dir / "B.mp4"]
@@ -108,13 +108,52 @@ def test_retry_after_partial_compression_reuses_success_and_clears_force(managed
         retry = manager.wait(manager.retry(original.id).id)
         assert retry.status is TaskStatus.SUCCEEDED, retry.error_message
         assert retry.retry_of == original.id
-        assert retry.input_data["overwrite"] is False
+        # R-20: forced overwrite stays in force for the remaining work, so an
+        # unfinished item cannot silently reuse a stale artifact.
+        assert retry.input_data["overwrite"] is True
         assert retry.input_data["confirm_artifact_overwrite"] is False
         assert retry.input_data["resume"] is True
-        assert calls == ["A.mp4", "B.mp4", "B.mp4"]
+        assert retry.result_summary["incremental_rerun"] is True
+        assert calls == ["A.mp4", "B.mp4", "A.mp4", "B.mp4"]
     finally:
         if restart:
             manager.shutdown()
+
+
+def test_single_video_rerun_retry_requires_fresh_overwrite_confirmation(managed, monkeypatch, tmp_path):
+    cfg, manager, _ = managed
+    source = tmp_path / "clip.mp4"
+    source.write_bytes(b"source")
+    monkeypatch.setattr("clio.ui.routes.run._run_rerun_task", MagicMock(side_effect=RuntimeError("boom")))
+    _ensure_run_handlers(manager)
+    original = manager.submit(
+        TaskKind.RERUN,
+        "analyze clip.mp4",
+        project_id=str(tmp_path),
+        project_path=str(tmp_path),
+        input_data={
+            "config_path": None,
+            "project_dir": str(tmp_path),
+            "task": "analyze",
+            "video_basename": source.name,
+            "original_video": str(source),
+            "texts_json": None,
+            "confirm_artifact_overwrite": True,
+        },
+        private_input_data={"_config": cfg},
+    )
+    assert manager.wait(original.id).status is TaskStatus.FAILED
+
+    # No edits yet: the stale approval is cleared and the fresh check passes.
+    monkeypatch.setattr("clio.ui.routes.run.artifact_overwrite_paths", lambda *a, **kw: [])
+    retry = manager.wait(manager.retry(original.id).id)
+    assert retry.status is TaskStatus.FAILED
+    assert retry.input_data["confirm_artifact_overwrite"] is False
+
+    # The user edits a protected artifact after the failure: approval again.
+    monkeypatch.setattr("clio.ui.routes.run.artifact_overwrite_paths", lambda *a, **kw: [Path("edited.json")])
+    with pytest.raises(ValueError, match="确认"):
+        manager.retry(original.id)
 
 
 def test_retry_rejects_configuration_drift_without_executing(managed, monkeypatch):

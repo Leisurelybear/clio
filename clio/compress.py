@@ -91,6 +91,37 @@ def _resolve_upload_max_mb(config: Any) -> float:
     return number if math.isfinite(number) and number > 0 else 200.0
 
 
+def estimate_analysis_upload_mb(config: Any, duration_sec: float) -> float:
+    """Estimate compressed size (MiB) at the configured bitrate floor.
+
+    This deliberately applies the same budget/floor selection as
+    :func:`compress_video` (via ``_select_video_bitrate``) but leaves the
+    provider upload cap out: callers use the uncapped figure to warn about
+    material whose minimum bitrate alone would exceed the cap.
+    """
+    if duration_sec <= 0 or not math.isfinite(duration_sec):
+        return 0.0
+    cfg = getattr(config, "compress", config)
+    remove_audio = bool(getattr(cfg, "remove_audio", True))
+    try:
+        min_kbps = int(getattr(cfg, "min_video_kbps", 800))
+        max_kbps = int(getattr(cfg, "max_video_kbps", 8000))
+    except (TypeError, ValueError):
+        return 0.0
+    bitrate = _select_video_bitrate(
+        target_size_mb=0.0,  # floor only; no size budget applies to this estimate
+        duration_sec=duration_sec,
+        remove_audio=remove_audio,
+        min_video_kbps=min_kbps,
+        max_video_kbps=max_kbps,
+        upload_max_mb=1e12,  # effectively unlimited, so the cap cannot mask the floor
+    )
+    total_bits = bitrate * duration_sec
+    if not remove_audio:
+        total_bits += int(AUDIO_BITRATE * duration_sec * 1.05)
+    return total_bits / 8 / 1024 / 1024
+
+
 def analysis_compress_advice(
     *,
     media_resolution: str,

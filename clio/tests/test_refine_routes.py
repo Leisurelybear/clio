@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -346,3 +347,58 @@ class TestHandlePostRefineError:
             handle_post_refine(handler, {}, {"file": "test.json", "type": "texts"})
 
         mock_save.assert_not_called()
+
+
+# ===========================================================================
+# handle_post_refine — project lock and version check (R-21)
+# ===========================================================================
+
+
+class TestHandlePostRefineConcurrency:
+    def test_project_task_running_returns_409(self, tmp_path):
+        from clio.task_center.manager import TaskManager
+        from clio.task_center.models import TaskKind
+        from clio.task_center.store import TaskStore
+
+        manager = TaskManager(TaskStore(tmp_path / "tasks.sqlite3"), recover_on_start=False)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def worker(context):
+            entered.set()
+            release.wait(timeout=2)
+
+        manager.register(TaskKind.PIPELINE, worker)
+        task = manager.submit(TaskKind.PIPELINE, "pipeline", project_id=str(tmp_path.resolve()))
+        assert entered.wait(timeout=2)
+        try:
+            handler = _make_handler(_mock_path())
+            handler._resolve_project_dir.return_value = tmp_path
+            handler._get_task_manager.return_value = manager
+            with patch("clio.ui.routes.refine.refine_text") as mock_refine:
+                handle_post_refine(handler, {}, {"file": "test.json", "type": "texts"})
+
+            payload, status = handler._send_json.call_args.args
+            assert status == 409
+            assert payload["code"] == "project_busy"
+            mock_refine.assert_not_called()
+        finally:
+            release.set()
+            manager.wait(task.id)
+            manager.shutdown()
+
+    def test_stale_if_match_returns_409_without_writing(self, tmp_path):
+        target = tmp_path / "texts.json"
+        original = '{"index": 1, "title": "original"}'
+        target.write_text(original, encoding="utf-8")
+
+        handler = _make_handler(target)
+        handler.headers = {"If-Match": '"0000000000000000"'}
+        with patch("clio.ui.routes.refine.refine_text", return_value={"index": 1, "title": "refined"}):
+            handle_post_refine(handler, {}, {"file": "test.json", "type": "texts"})
+
+        payload, status = handler._send_json.call_args.args
+        assert status == 409
+        assert payload["code"] == "artifact_conflict"
+        assert target.read_text(encoding="utf-8") == original
+        assert _is_file_busy(str(target.resolve())) is False

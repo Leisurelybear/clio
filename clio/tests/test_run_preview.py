@@ -339,6 +339,22 @@ def test_preview_compress_counts_existing_output_as_skip(tmp_path: Path, monkeyp
     }
 
 
+def test_preview_compress_warns_when_bitrate_floor_exceeds_upload_cap(tmp_path: Path, monkeypatch) -> None:
+    from clio.tasks._video_loader import save_selected_videos
+
+    cfg = _config(tmp_path, tmp_path / "output")
+    source = tmp_path / "long.mp4"
+    source.write_bytes(b"source")
+    save_selected_videos(tmp_path, [source])
+    monkeypatch.setattr("clio.ui.services.run_preview.resolve_binary", lambda *a: "ffprobe")
+    monkeypatch.setattr("clio.ui.services.run_preview.get_duration_sec", lambda *a, **kw: 3600.0)
+
+    preview = build_run_preview(cfg, ["compress"], force=True, use_transcripts=True)
+
+    assert any("上传上限" in warning for warning in preview["steps"][0]["warnings"])
+    assert any("上传上限" in warning for warning in preview["warnings"])
+
+
 def test_preview_compress_without_ffprobe_keeps_cached_output_pending(tmp_path: Path, monkeypatch) -> None:
     from clio.tasks._video_loader import save_selected_videos
 
