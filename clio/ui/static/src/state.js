@@ -4,6 +4,9 @@ const state = {
   configRaw: null,
   configGlobal: null,
   configProject: null,
+  // Last project config read from the server. Focused writers (subtitle style,
+  // Whisper model) merge against this instead of dirty in-memory edits (C-09/C-10).
+  configProjectBaseline: null,
   configTab: 'project',  // 'project' | 'global' | 'merged' | 'prompts'
   promptPayload: null,
   currentPromptName: null,

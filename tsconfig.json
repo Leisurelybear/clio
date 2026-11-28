@@ -12,16 +12,11 @@
     "noImplicitAny": false,
     "strict": false
   },
+  "//": "O-06: every production frontend module is parsed/resolved here; semantic JS checks are enabled for the clean subset in tsconfig.check.json (run by npm run typecheck).",
   "include": [
-    "clio/ui/static/src/i18n.js",
-    "clio/ui/static/src/logs-buffer.js",
-    "clio/ui/static/src/logs-filter.js",
-    "clio/ui/static/src/editor-plan-history.js",
-    "clio/ui/static/src/plan-edit.js",
-    "clio/ui/static/src/plan-timeline.js",
-    "clio/ui/static/src/sidebar-video-filter.js",
-    "clio/ui/static/src/url-params.js",
-    "clio/ui/static/src/video-selection.js",
-    "clio/ui/static/src/video-url.js"
+    "clio/ui/static/src/**/*.js"
+  ],
+  "exclude": [
+    "clio/ui/static/src/__tests__/**"
   ]
 }

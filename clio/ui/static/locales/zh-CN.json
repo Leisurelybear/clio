@@ -943,6 +943,8 @@
   "settings.task_binding.timeout_label": "超时（秒）",
   "settings.task_binding.timeout_placeholder": "留空 = 沿用 provider 超时",
   "settings.task_binding.unset": "(未配置)",
+  "settings.schema_loading": "正在加载配置字段…",
+  "settings.schema_unavailable": "配置字段定义加载失败，无法编辑配置。请刷新页面重试。",
   "settings.unavailable": "配置数据不可用",
   "shell.add_videos_title": "从文件夹选择视频文件添加到项目",
   "shell.apply": "应用",
