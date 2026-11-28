@@ -4,6 +4,7 @@ import {
   missingMediaDepsForSteps,
   renderSkippedDiagnosticsHtml,
   collectRunOptions,
+  renderRun,
   startRun,
   _completionTargetForSteps,
   getRunButtonText,
@@ -13,6 +14,7 @@ import {
   _handleRunStatus,
 } from '../runner.js';
 import { state } from '../state.js';
+import { RUN_STAGES } from '../runner-stage-model.js';
 
 vi.mock('../notification-center.js', () => ({
   registerNotification: vi.fn(() => Promise.resolve(null)),
@@ -44,6 +46,8 @@ describe('missingMediaDepsForSteps', () => {
 
 describe('collectRunOptions', () => {
   beforeEach(() => {
+    localStorage.clear();
+    state.config = {};
     document.body.innerHTML = `
       <input class="run-step-cb" data-step="compress" type="checkbox" checked>
       <input class="run-step-cb" data-step="analyze" type="checkbox" checked>
@@ -58,7 +62,7 @@ describe('collectRunOptions', () => {
   });
 
   it('collects checked steps and options from the run form', () => {
-    const opts = collectRunOptions();
+    const opts = collectRunOptions({ includeUseTranscripts: true });
     expect(opts.steps).toEqual(['compress', 'analyze', 'consistency']);
     expect(opts.day_label).toBe('day2');
     expect(opts.use_transcripts).toBe(true);
@@ -79,7 +83,116 @@ describe('collectRunOptions', () => {
 
   it('defaults use_transcripts when checkbox is missing', () => {
     document.getElementById('run-use-transcripts').remove();
-    expect(collectRunOptions().use_transcripts).toBe(true);
+    expect(collectRunOptions({ includeUseTranscripts: true }).use_transcripts).toBe(true);
+  });
+
+  it('omits use_transcripts until the user makes an explicit choice', () => {
+    expect(collectRunOptions()).not.toHaveProperty('use_transcripts');
+  });
+});
+
+describe('use_transcripts project config', () => {
+  let caseId = 0;
+  let project;
+
+  beforeEach(async () => {
+    localStorage.clear();
+    await _handleRunStatus({ status: 'idle' });
+    project = `G:/review/c02-${++caseId}`;
+    state.currentEntity = 'run';
+    state.currentProjectDir = project;
+    state.currentDay = 'day1';
+    state.selectionMode = false;
+    state.selectedFiles = [];
+    state.deps = null;
+    state.config = { plan: { use_transcripts: false } };
+    document.body.innerHTML = '<div id="tab-run"></div>';
+    const { api } = await import('../api.js');
+    vi.mocked(api).mockReset();
+    const stages = RUN_STAGES.map(stage => ({
+      key: stage.key,
+      steps: stage.steps,
+      status: 'ready',
+      total: stage.steps.length * 2,
+      will_run: stage.steps.length * 2,
+      will_skip: 0,
+      warnings: [],
+      estimate: { planned_calls: 0 },
+      output: null,
+    }));
+    vi.mocked(api).mockImplementation(async (method, url) => {
+      if (url === '/api/run/preview') return { preview: {
+        steps: RUN_STAGES.flatMap(stage => stage.steps).map(name => ({ name, total: 2, will_run: 2, will_skip: 0 })),
+        stages,
+        next_stage: RUN_STAGES[0].key,
+        blockers: [],
+        outputs: [],
+      } };
+      if (url === '/api/run/start') return { ok: true, task_id: 'c02-task' };
+      if (url.startsWith('/api/tasks?')) return { tasks: [] };
+      return {};
+    });
+  });
+
+  it('unchecks the box from project config and omits the field from the start request', async () => {
+    const { api } = await import('../api.js');
+    renderRun();
+    expect(document.getElementById('run-use-transcripts').checked).toBe(false);
+    await vi.waitFor(() => expect(document.getElementById('btn-run-start').disabled).toBe(false));
+
+    await document.getElementById('btn-run-start').onclick();
+
+    const previewCall = api.mock.calls.find(([, url]) => url === '/api/run/preview');
+    const startCall = api.mock.calls.find(([, url]) => url === '/api/run/start');
+    expect(previewCall?.[2].use_transcripts).toBe(false);
+    expect(startCall?.[2]).not.toHaveProperty('use_transcripts');
+  });
+
+  it('checks the box when the project config enables transcripts', () => {
+    state.config = { plan: { use_transcripts: true } };
+    renderRun();
+    expect(document.getElementById('run-use-transcripts').checked).toBe(true);
+  });
+
+  it('ignores a legacy localStorage value that was not an explicit choice', () => {
+    localStorage.setItem('vlog_ui_run_steps', JSON.stringify({ use_transcripts: true }));
+    renderRun();
+    expect(document.getElementById('run-use-transcripts').checked).toBe(false);
+  });
+
+  it('sends the field after the user toggles the checkbox', async () => {
+    const { api } = await import('../api.js');
+    renderRun();
+    const checkbox = document.getElementById('run-use-transcripts');
+    checkbox.checked = true;
+    checkbox.dispatchEvent(new Event('change'));
+    await vi.waitFor(() => expect(document.getElementById('btn-run-start').disabled).toBe(false));
+
+    await startRun();
+
+    const startCall = api.mock.calls.find(([, url]) => url === '/api/run/start');
+    expect(startCall?.[2].use_transcripts).toBe(true);
+    expect(JSON.parse(localStorage.getItem('vlog_ui_run_use_transcripts'))).toEqual({
+      project,
+      value: true,
+    });
+  });
+
+  it('restores an explicit choice for the same project but not for another', () => {
+    renderRun();
+    const checkbox = document.getElementById('run-use-transcripts');
+    checkbox.checked = true;
+    checkbox.dispatchEvent(new Event('change'));
+
+    document.body.innerHTML = '<div id="tab-run"></div>';
+    renderRun();
+    expect(document.getElementById('run-use-transcripts').checked).toBe(true);
+
+    state.currentProjectDir = `${project}-other`;
+    state.config = { plan: { use_transcripts: false } };
+    document.body.innerHTML = '<div id="tab-run"></div>';
+    renderRun();
+    expect(document.getElementById('run-use-transcripts').checked).toBe(false);
   });
 });
 
