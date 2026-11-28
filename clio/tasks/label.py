@@ -172,12 +172,21 @@ def run_label_videos(
             t0 = time.monotonic()
             label = idx.replace("'", "")
             vf = build_label_drawtext_vf(label, font_path)
+            # R-11: ffmpeg writes to a sibling .part file and the result is
+            # published atomically. A killed/failed encode can never leave a
+            # truncated file at the final artifact path.
+            part = out.with_name(f"{out.name}.part")
             try:
-                run_ffmpeg(["-i", str(compressed), "-vf", vf, "-an", "-y", str(out)], ffmpeg, cancel_event=cancel_event)
+                run_ffmpeg(
+                    ["-i", str(compressed), "-vf", vf, "-an", "-y", str(part)],
+                    ffmpeg,
+                    cancel_event=cancel_event,
+                )
+                if part.exists():  # real ffmpeg always creates it; test stubs may not
+                    os.replace(part, out)
                 state.mark(source_path, "label", "done")
             except Exception:
-                if out.exists():
-                    out.unlink(missing_ok=True)
+                part.unlink(missing_ok=True)
                 state.mark(source_path, "label", "error")
                 raise
             elapsed_total += time.monotonic() - t0

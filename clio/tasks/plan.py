@@ -987,6 +987,25 @@ def run_plan_vlog(
     )
 
 
+def _merge_trip_plan(existing: dict[str, Any], summary: dict[str, Any]) -> dict[str, Any]:
+    """Merge regenerated days into the previous trip plan.
+
+    A rerun may only cover a subset of days (R-12). Replacing the whole file
+    would silently drop the days that were not regenerated in this pass.
+    """
+    merged = dict(existing)
+    days: dict[str, dict[str, Any]] = {}
+    for day in existing.get("days", []):
+        if isinstance(day, dict) and day.get("day_label") is not None:
+            days[str(day["day_label"])] = day
+    for day in summary.get("days", []):
+        if isinstance(day, dict) and day.get("day_label") is not None:
+            days[str(day["day_label"])] = day
+    merged.update({key: value for key, value in summary.items() if key != "days"})
+    merged["days"] = list(days.values())
+    return merged
+
+
 def run_plan_all_days(
     config: AppConfig,
     tracker: ProgressReporter | None = None,
@@ -1039,6 +1058,21 @@ def run_plan_all_days(
     add_schema_version(summary)
     config.plans_dir.mkdir(parents=True, exist_ok=True)
     out_json = config.plans_dir / "trip_plan.json"
+    # R-12: cancellation must never publish a truncated multi-day index.
+    if cancel_event and cancel_event.is_set():
+        print(t("task.plan.all_days_cancelled"))
+        return summary
+    previous: dict[str, Any] | None = None
+    if out_json.is_file():
+        try:
+            loaded = json.loads(out_json.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                previous = loaded
+        except (OSError, ValueError, TypeError):
+            previous = None
+    if previous is not None:
+        summary = _merge_trip_plan(previous, summary)
+        add_schema_version(summary)
     write_json_atomic(out_json, summary)
     print(f"  -> {out_json.name}")
     return summary

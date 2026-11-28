@@ -83,6 +83,15 @@ class PipelineStepError(RuntimeError):
         self.result_summary = copy.deepcopy(summary)
 
 
+def should_skip_transcribe(config: AppConfig) -> bool:
+    """Runtime skip rule shared by the full pipeline and single-video reruns.
+
+    Transcription is a no-op when transcripts are disabled; reruns must apply
+    the same decision before entering the step so later steps still run.
+    """
+    return not bool(getattr(getattr(config, "plan", None), "use_transcripts", True))
+
+
 def _cancel_pipeline_step(step: str, tracker: ProgressReporter | None) -> None:
     msg = t("pipeline.cancelled", {"step": _step_label(step)})
     print(msg)
@@ -135,7 +144,7 @@ def _run_step(
     cancel_event: threading.Event | None,
 ) -> Any:
     fn = _STEP_FUNCS[step]
-    if step == "transcribe" and not config.plan.use_transcripts:
+    if step == "transcribe" and should_skip_transcribe(config):
         return _SKIPPED
     if step == "plan" and all_days:
         return run_plan_all_days(

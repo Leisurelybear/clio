@@ -131,7 +131,39 @@ def _configured_timezone(config: AppConfig) -> tzinfo | None:
     return None
 
 
+# R-13: capture dates are an immutable property of a file version. Cache them
+# by path + size + mtime so a second run (including a fully cached analysis)
+# does not spawn one ffprobe per original again.
+_CAPTURE_DATE_CACHE: dict[str, str] = {}
+_CAPTURE_DATE_CACHE_MAX = 512
+
+
+def _clear_capture_date_cache() -> None:
+    _CAPTURE_DATE_CACHE.clear()
+
+
+def _capture_date_cache_key(original: Path, ffprobe: str, tz: tzinfo | None) -> str | None:
+    try:
+        stat = original.stat()
+        resolved = str(original.resolve())
+    except OSError:
+        return None
+    return f"{resolved}|{stat.st_size}|{stat.st_mtime_ns}|{ffprobe}|{tz}"
+
+
 def _original_capture_date(original: Path, ffprobe: str, tz: tzinfo | None = None) -> str:
+    cache_key = _capture_date_cache_key(original, ffprobe, tz)
+    if cache_key is not None and cache_key in _CAPTURE_DATE_CACHE:
+        return _CAPTURE_DATE_CACHE[cache_key]
+    date = _probe_original_capture_date(original, ffprobe, tz)
+    if cache_key is not None:
+        if len(_CAPTURE_DATE_CACHE) >= _CAPTURE_DATE_CACHE_MAX:
+            _CAPTURE_DATE_CACHE.pop(next(iter(_CAPTURE_DATE_CACHE)))
+        _CAPTURE_DATE_CACHE[cache_key] = date
+    return date
+
+
+def _probe_original_capture_date(original: Path, ffprobe: str, tz: tzinfo | None = None) -> str:
     if ffprobe and original.is_file():
         try:
             result = run_probe(
@@ -177,7 +209,11 @@ def _build_day_labels(config: AppConfig, items: list[tuple[Path, Path, str]]) ->
     except OSError:
         ffprobe = ""
     tz = _configured_timezone(config)
-    dates = {str(original.resolve()): _original_capture_date(original, ffprobe, tz) for _, original, _ in items}
+    # Several compressed items can share one original; probe each file once.
+    unique_originals: dict[str, Path] = {}
+    for _, original, _ in items:
+        unique_originals.setdefault(str(original.resolve()), original)
+    dates = {key: _original_capture_date(original, ffprobe, tz) for key, original in unique_originals.items()}
     known_dates = sorted({date for date in dates.values() if date})
     labels = {date: f"day{index}" for index, date in enumerate(known_dates, start=1)}
     return {path: labels.get(date, "day1") for path, date in dates.items()}
