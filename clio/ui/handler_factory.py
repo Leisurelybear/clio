@@ -34,7 +34,12 @@ from clio.i18n import t
 from clio.task_center.manager import TaskManager
 from clio.task_center.store import TaskStore
 from clio.ui.handler_protocol import HandlerProtocol
-from clio.ui.handler_security import has_valid_api_token, validate_local_session, validate_request_origin
+from clio.ui.handler_security import (
+    API_TOKEN_COOKIE,
+    api_token_source,
+    validate_local_session,
+    validate_request_origin,
+)
 from clio.ui.http_server import (
     BUSY_ERROR,
     REQUEST_TIMEOUT_SEC,
@@ -125,6 +130,8 @@ class _RequestHandler(BaseHTTPRequestHandler, HandlerProtocol):
     _http_response_started: bool = False
     _http_streaming: bool = False
     _http_stream_status: int | None = None
+    # Token supplied via URL/Bearer on this request; emitted once as a cookie.
+    _pending_auth_cookie: str | None = None
 
     # Injected by BoundedThreadingHTTPServer; None disables the split budget.
     request_budget: ClassVar[RequestBudget | None] = None
@@ -140,6 +147,7 @@ class _RequestHandler(BaseHTTPRequestHandler, HandlerProtocol):
         self._http_response_started = False
         self._http_streaming = False
         self._http_stream_status = None
+        self._pending_auth_cookie = None
         try:
             super().handle_one_request()
         finally:
@@ -220,6 +228,12 @@ class _RequestHandler(BaseHTTPRequestHandler, HandlerProtocol):
         for key, value in self.__class__._security_headers:
             if key.lower() not in self._sent_header_names:
                 self.send_header(key, value)
+        pending_token = getattr(self, "_pending_auth_cookie", None)
+        if pending_token and "set-cookie" not in self._sent_header_names:
+            self.send_header(
+                "Set-Cookie",
+                f"{API_TOKEN_COOKIE}={pending_token}; Path=/; HttpOnly; SameSite=Strict",
+            )
         super().end_headers()
 
     def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
@@ -304,8 +318,11 @@ class _RequestHandler(BaseHTTPRequestHandler, HandlerProtocol):
         print(f"  {line} STREAM")
 
     def _require_auth(self) -> bool:
-        """Reject requests without the configured bearer or query token."""
-        if has_valid_api_token(self.headers, self.path, self.__class__._api_token):
+        """Require the configured token (Bearer, query, or auth cookie)."""
+        source = api_token_source(self.headers, self.path, self.__class__._api_token)
+        if source is not None:
+            if source in ("bearer", "query"):
+                self._pending_auth_cookie = self.__class__._api_token
             return True
         self._send_json({"error": t("api.unauthorized")}, 401)
         return False

@@ -49,7 +49,7 @@ from clio.task_center.manager import TaskManager
 from clio.task_center.store import TaskStore
 from clio.tasks.reindex import auto_reindex_if_needed
 from clio.ui.handler_factory import _ServerState, build_handler_class
-from clio.ui.handler_security import has_valid_api_token, validate_local_session
+from clio.ui.handler_security import validate_local_session
 from clio.ui.http_server import BoundedThreadingHTTPServer
 from clio.ui.request_body import (
     MAX_JSON_BODY_BYTES,
@@ -398,18 +398,12 @@ def run(
     install_hooks()
     print(f"[startup] hooks installed ({_startup_ms(t0)})")
 
-    TOKEN = (api_token or "").strip() or None
-    # A *blank* host previously bound 0.0.0.0 (all NICs) while being treated as
-    # local/loopback, i.e. no token — silently exposing the API to the LAN.
-    # Blank host is now normalized to 127.0.0.1; explicit 0.0.0.0 keeps LAN
-    # exposure but with the auto-generated token above.
+    # Every bind gets a real token, including loopback: any local process (or
+    # another user on the machine) must not be able to read plaintext secrets.
+    TOKEN = (api_token or "").strip() or secrets.token_urlsafe(32)
     host = host or "127.0.0.1"
     _is_local = host in ("127.0.0.1", "localhost", "::1")
-    if TOKEN is None:
-        TOKEN = "" if _is_local else secrets.token_urlsafe(32)
-    if TOKEN:
-        print(f"  API Token: {TOKEN}")
-        print(f"  Token URL: http://{host}:{port}/?token={TOKEN}")
+    print(f"  API Token: {TOKEN}")
 
     # Try loading last used project config (may re-read project.yaml)
     t0 = time.perf_counter()
@@ -446,19 +440,24 @@ def run(
         raise
     print(f"[startup] bound {host}:{port} ({_startup_ms(t0)})")
 
-    url = f"http://{host}:{port}/"
+    token_port = port
+    if port == 0:
+        bound_address = getattr(server, "server_address", None)
+        if isinstance(bound_address, tuple) and len(bound_address) >= 2:
+            token_port = int(bound_address[1])
+    token_url = f"http://{host}:{token_port}/?token={TOKEN}"
+    print(f"  Token URL: {token_url}")
+
+    url = f"http://{host}:{token_port}/"
     print(f"  UI started: {url}")
     print(f"  Project directory: {active_config.project_dir or '(none)'}")
     print(f"  Output directory: {active_config.paths.output_dir}")
     print(f"[startup] ready in {_startup_ms(t_run)} (from run())")
     if not _is_local:
-        if not TOKEN:
-            print(f"  ⚠  Listening on {host} — exposed to LAN without auth!")
-        else:
-            print(f"  ⚠  Listening on {host} — exposed to LAN (auth required)")
+        print(f"  ⚠  Listening on {host} — exposed to LAN (auth required)")
     print("  Ctrl+C to exit")
     if open_browser:
-        threading.Timer(0.5, lambda: _open_browser(url)).start()
+        threading.Timer(0.5, lambda: _open_browser(token_url)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

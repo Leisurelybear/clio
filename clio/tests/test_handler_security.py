@@ -2,7 +2,13 @@ from __future__ import annotations
 
 import pytest
 
-from clio.ui.handler_security import has_valid_api_token, validate_local_session, validate_request_origin
+from clio.ui.handler_security import (
+    API_TOKEN_COOKIE,
+    api_token_source,
+    has_valid_api_token,
+    validate_local_session,
+    validate_request_origin,
+)
 
 ALLOWED_HOSTS = ("127.0.0.1", "localhost", "::1")
 
@@ -21,6 +27,22 @@ ALLOWED_HOSTS = ("127.0.0.1", "localhost", "::1")
 )
 def test_has_valid_api_token(headers, path, token, expected):
     assert has_valid_api_token(headers, path, token) is expected
+
+
+def test_cookie_token_is_accepted_as_alternative():
+    headers = {"Cookie": f"other=x; {API_TOKEN_COOKIE}=secret; theme=dark"}
+    assert has_valid_api_token(headers, "/api/env", "secret") is True
+    assert api_token_source(headers, "/api/env", "secret") == "cookie"
+
+
+def test_wrong_cookie_token_is_rejected():
+    headers = {"Cookie": f"{API_TOKEN_COOKIE}=wrong"}
+    assert has_valid_api_token(headers, "/api/env", "secret") is False
+    assert api_token_source(headers, "/api/env", "secret") is None
+
+
+def test_malformed_cookie_header_is_ignored():
+    assert has_valid_api_token({"Cookie": "not-a-cookie"}, "/api/env", "secret") is False
 
 
 @pytest.mark.parametrize(

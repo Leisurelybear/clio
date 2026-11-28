@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import sys
@@ -22,23 +23,121 @@ from clio.ui.services.network_service import (
 # ── security: restrict file-system browsing to known-safe roots ──
 
 
-def _is_allowed_path(resolved: PurePath) -> bool:
-    """Allow browsing under home, or anywhere a Windows drive/UNC path points.
+# Operator-controlled environment override, useful before a config field exists.
+ALLOWED_ROOTS_ENV = "CLIO_ALLOWED_ROOTS"
 
-    Local desktop tool: users need to pick originals on D:/E:, USB drives, and
-    UNC shares such as ``\\\\nas\\video``. Restricting the list to local drive
-    roots made the video manager unusable for external media.
+
+def _configured_root_values(config: Any) -> list[Any]:
+    """Collect extra roots from config objects and the environment."""
+    values: list[Any] = []
+    owners: list[Any] = [config]
+    for attr in ("server", "ui", "paths"):
+        owner = getattr(config, attr, None)
+        if owner is not None and not isinstance(owner, (str, bytes, Path)):
+            owners.append(owner)
+    for owner in owners:
+        for attr in ("allowed_roots", "extra_allowed_roots"):
+            value = getattr(owner, attr, None)
+            if isinstance(value, (str, Path)):
+                value = [value]
+            if isinstance(value, (list, tuple, set, frozenset)):
+                values.extend(item for item in value if isinstance(item, (str, Path)))
+    env_value = os.environ.get(ALLOWED_ROOTS_ENV, "")
+    if env_value:
+        values.extend(part for part in env_value.split(os.pathsep) if part.strip())
+    return values
+
+
+def allowed_roots(config: Any | None = None) -> list[Path]:
+    """Return the filesystem roots reachable from the UI.
+
+    Home is always writable, plus the platform mount points where removable
+    media appears: /Volumes on macOS, /media and /mnt on Linux. Windows drive
+    letters and UNC shares stay allowed (handled in ``is_path_allowed``).
+    Operators may append roots via ``server.allowed_roots`` in config, a
+    top-level ``allowed_roots`` key, or ``CLIO_ALLOWED_ROOTS`` (path separated).
+    System directories such as /etc are never included by default.
     """
-    try:
-        if resolved.is_relative_to(Path.home()):
-            return True
-    except (ValueError, OSError):
-        pass
+    roots: list[Path] = [Path.home()]
+    if sys.platform == "darwin":
+        roots.append(Path("/Volumes"))
+    elif sys.platform == "linux":
+        roots.extend((Path("/media"), Path("/mnt")))
+    for raw in _configured_root_values(config):
+        try:
+            roots.append(Path(raw).expanduser().resolve())
+        except (OSError, ValueError, TypeError):
+            continue
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for root in roots:
+        key = str(root)
+        if key not in seen:
+            seen.add(key)
+            unique.append(root)
+    return unique
+
+
+def is_path_allowed(
+    resolved: PurePath,
+    *,
+    config: Any | None = None,
+    extra_roots: tuple[Path, ...] | list[Path] = (),
+) -> bool:
+    """Whether *resolved* lies under one of the allowed roots."""
+    roots = list(allowed_roots(config)) + [Path(root) for root in extra_roots]
+    for root in roots:
+        try:
+            if resolved == root or resolved.is_relative_to(root):
+                return True
+        except (ValueError, OSError, TypeError):
+            continue
     if sys.platform == "win32":
         # Drive letters (C:\..., D:\GoPro\...) and UNC shares (\\nas\video)
-        if resolved.drive:
-            return True
+        return bool(getattr(resolved, "drive", ""))
     return False
+
+
+def _is_allowed_path(
+    resolved: PurePath,
+    *,
+    config: Any | None = None,
+    extra_roots: tuple[Path, ...] | list[Path] = (),
+) -> bool:
+    """Backwards-compatible name for :func:`is_path_allowed`."""
+    return is_path_allowed(resolved, config=config, extra_roots=extra_roots)
+
+
+def handler_roots(handler: Any) -> tuple[Any | None, list[Path]]:
+    """Effective config and trusted extra roots for a request handler.
+
+    The directory holding the global config file is operator-controlled (it
+    comes from the CLI, never from an HTTP body), so projects stored beside it
+    stay browsable even when they are outside the home directory.
+    """
+    config: Any | None = None
+    getter = getattr(handler, "_get_config", None)
+    if callable(getter):
+        try:
+            config = getter()
+        except Exception:  # noqa: BLE001 - config lookup is best-effort here
+            config = None
+    extra: list[Path] = []
+    config_path = getattr(handler, "config_path", None)
+    if isinstance(config_path, (str, Path)) and str(config_path).strip():
+        with contextlib.suppress(OSError, ValueError):
+            extra.append(Path(config_path).expanduser().resolve().parent)
+    return config, extra
+
+
+def is_handler_path_allowed(handler: Any, raw: str | Path) -> bool:
+    """Resolve a client-supplied path and check it against the shared roots."""
+    config, extra = handler_roots(handler)
+    try:
+        resolved = Path(raw).expanduser().resolve()
+    except (OSError, ValueError, TypeError):
+        return False
+    return is_path_allowed(resolved, config=config, extra_roots=extra)
 
 
 def _browse_parent(resolved: PurePath) -> str | None:
@@ -70,6 +169,7 @@ def _entry_matches_kind(path: Path, kind: str) -> bool:
 
 def handle_get_fs_entries(handler: HandlerProtocol, qs: dict[str, Any]) -> None:
     """List selectable directories and files for the in-app picker."""
+    config, extra_roots = handler_roots(handler)
     raw_path = (qs.get("path", [""])[0] or "").strip()
     kind = (qs.get("kind", ["any"])[0] or "any").strip().lower()
     scope = (qs.get("scope", ["project"])[0] or "project").strip().lower()
@@ -102,12 +202,16 @@ def handle_get_fs_entries(handler: HandlerProtocol, qs: dict[str, Any]) -> None:
                 base = _browse_base_dir(handler, qs, scope)
             except (OSError, ValueError):
                 base = Path.home()
-            resolved = base if base.is_dir() and _is_allowed_path(base) else Path.home()
+            resolved = (
+                base
+                if base.is_dir() and _is_allowed_path(base, config=config, extra_roots=extra_roots)
+                else Path.home()
+            )
             resolved = resolved.resolve()
         if resolved.is_file():
             selected_path = str(resolved)
             resolved = resolved.parent
-        if not _is_allowed_path(resolved):
+        if not _is_allowed_path(resolved, config=config, extra_roots=extra_roots):
             return handler._send_json({"error": "access denied"}, 403)
         if not resolved.is_dir():
             return handler._send_json({"error": "not a directory"}, 400)
@@ -121,7 +225,7 @@ def handle_get_fs_entries(handler: HandlerProtocol, qs: dict[str, Any]) -> None:
                         continue
                     try:
                         entry_path = Path(entry.path).resolve()
-                        if not _is_allowed_path(entry_path):
+                        if not _is_allowed_path(entry_path, config=config, extra_roots=extra_roots):
                             continue
                         if entry.is_dir():
                             dirs.append({"name": entry.name, "path": str(entry_path)})
@@ -141,7 +245,7 @@ def handle_get_fs_entries(handler: HandlerProtocol, qs: dict[str, Any]) -> None:
         dirs.sort(key=lambda item: item["name"].lower())
         files.sort(key=lambda item: item["name"].lower())
         parent_path = _browse_parent(resolved)
-        if parent_path and not _is_allowed_path(Path(parent_path)):
+        if parent_path and not _is_allowed_path(Path(parent_path), config=config, extra_roots=extra_roots):
             parent_path = None
         return handler._send_json(
             {
@@ -171,12 +275,13 @@ def handle_post_fs_mkdir(handler: HandlerProtocol, obj: dict) -> None:
         return handler._send_json({"ok": False, "error": "parent and name required"}, 400)
     if "/" in name or "\\" in name or ".." in name:
         return handler._send_json({"ok": False, "error": "invalid name"}, 400)
+    config, extra_roots = handler_roots(handler)
     try:
         resolved = Path(parent_raw).resolve()
-        if not _is_allowed_path(resolved):
+        if not _is_allowed_path(resolved, config=config, extra_roots=extra_roots):
             return handler._send_json({"ok": False, "error": "access denied"}, 403)
         new_dir = resolved / name
-        if not _is_allowed_path(new_dir.resolve()):
+        if not _is_allowed_path(new_dir.resolve(), config=config, extra_roots=extra_roots):
             return handler._send_json({"ok": False, "error": "access denied"}, 403)
         new_dir.mkdir(parents=True, exist_ok=True)
         return handler._send_json({"ok": True, "path": str(new_dir)})
@@ -228,7 +333,8 @@ def handle_post_fs_reveal(handler: HandlerProtocol, obj: dict) -> None:
         resolved = Path(raw).expanduser().resolve()
     except OSError as e:
         return handler._send_json({"ok": False, "error": str(e)}, 400)
-    if not _is_allowed_path(resolved):
+    config, extra_roots = handler_roots(handler)
+    if not _is_allowed_path(resolved, config=config, extra_roots=extra_roots):
         return handler._send_json({"ok": False, "error": "access denied"}, 403)
     if not resolved.exists():
         return handler._send_json({"ok": False, "error": "path not found"}, 400)
@@ -255,9 +361,10 @@ def handle_get_fs_videos(handler: HandlerProtocol, qs: dict[str, Any]) -> None:
     dir_path = qs.get("path", [""])[0]
     if not dir_path:
         return handler._send_json({"error": "path is required"}, 400)
+    config, extra_roots = handler_roots(handler)
     try:
         resolved = Path(dir_path).resolve()
-        if not _is_allowed_path(resolved):
+        if not _is_allowed_path(resolved, config=config, extra_roots=extra_roots):
             return handler._send_json({"error": "access denied"}, 403)
         if not resolved.is_dir():
             return handler._send_json({"error": "not a directory"}, 400)

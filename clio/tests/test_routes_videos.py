@@ -28,6 +28,14 @@ def _clear_videos_cache() -> None:
     _VIDEOS_CACHE.clear()
 
 
+@pytest.fixture(autouse=True)
+def _allow_tmp_path_roots(monkeypatch, tmp_path):
+    """Selection tests use tmp_path as a stand-in for an allowed media root."""
+    from clio.ui.routes import fs
+
+    monkeypatch.setattr(fs, "allowed_roots", lambda config=None: [tmp_path.resolve()])
+
+
 class TestParseSegmentInfo:
     def test_no_underscore(self):
         assert _parse_segment_info("NOUNDERSCORE") == (None, None)

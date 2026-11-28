@@ -18,6 +18,7 @@ from clio.identity import _extract_original_stem, prefer_canonical_compressed
 from clio.index import ArtifactIndex
 from clio.tasks._helpers import _path_key, _stem_variants
 from clio.tasks._video_loader import load_selected_videos, save_selected_videos
+from clio.ui.routes.fs import is_handler_path_allowed
 from clio.ui.services.file_service import (
     _artifact_dir,
     _configured_subdir,
@@ -1027,6 +1028,7 @@ def handle_put_videos_selected(handler: HandlerProtocol, qs: dict[str, Any], obj
     raw = obj.get("videos", [])
     if not isinstance(raw, list):
         return handler._send_json({"ok": False, "error": "videos must be a list"}, 400)
+    candidates = obj.get("candidates")
     previous_keys = {_video_key(p) for p in load_selected_videos(proj_dir)}
     paths: list[Path] = []
     rejected: list[str] = []
@@ -1034,8 +1036,16 @@ def handle_put_videos_selected(handler: HandlerProtocol, qs: dict[str, Any], obj
         stored = _coerce_video_path(item)
         if stored is None:
             rejected.append(str(item))
-        else:
-            paths.append(stored)
+            continue
+        if not is_handler_path_allowed(handler, stored):
+            return handler._send_json({"ok": False, "error": "access denied"}, 403)
+        paths.append(stored)
+    # Validate candidates before writing; a rejected path must not extend the allowlist.
+    if isinstance(candidates, list):
+        for item in candidates:
+            stored = _coerce_video_path(item)
+            if stored is not None and not is_handler_path_allowed(handler, stored):
+                return handler._send_json({"ok": False, "error": "access denied"}, 403)
     # Dedup while preserving order (compare the shared normalized key)
     seen: set[str] = set()
     unique: list[Path] = []
@@ -1047,7 +1057,6 @@ def handle_put_videos_selected(handler: HandlerProtocol, qs: dict[str, Any], obj
     save_selected_videos(proj_dir, unique)
     _invalidate_videos_cache(proj_dir)
     payload: dict[str, Any] = {"ok": True, "count": len(unique)}
-    candidates = obj.get("candidates")
     if isinstance(candidates, list):
         added = 0
         already = 0
