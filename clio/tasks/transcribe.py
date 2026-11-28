@@ -237,6 +237,7 @@ def _skip_cached_transcript(
     out_path: Path,
     orig_stem: str,
     *,
+    original_video: Path | None = None,
     current_engine: str,
     current_model: str,
     current_language: str,
@@ -277,7 +278,7 @@ def _skip_cached_transcript(
             },
         )
     )
-    state.mark(orig_stem, "transcribe", "skipped")
+    state.mark(original_video or orig_stem, "transcribe", "skipped")
     if tracker:
         tracker.next(message=t("task.transcribe.skip_next", {"name": compressed_stem}))
         tracker.log(t("task.transcribe.skip_exists_log", {"name": compressed_stem}))
@@ -322,13 +323,13 @@ def _extract_item_audio(
         return wav_path, None
     if cancel_event and cancel_event.is_set():
         print(t("task.transcribe.cancel_extract", {"name": compressed_stem}))
-        state.mark(orig_stem, "transcribe", "cancelled")
+        state.mark(original_video, "transcribe", "cancelled")
         if tracker:
             tracker.next(message=t("task.transcribe.cancel", {"name": compressed_stem}))
             tracker.log(t("task.transcribe.cancel", {"name": compressed_stem}))
         return None, "cancelled"
     print(t("task.transcribe.skip_no_audio", {"name": compressed_stem}))
-    state.mark(orig_stem, "transcribe", "skipped")
+    state.mark(original_video, "transcribe", "skipped")
     if tracker:
         tracker.next(message=t("task.transcribe.skip_no_audio_next", {"name": compressed_stem}))
         tracker.log(t("task.transcribe.skip_no_audio_log", {"name": compressed_stem}))
@@ -384,7 +385,7 @@ def _write_item_transcript(
     enriched = enrich_matching_analysis_files(config, transcript)
     if enriched:
         print(t("task.transcribe.aligned", {"count": enriched}))
-    state.mark(orig_stem, "transcribe", "done")
+    state.mark(original_video, "transcribe", "done")
     seg_info = t("task.transcribe.seg_count", {"count": len(segments)}) if segments else t("task.transcribe.seg_none")
     elapsed = time.time() - start_time
     pace = elapsed / (index + 1)
@@ -441,6 +442,7 @@ def _process_transcribe_item(
         compressed_stem,
         out_path,
         orig_stem,
+        original_video=original_video,
         current_engine=current_engine,
         current_model=current_model,
         current_language=current_language,
@@ -485,11 +487,20 @@ def _process_transcribe_item(
             cancel_event=cancel_event,
         )
     except KeyboardInterrupt:
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError(t("task.transcribe.one_cancelled")) from None
         raise
-    except Exception as e:  # noqa: BLE001 - isolate one failed transcript without aborting the batch
+    except InterruptedError:
+        # A cancel arriving inside ASR is not a per-file transcript error.
+        state.mark(original_video, "transcribe", "cancelled")
+        raise
+    except Exception as e:
+        if cancel_event is not None and cancel_event.is_set():
+            state.mark(original_video, "transcribe", "cancelled")
+            raise InterruptedError(t("task.transcribe.one_cancelled")) from e
         err_msg = str(e)
         print(t("task.transcribe.error", {"name": compressed_stem, "detail": err_msg}))
-        state.mark(orig_stem, "transcribe", "error")
+        state.mark(original_video, "transcribe", "error")
         if tracker:
             tracker.next(message=t("task.transcribe.failed_next", {"name": compressed_stem}))
             tracker.log(t("task.transcribe.failed_log", {"name": compressed_stem, "detail": err_msg}))
@@ -560,26 +571,33 @@ def run_transcribe_all(
     _cleanup_stale_audio_tmp(tmp_dir)
 
     start_time = time.time()
-    for i, compressed_video in enumerate(videos):
-        outcome = _process_transcribe_item(
-            config,
-            compressed_video,
-            index=i,
-            total=total,
-            transcripts_dir=transcripts_dir,
-            original_cache=original_cache,
-            selected_paths=selected_paths,
-            state=state,
-            tracker=tracker,
-            cancel_event=cancel_event,
-            overwrite=overwrite,
-            tmp_dir=tmp_dir,
-            start_time=start_time,
-        )
-        if outcome == "cancelled":
-            break
-        if outcome == "error":
-            error_count += 1
+    try:
+        for i, compressed_video in enumerate(videos):
+            outcome = _process_transcribe_item(
+                config,
+                compressed_video,
+                index=i,
+                total=total,
+                transcripts_dir=transcripts_dir,
+                original_cache=original_cache,
+                selected_paths=selected_paths,
+                state=state,
+                tracker=tracker,
+                cancel_event=cancel_event,
+                overwrite=overwrite,
+                tmp_dir=tmp_dir,
+                start_time=start_time,
+            )
+            if outcome == "cancelled":
+                break
+            if outcome == "error":
+                error_count += 1
+    except InterruptedError:
+        # Cancellation must surface as a cancelled task, never as a failed
+        # transcript file. The task manager reads the shared cancel event.
+        if cancel_event is None or not cancel_event.is_set():
+            raise
+        print(t("task.transcribe.cancelled"))
 
     if error_count > 0:
         msg = t("task.transcribe.completed_with_errors", {"count": error_count})

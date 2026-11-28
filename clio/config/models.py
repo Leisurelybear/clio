@@ -95,6 +95,9 @@ class AnalyzeConfig:
     window_overlap_sec: int = 20
     media_resolution: str = "medium"
     max_workers: int = 2
+    # IANA timezone (e.g. Asia/Shanghai) or fixed offset (+08:00) used to group
+    # camera creation_time into days. Empty follows the host timezone.
+    timezone: str = ""
     # Inject GoPro GPMF/sidecar summary into analyze context (R-024b).
     # Default true; clips without telemetry remain a silent no-op.
     use_gpmf: bool = True

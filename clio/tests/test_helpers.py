@@ -79,6 +79,13 @@ class TestNextIndex:
         (tmp_path / "0003_bar.mp4").write_bytes(b"")
         assert _next_index(tmp_path, 4) == 4
 
+    def test_numeric_sidecars_do_not_affect_next_index(self, tmp_path: Path):
+        """Sidecars are not numbered videos (R-06)."""
+        (tmp_path / "20240116_clip.vmeta").write_text("{}", encoding="utf-8")
+        (tmp_path / "20240116_clip.vindex").write_text("{}", encoding="utf-8")
+        (tmp_path / "009_clip.mp4").write_bytes(b"")
+        assert _next_index(tmp_path) == 10
+
 
 class TestBuildStem:
     def test_basic(self):

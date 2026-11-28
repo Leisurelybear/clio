@@ -52,6 +52,9 @@ analyze:
   window_overlap_sec: 20        # overlap between windows for boundary dedupe
   media_resolution: medium      # low | medium | high; medium + window_max_min: 5 is recommended for long clips
   max_workers: 2              # parallel clip analysis; lower to 1 if your Gemini quota is tight
+  # Camera creation_time is grouped into days in this timezone (IANA name or
+  # fixed offset such as +08:00). Empty uses the host timezone.
+  timezone: ""
   # Inject GoPro GPMF / sidecar summary into AI analyze context.
   # Default true. Missing GPS/GPMF is always a silent no-op.
   use_gpmf: true

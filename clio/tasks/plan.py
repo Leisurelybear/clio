@@ -56,7 +56,7 @@ from clio.tasks.consistency import load_entity_consistency
 from clio.tasks.cut import _resolve_cut_media
 from clio.transition_review import review_plan_transitions
 from clio.utils import format_index, plan_day_stem, resolve_binary, write_json_atomic, write_text_atomic
-from clio.vmeta import VideoMeta
+from clio.vmeta import VideoMeta, read_archived_indices
 
 _CAPTURE_TIME_KEYS = ("capture_time", "recorded_at", "creation_time", "date_time")
 
@@ -196,6 +196,15 @@ def _capture_time(
 
 def _read_voiceover(config: AppConfig, analysis_path: Path) -> str:
     path = config.scripts_dir / f"{analysis_path.stem}_voiceover.json"
+    if not path.is_file():
+        # A title change can leave the voiceover under the previous analysis
+        # stem. Prefer the numeric-index match so the edited text still links
+        # to the plan (R-08).
+        prefix = analysis_path.stem.split("_", 1)[0]
+        if prefix.isdigit():
+            legacy = sorted(config.scripts_dir.glob(f"{prefix}_*_voiceover.json"))
+            if legacy:
+                path = legacy[0]
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
@@ -363,6 +372,29 @@ def _plan_lineage_fingerprint(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _archived_index_keys(config: AppConfig) -> set[str]:
+    """Index keys whose analysis artifacts belong to a superseded compress."""
+    width = config.naming.index_width
+    keys: set[str] = set()
+    for index in read_archived_indices(config.compressed_dir):
+        keys.update(expand_index_keys(format_index(index, width), index_width=width))
+    return keys
+
+
+def _file_index_keys(path: Path, config: AppConfig, data: dict[str, Any] | None = None) -> set[str]:
+    """Normalized index keys for an analysis artifact."""
+    raw = (data or {}).get("index")
+    if raw is None:
+        prefix = path.stem.split("_", 1)[0]
+        raw = prefix if prefix.isdigit() else None
+    try:
+        index = int(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return set()
+    width = config.naming.index_width
+    return expand_index_keys(format_index(index, width), index_width=width)
+
+
 def discover_day_labels(config: AppConfig) -> list[str]:
     """Return sorted day labels present in usable project analysis artifacts."""
     labels, _ = _discover_day_labels_with_errors(config)
@@ -398,8 +430,11 @@ def _discover_day_labels_with_errors(config: AppConfig) -> tuple[list[str], list
     labels: set[str] = set()
     skipped: list[tuple[str, str]] = []
     selection = _project_selection_stems(config)
+    archived = _archived_index_keys(config)
     for json_file in sorted(config.texts_dir.glob("*.json")):
         if selection is not None and not _matches_selected_artifact(json_file, selection):
+            continue
+        if _file_index_keys(json_file, config) & archived:
             continue
         data, error = _read_json_object(json_file)
         if error is not None:
@@ -445,6 +480,7 @@ def _collect_plan_clips(
     selected = _selection_from_files(files) if files is not None else None
     project_selection = _project_selection_stems(config)
     media_aliases = collect_media_index_aliases(config)
+    archived = _archived_index_keys(config)
     if report and selected is not None:
         print(t("task.plan.filter_selected", {"count": len(selected)}))
 
@@ -468,6 +504,10 @@ def _collect_plan_clips(
             skipped_inputs.append((json_file.name, t("task.plan.json_not_object")))
             continue
         if filter_by_day and _analysis_day_label(data) != day_label:
+            continue
+        # A recompress that moved this source to a new index archives the old
+        # slot in .vmeta; its analysis would otherwise enter the plan twice.
+        if _file_index_keys(json_file, config, data) & archived:
             continue
         raw_idx = data.get("index")
         if raw_idx is None:
@@ -743,8 +783,10 @@ def _finalize_plan(
     state = ProcessingState(config.paths.output_dir)
     for clip in clips:
         source_stem = clip.get("source_stem", "")
-        if source_stem:
-            state.mark(source_stem, "plan", "done")
+        if not source_stem:
+            continue
+        source_path = clip.get("_original_path") or clip.get("_compressed_path")
+        state.mark(Path(str(source_path)) if source_path else source_stem, "plan", "done")
     return plan
 
 

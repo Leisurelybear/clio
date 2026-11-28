@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -124,11 +125,27 @@ def _merge_stats(
 
 _MAX_TOKEN_HISTORY = 500
 
+# The lock belongs to the file, not to a store instance: every task creates its
+# own FileTokenUsageStore, so an instance lock lets concurrent read-modify-write
+# cycles lose each other's counts (R-10).
+_PATH_LOCKS: dict[str, threading.Lock] = {}
+_PATH_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_for_path(path: Path) -> threading.Lock:
+    key = os.path.normcase(str(path.resolve()))
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
 
 class FileTokenUsageStore(TokenUsageStore):
     def __init__(self, output_dir: str):
         self._path = Path(output_dir) / ".token_usage.json"
-        self._lock = threading.Lock()
+        self._lock = _lock_for_path(self._path)
 
     def record(
         self,
@@ -171,8 +188,10 @@ class FileTokenUsageStore(TokenUsageStore):
             write_json_atomic(self._path, raw)
 
     def get_stats(self) -> dict[str, Any]:
+        # Release the file lock before handing the snapshot to the caller.
         with self._lock:
-            return self._read_raw()
+            stats = self._read_raw()
+        return stats
 
     def close(self) -> None:
         pass

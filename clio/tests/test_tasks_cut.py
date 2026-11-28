@@ -667,8 +667,10 @@ class TestResolveVideoPath:
 
         assert len(result) == 1
         assert mock_cut.call_args.args[0] == original
+        from clio.processing_state import file_state_key
+
         state = json.loads((cfg.paths.output_dir / ".processing.json").read_text(encoding="utf-8"))
-        assert state["files"]["holiday_part01"]["cut"] == "done"
+        assert state["files"][file_state_key(original)]["cut"] == "done"
 
 
 class TestResolveVideoPathLegacyAliases:
@@ -944,8 +946,11 @@ class TestRunCutAll:
 
         run_cut_all(cfg, "day1", source="compressed")
 
+        from clio.processing_state import file_state_key
+
         state = json.loads((cfg.paths.output_dir / ".processing.json").read_text(encoding="utf-8"))
-        assert state["files"]["src"]["cut"] == "skipped"
+        legacy_segment = cfg.compressed_dir / f"001_src_{alias}2.mp4"
+        assert state["files"][file_state_key(legacy_segment)]["cut"] == "skipped"
 
     @patch("clio.tasks.cut.cut_one")
     @patch("clio.tasks.cut.resolve_binary")

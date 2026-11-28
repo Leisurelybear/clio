@@ -15,6 +15,21 @@ VINDEX_EXT = ".vindex"
 VMETA_VERSION = 1
 
 
+def _read_index_list(value: object) -> list[int]:
+    """Coerce a persisted index list without accepting booleans or junk."""
+    if not isinstance(value, list):
+        return []
+    result: list[int] = []
+    for item in value:
+        if isinstance(item, bool):
+            continue
+        if isinstance(item, int):
+            result.append(item)
+        elif isinstance(item, str) and item.strip().isdigit():
+            result.append(int(item.strip()))
+    return result
+
+
 @dataclass
 class SplitInfo:
     original_stem: str
@@ -42,6 +57,9 @@ class VideoMeta:
     compress_settings: dict = field(default_factory=dict)
     verify: str = ""
     version: int = VMETA_VERSION
+    # Numeric slots that used to hold this source before a recompress moved it
+    # to a new index. Their analysis artifacts are archived, never re-planned.
+    archived_indices: list[int] = field(default_factory=list)
 
     @staticmethod
     def build(
@@ -98,6 +116,7 @@ class VideoMeta:
                 compress_settings=raw.get("compress_settings", {}),
                 verify=raw.get("verify", ""),
                 version=raw.get("version", VMETA_VERSION),
+                archived_indices=_read_index_list(data.get("archived_indices")),
             )
         except (AttributeError, KeyError, OSError, TypeError, ValueError):
             return None
@@ -253,6 +272,7 @@ def _meta_to_dict(meta: VideoMeta) -> dict:
             "is_original": meta.is_original,
             "is_split_segment": meta.is_split_segment,
             "split_info": asdict(meta.split_info) if meta.split_info else None,
+            "archived_indices": list(meta.archived_indices),
         },
         "source_modifyTime": meta.source_modifyTime,
         "source_size": meta.source_size,
@@ -263,3 +283,22 @@ def _meta_to_dict(meta: VideoMeta) -> dict:
         "compress_settings": meta.compress_settings,
         "verify": meta.verify,
     }
+
+
+def read_archived_indices(compressed_dir: Path) -> set[int]:
+    """Collect every numeric slot archived by a same-source recompress (R-04)."""
+    archived: set[int] = set()
+    if not compressed_dir.is_dir():
+        return archived
+    for meta_path in sorted(compressed_dir.glob(f"*{VMETA_EXT}")):
+        try:
+            raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError, UnicodeError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        data = raw.get("data", raw)
+        if not isinstance(data, dict):
+            continue
+        archived.update(_read_index_list(data.get("archived_indices")))
+    return archived

@@ -12,9 +12,10 @@ import time
 from collections.abc import Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
-from datetime import datetime, tzinfo
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, TypedDict
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from clio._constants import VIDEO_EXTS
 from clio.ai.token_usage import FileTokenUsageStore
@@ -110,7 +111,27 @@ def _creation_time_local_date_key(value: str, tz: tzinfo | None = None) -> str:
     return parsed.date().isoformat() if parsed is not None else ""
 
 
-def _original_capture_date(original: Path, ffprobe: str) -> str:
+def _configured_timezone(config: AppConfig) -> tzinfo | None:
+    """Resolve analyze.timezone (IANA name or fixed offset) to a tzinfo."""
+    name = str(getattr(getattr(config, "analyze", None), "timezone", "") or "").strip()
+    if not name:
+        return None
+    if name.upper() in {"UTC", "Z", "GMT"}:
+        return UTC
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        pass
+    match = re.fullmatch(r"([+-])(\d{2}):?(\d{2})", name)
+    if match:
+        sign = 1 if match.group(1) == "+" else -1
+        offset = timedelta(hours=int(match.group(2)), minutes=int(match.group(3)))
+        if offset < timedelta(hours=24):
+            return timezone(sign * offset)
+    return None
+
+
+def _original_capture_date(original: Path, ffprobe: str, tz: tzinfo | None = None) -> str:
     if ffprobe and original.is_file():
         try:
             result = run_probe(
@@ -131,7 +152,7 @@ def _original_capture_date(original: Path, ffprobe: str) -> str:
             if isinstance(format_tags, dict):
                 for key, value in format_tags.items():
                     if key.lower() == "creation_time":
-                        date_key = _creation_time_local_date_key(str(value))
+                        date_key = _creation_time_local_date_key(str(value), tz)
                         if date_key:
                             return date_key
             for stream in probe_data.get("streams") or []:
@@ -139,7 +160,7 @@ def _original_capture_date(original: Path, ffprobe: str) -> str:
                 if isinstance(tags, dict):
                     for key, value in tags.items():
                         if key.lower() == "creation_time":
-                            date_key = _creation_time_local_date_key(str(value))
+                            date_key = _creation_time_local_date_key(str(value), tz)
                             if date_key:
                                 return date_key
         except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, TypeError, json.JSONDecodeError):
@@ -155,7 +176,8 @@ def _build_day_labels(config: AppConfig, items: list[tuple[Path, Path, str]]) ->
         ffprobe = resolve_binary(config.paths.ffprobe, "ffprobe")
     except OSError:
         ffprobe = ""
-    dates = {str(original.resolve()): _original_capture_date(original, ffprobe) for _, original, _ in items}
+    tz = _configured_timezone(config)
+    dates = {str(original.resolve()): _original_capture_date(original, ffprobe, tz) for _, original, _ in items}
     known_dates = sorted({date for date in dates.values() if date})
     labels = {date: f"day{index}" for index, date in enumerate(known_dates, start=1)}
     return {path: labels.get(date, "day1") for path, date in dates.items()}
@@ -990,7 +1012,7 @@ def _build_cached_record(
     if tracker:
         tracker.next(message=t("task.analyze.skip_message", {"name": compressed.name}))
         tracker.log(t("task.analyze.skip_log_analyzed", {"name": compressed.name}))
-    state.mark(original.stem, "analyze", "skipped")
+    state.mark(original, "analyze", "skipped")
     print(t("task.analyze.skip_exists", {"name": compressed.name, "json": json_path.name}))
     identity = (
         resolve_identity(compressed, idx_str, project_dir=config.project_dir)
@@ -1019,7 +1041,7 @@ def _skip_no_duration(
     if tracker:
         tracker.next(message=t("task.analyze.skip_message_no_duration", {"name": compressed.name}))
         tracker.log(t("task.analyze.skip_log_no_duration", {"name": compressed.name}))
-    state.mark(original.stem, "analyze", "skipped")
+    state.mark(original, "analyze", "skipped")
 
 
 def _skip_too_long(
@@ -1044,7 +1066,7 @@ def _skip_too_long(
                 {"name": compressed.name, "duration": format_duration(duration_sec)},
             )
         )
-    state.mark(original.stem, "analyze", "skipped")
+    state.mark(original, "analyze", "skipped")
 
 
 def _handle_cancelled(
@@ -1056,7 +1078,7 @@ def _handle_cancelled(
     notify_tracker: bool,
 ) -> None:
     print(t("task.analyze.cancel_item", {"name": compressed.name}))
-    state.mark(original.stem, "analyze", "cancelled")
+    state.mark(original, "analyze", "cancelled")
     if notify_tracker and tracker:
         tracker.next(message=t("task.analyze.cancel_message", {"name": compressed.name}))
         tracker.log(t("task.analyze.cancel_log", {"name": compressed.name}))
@@ -1077,7 +1099,7 @@ def _handle_analysis_error(
             {"name": compressed.name, "detail": error, "elapsed": format_duration(elapsed_total)},
         )
     )
-    state.mark(original.stem, "analyze", "error")
+    state.mark(original, "analyze", "error")
     failure_counter.increment(f"{original.name}: {error}")
     if tracker:
         tracker.next(message=t("task.analyze.fail_message", {"name": compressed.name}))
@@ -1172,8 +1194,10 @@ def _finalize_analysis_artifacts(
     analysis["index"] = idx_val
     analysis["source_file"] = original.name
     analysis["compressed_file"] = compressed.name  # stable lookup key for videos.py
-    if not str(analysis.get("day_label") or "").strip():
-        analysis["day_label"] = day_label
+    # Day numbering is relative to the current project set: adding an earlier
+    # day shifts every label, so refresh it on every run instead of only
+    # filling a missing value (R-05).
+    analysis["day_label"] = day_label
     identity = resolve_identity(compressed, idx_str, project_dir=config.project_dir)
     add_schema_version(analysis)
     analysis["_lineage"] = current_lineage
@@ -1197,6 +1221,31 @@ def _finalize_analysis_artifacts(
     if cover_path is not None:
         analysis["cover_file"] = str(cover_path.relative_to(config.paths.output_dir))
     return identity, stem, final_text, json_path
+
+
+def _rename_stale_voiceovers(stale_candidates: Sequence[Path], json_path: Path, config: AppConfig) -> None:
+    """Carry voiceovers to the new analysis stem when a title/index changes.
+
+    Voiceover artifacts are keyed by the analysis filename, so a changed AI
+    title used to orphan a user-edited script (R-08). Back up and rename them
+    before the stale analysis artifacts are pruned.
+    """
+    scripts_dir = getattr(config, "scripts_dir", None)
+    if not isinstance(scripts_dir, Path):
+        return
+    new_stem = json_path.stem
+    for stale in stale_candidates:
+        old_stem = stale.stem
+        if old_stem == new_stem:
+            continue
+        for suffix in (".json", ".md"):
+            old = scripts_dir / f"{old_stem}_voiceover{suffix}"
+            new = scripts_dir / f"{new_stem}_voiceover{suffix}"
+            if not old.is_file() or new.exists():
+                continue
+            backup_artifacts([old])
+            with contextlib.suppress(OSError):
+                old.replace(new)
 
 
 def _remove_stale_artifacts(stale_candidates: list[Path], json_path: Path) -> None:
@@ -1255,9 +1304,10 @@ def _process_video_item(
         analysis = cache.accepted_data
         if json_path is None or analysis is None:
             raise RuntimeError("analysis cache status accepted without a candidate")
-        if not str(analysis.get("day_label") or "").strip():
-            analysis["day_label"] = day_label
-            write_json_atomic(json_path, analysis)
+        # Keep cached analysis in sync with the project-wide day numbering,
+        # including when a previously missing earlier day is added (R-05).
+        analysis["day_label"] = day_label
+        write_json_atomic(json_path, analysis)
     elif existing:
         _log_stale_candidates(existing, cache)
     if json_path:
@@ -1380,12 +1430,13 @@ def _process_video_item(
         backup=True,
     )
 
+    _rename_stale_voiceovers(stale_candidates, json_path, config)
     _write_text_file(final_text, analysis, original, compressed)
     write_json_atomic(json_path, analysis)
     cleanup_window_cache_dir(window_cache_dir(config.paths.output_dir, compressed.stem))
     _remove_stale_artifacts(stale_candidates, json_path)
 
-    state.mark(original.stem, "analyze", "done")
+    state.mark(original, "analyze", "done")
     if tracker:
         tracker.next(message=t("task.analyze.done_message", {"name": compressed.name}))
         tracker.log(t("task.analyze.done_log", {"name": original.stem}))

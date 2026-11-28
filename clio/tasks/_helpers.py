@@ -13,10 +13,12 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, tzinfo
 from pathlib import Path
+from typing import Any
 
+from clio._constants import VIDEO_EXTENSIONS
 from clio.config import AppConfig
 from clio.i18n import t
-from clio.identity import SEGMENT_SUFFIX_RE, MediaIdentity
+from clio.identity import SEGMENT_SUFFIX_RE, MediaIdentity, load_identity
 from clio.log import format_duration
 from clio.utils import (
     format_index,
@@ -449,19 +451,37 @@ def _build_stem(index: int, title: str, config: AppConfig) -> str:
     return f"{idx}_{sanitize_name(title)}"
 
 
+def _analysis_source_path(data: dict[str, Any], fallback: Path) -> Path:
+    """Resolve the source file behind an analysis artifact by canonical identity."""
+    identity = load_identity(data)
+    if identity is not None and identity.original_path:
+        return Path(identity.original_path)
+    raw = data.get("source_file") or data.get("compressed_file")
+    return Path(str(raw)) if raw else fallback
+
+
 def _next_index(scan_dir: Path, index_width: int = 3) -> int:
-    """Scan scan_dir for {index}_* prefixed files and return next available index."""
+    """Return the next index from real video files in ``scan_dir``.
+
+    Sidecars (``.vmeta``/``.vindex``) and other non-video files are never
+    numbered artifacts: a legacy sidecar named ``20240116_*.vmeta`` must not
+    push the next compressed index to 20240117.
+    """
     if not scan_dir.is_dir():
         return 1
     max_idx = 0
     for p in sorted(scan_dir.iterdir()):
+        if not p.is_file() or p.suffix.lower() not in VIDEO_EXTENSIONS:
+            continue
         stem = p.stem
-        if "_" in stem:
-            prefix = stem.split("_", 1)[0]
-            if prefix.isdigit():
-                idx = int(prefix)
-                if idx > max_idx:
-                    max_idx = idx
+        if "_" not in stem:
+            continue
+        prefix = stem.split("_", 1)[0]
+        if not prefix.isdigit():
+            continue
+        idx = int(prefix)
+        if idx > max_idx:
+            max_idx = idx
     return max_idx + 1
 
 
