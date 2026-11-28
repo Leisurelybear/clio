@@ -17,6 +17,7 @@ from clio.analyze import (
     _build_plan_transcript_info,
     _call_ai,
     _merge_refinement_result,
+    _plan_validation_issues,
     _prompt_version,
     _select_transcript_segments,
     _system_context,
@@ -492,6 +493,22 @@ def test_analyze_video_forwards_video_metadata(monkeypatch):
     assert kwargs["media_resolution"] == "low"
 
 
+def test_analyze_video_retries_window_time_violations(monkeypatch):
+    from clio.analyze import analyze_video
+
+    cfg = _fake_config()
+    provider = MagicMock(provider_id="mock")
+    bad = AIResponse(json.dumps({"title": "x", "summary": "y", "timeline": [{"start": "00:10", "end": "01:05"}]}))
+    good = AIResponse(json.dumps({"title": "x", "summary": "y", "timeline": [{"start": "00:10", "end": "00:20"}]}))
+    provider.analyze_video.side_effect = [bad, good]
+    monkeypatch.setattr("clio.analyze.get_video_provider", lambda *a: (provider, "model"))
+
+    result = analyze_video("clip.mp4", cfg, video_start_sec=100.0, video_end_sec=160.0)
+
+    assert provider.analyze_video.call_count == 2
+    assert result["timeline"][0]["end"] == "00:20"
+
+
 def test_analyze_video_includes_scene_boundaries_and_aligns_timeline(monkeypatch):
     from clio.analyze import analyze_video
 
@@ -924,6 +941,85 @@ def test_merge_refinement_accepts_complete_timeline_replacement():
     merged = _merge_refinement_result(original, {"timeline": replacement})
 
     assert merged["timeline"] == replacement
+
+
+def test_plan_validation_flags_overlong_plan_and_segment():
+    clips = [{"index": "001", "timeline": [{"start": 0, "end": 300}]}]
+    result = {"sequence": [{"index": "001", "use_timeline": "00:00-05:00"}]}
+
+    issues = _plan_validation_issues(result, clips, 180.0)
+
+    assert any("偏差" in issue for issue in issues)
+    assert any("超过单段上限" in issue for issue in issues)
+
+
+def test_plan_validation_flags_short_narrative_segment():
+    clips = [{"index": "001", "timeline": [{"start": 0, "end": 120}]}]
+    result = {
+        "sequence": [
+            {"index": "001", "use_timeline": "00:00-00:30"},
+            {"index": "001", "use_timeline": "00:30-00:35"},
+        ]
+    }
+
+    issues = _plan_validation_issues(result, clips, 180.0)
+
+    assert any("片段不应短于" in issue for issue in issues)
+
+
+def test_plan_validation_flags_duplicate_scene_from_consistency_report():
+    clips = [
+        {"index": "001", "timeline": [{"start": 0, "end": 60}]},
+        {"index": "002", "timeline": [{"start": 0, "end": 60}]},
+    ]
+    result = {
+        "sequence": [
+            {"index": "001", "use_timeline": "00:00-00:20"},
+            {"index": "002", "use_timeline": "00:00-00:20"},
+        ]
+    }
+    consistency = {
+        "duplicate_scenes": [
+            {
+                "canonical_name": "同一座桥",
+                "clips": [
+                    {"index": "001", "start": "00:00", "end": "00:20"},
+                    {"index": "002", "start": "00:00", "end": "00:20"},
+                ],
+            }
+        ]
+    }
+
+    issues = _plan_validation_issues(result, clips, 40.0, entity_consistency=consistency)
+
+    assert any("重复选用" in issue and "同一座桥" in issue for issue in issues)
+
+
+def test_validate_plan_ranges_caps_with_high_scored_middle_beats():
+    clips = [{"index": "001", "timeline": [{"start": 0, "end": 60}]}]
+    result = {
+        "sequence": [
+            {"index": "001", "use_timeline": "00:00-00:10", "score": 1},
+            {"index": "001", "use_timeline": "00:10-00:20", "score": 1},
+            {"index": "001", "use_timeline": "00:20-00:30", "score": 5},
+            {"index": "001", "use_timeline": "00:30-00:40", "score": 2},
+            {"index": "001", "use_timeline": "00:40-00:50", "score": 3},
+        ]
+    }
+
+    validated = _validate_plan_ranges(
+        result,
+        clips,
+        max_clips=1,
+        target_duration_sec=180,
+        max_segments=3,
+    )
+
+    assert [segment["use_timeline"] for segment in validated["sequence"]] == [
+        "00:00-00:10",
+        "00:20-00:30",
+        "00:40-00:50",
+    ]
 
 
 def test_validate_plan_ranges_caps_distinct_sources_and_recomputes_duration():

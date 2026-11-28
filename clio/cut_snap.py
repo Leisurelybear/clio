@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import bisect
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from clio.cut import _to_seconds, parse_time_range
 
-SNAP_MAX_DISTANCE_SEC = 1.5
+SNAP_MAX_DISTANCE_SEC = 1.0
 MIN_SNAP_DURATION_SEC = 0.5
+# Used when the exact source frame rate is unknown: staying one frame before
+# the cut is safer than risking a single frame of the following shot.
+SNAP_FRAME_DURATION_SEC = 1.0 / 30.0
+_SNAP_EPSILON = 1e-3
+_OVERLAP_TOLERANCE_SEC = 0.05
 
 
 @dataclass(frozen=True)
@@ -19,6 +26,7 @@ class SnapBoundaries:
 
     shots: tuple[float, ...] = ()
     sentence_ends: tuple[float, ...] = ()
+    speech: tuple[tuple[float, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -27,6 +35,7 @@ class SnappedRange:
     end: float
     start_snapped: bool = False
     end_snapped: bool = False
+    end_snapped_to_shot: bool = False
 
 
 def _finite_seconds(value: Any) -> float | None:
@@ -51,6 +60,7 @@ def _nearest_boundary(
         distance = abs(candidate - value)
         if distance > max_distance_sec:
             continue
+        # Distance is primary; sentence ends only win an exact tie.
         key = (distance, 0 if candidate in preferred else 1, candidate)
         if best is None or key < best:
             best = key
@@ -61,6 +71,39 @@ def _unique_non_negative(values: Iterable[float]) -> frozenset[float]:
     return frozenset(value for value in values if math.isfinite(value) and value >= 0)
 
 
+def _shot_index(value: float, shots: tuple[float, ...]) -> int:
+    """Return the shot interval containing ``value``; exact cuts count as the previous shot."""
+    return bisect.bisect_right(shots, value) - 1
+
+
+def _inside_speech(value: float, speech: Iterable[tuple[float, float]]) -> bool:
+    """Speech endpoints themselves are safe cuts; only the interior is not."""
+    return any(start + _SNAP_EPSILON < value < end - _SNAP_EPSILON for start, end in speech)
+
+
+def _eligible_candidates(
+    candidates: Iterable[float],
+    *,
+    reference: float,
+    shots: tuple[float, ...],
+    speech_ranges: tuple[tuple[float, float], ...],
+    max_distance_sec: float,
+) -> tuple[float, ...]:
+    """Keep only nearby cuts that stay in the same shot and avoid speech."""
+    if not shots:
+        return ()
+    reference_shot = _shot_index(reference, shots)
+    return tuple(
+        sorted(
+            candidate
+            for candidate in candidates
+            if abs(candidate - reference) <= max_distance_sec
+            and not _inside_speech(candidate, speech_ranges)
+            and _shot_index(candidate, shots) == reference_shot
+        )
+    )
+
+
 def snap_range(
     start: float,
     end: float,
@@ -68,23 +111,54 @@ def snap_range(
     *,
     max_distance_sec: float = SNAP_MAX_DISTANCE_SEC,
     min_duration_sec: float = MIN_SNAP_DURATION_SEC,
+    speech_plans: Iterable[tuple[float, float]] = (),
 ) -> SnappedRange:
-    """Move range endpoints to nearby boundaries without creating a short clip."""
-    shots = _unique_non_negative(boundaries.shots)
-    sentence_ends = _unique_non_negative(boundaries.sentence_ends)
-    start_candidates = shots | sentence_ends
-    end_candidates = shots | sentence_ends
+    """Move range endpoints to nearby boundaries without changing selected shots."""
+    shots = tuple(sorted(_unique_non_negative(boundaries.shots)))
+    sentence_ends_set = _unique_non_negative(boundaries.sentence_ends)
+    sentence_ends = tuple(sorted(sentence_ends_set))
+    speech_ranges = tuple(
+        (speech_start, speech_end)
+        for speech_start, speech_end in (*boundaries.speech, *speech_plans)
+        if math.isfinite(speech_start) and math.isfinite(speech_end) and 0 <= speech_start < speech_end
+    )
+
+    start_candidates = _eligible_candidates(
+        (*shots, *sentence_ends),
+        reference=start,
+        shots=shots,
+        speech_ranges=speech_ranges,
+        max_distance_sec=max_distance_sec,
+    )
+    # Endpoints prefer a completed sentence. Shot boundaries are a fallback
+    # only when no sentence end is close enough.
+    end_candidates = _eligible_candidates(
+        sentence_ends,
+        reference=end,
+        shots=shots,
+        speech_ranges=speech_ranges,
+        max_distance_sec=max_distance_sec,
+    )
+    if not end_candidates:
+        end_candidates = _eligible_candidates(
+            shots,
+            reference=end,
+            shots=shots,
+            speech_ranges=speech_ranges,
+            max_distance_sec=max_distance_sec,
+        )
+
     snapped_start = _nearest_boundary(
         start,
         start_candidates,
         max_distance_sec=max_distance_sec,
-        preferred=shots,
+        preferred=sentence_ends_set,
     )
     snapped_end = _nearest_boundary(
         end,
         end_candidates,
         max_distance_sec=max_distance_sec,
-        preferred=sentence_ends,
+        preferred=sentence_ends_set,
     )
     result_start = start if snapped_start is None else snapped_start
     result_end = end if snapped_end is None else snapped_end
@@ -95,6 +169,7 @@ def snap_range(
         end=result_end,
         start_snapped=abs(result_start - start) > 1e-9,
         end_snapped=abs(result_end - end) > 1e-9,
+        end_snapped_to_shot=snapped_end is not None and snapped_end in shots,
     )
 
 
@@ -133,16 +208,20 @@ def _timeline_boundaries(clip: dict[str, Any]) -> frozenset[float]:
     return _unique_non_negative(boundaries)
 
 
+def _transcript_offset(clip: dict[str, Any]) -> float:
+    try:
+        return float(clip.get("segment_offset_sec", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _sentence_ends(clip: dict[str, Any], transcript: dict[str, Any] | None) -> frozenset[float]:
     if not isinstance(transcript, dict):
         return frozenset()
     raw_segments = transcript.get("segments")
     if not isinstance(raw_segments, list):
         return frozenset()
-    try:
-        offset = float(clip.get("segment_offset_sec", 0.0) or 0.0)
-    except (TypeError, ValueError):
-        offset = 0.0
+    offset = _transcript_offset(clip)
     endings: list[float] = []
     for segment in raw_segments:
         if not isinstance(segment, dict) or not str(segment.get("text") or "").strip():
@@ -153,11 +232,30 @@ def _sentence_ends(clip: dict[str, Any], transcript: dict[str, Any] | None) -> f
     return _unique_non_negative(endings)
 
 
+def _speech_ranges(clip: dict[str, Any], transcript: dict[str, Any] | None) -> tuple[tuple[float, float], ...]:
+    """Transcript segments with speech; cut points inside them split words."""
+    if not isinstance(transcript, dict):
+        return ()
+    raw_segments = transcript.get("segments")
+    if not isinstance(raw_segments, list):
+        return ()
+    offset = _transcript_offset(clip)
+    ranges: list[tuple[float, float]] = []
+    for segment in raw_segments:
+        if not isinstance(segment, dict) or not str(segment.get("text") or "").strip():
+            continue
+        start = _finite_seconds(segment.get("start"))
+        end = _finite_seconds(segment.get("end"))
+        if start is not None and end is not None and end - offset > start - offset >= 0:
+            ranges.append((start - offset, end - offset))
+    return tuple(sorted(ranges))
+
+
 def build_boundaries(
     clips: Iterable[dict[str, Any]],
     transcripts_map: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, SnapBoundaries]:
-    """Build local shot/sentence boundaries keyed by plan source index."""
+    """Build local shot/sentence/speech boundaries keyed by plan source index."""
     transcripts = transcripts_map or {}
     result: dict[str, SnapBoundaries] = {}
     for clip in clips:
@@ -171,25 +269,56 @@ def build_boundaries(
         result[key] = SnapBoundaries(
             shots=tuple(sorted(_timeline_boundaries(clip))),
             sentence_ends=tuple(sorted(_sentence_ends(clip, transcript))),
+            speech=_speech_ranges(clip, transcript),
         )
     return result
+
+
+def _ranges_overlap(left: tuple[float, float], right: tuple[float, float]) -> bool:
+    return max(left[0], right[0]) < min(left[1], right[1]) - _OVERLAP_TOLERANCE_SEC
+
+
+def _refine_shot_boundary(video_path: str | Path, value: float, ffmpeg: str) -> float | None:
+    """Re-detect a shot cut at full frame rate; degrade to no refinement."""
+    from clio.scene import refine_boundary
+
+    try:
+        return refine_boundary(video_path, value, ffmpeg=ffmpeg)
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def snap_plan_ranges(
     plan: dict[str, Any],
     clips: Iterable[dict[str, Any]],
     transcripts_map: dict[str, dict[str, Any]] | None = None,
+    *,
+    video_paths: Mapping[str, str | Path] | None = None,
+    ffmpeg: str = "",
+    frame_duration_sec: float = SNAP_FRAME_DURATION_SEC,
 ) -> int:
     """Snap ``use_timeline`` ranges in a generated plan and return changed segments."""
     sequence = plan.get("sequence")
     if not isinstance(sequence, list):
         return 0
     boundaries = build_boundaries(clips, transcripts_map)
-    changed = 0
-    for segment in sequence:
+    original_ranges: dict[str, dict[int, tuple[float, float]]] = {}
+    for position, segment in enumerate(sequence):
         if not isinstance(segment, dict):
             continue
-        boundaries_for_clip = boundaries.get(_normalize_index(segment.get("index")))
+        key = _normalize_index(segment.get("index"))
+        try:
+            start, end = parse_time_range(str(segment.get("use_timeline") or ""))
+        except ValueError:
+            continue
+        original_ranges.setdefault(key, {})[position] = (start, end)
+
+    changed = 0
+    for position, segment in enumerate(sequence):
+        if not isinstance(segment, dict):
+            continue
+        key = _normalize_index(segment.get("index"))
+        boundaries_for_clip = boundaries.get(key)
         timeline = str(segment.get("use_timeline") or "").strip()
         if boundaries_for_clip is None or not timeline:
             continue
@@ -198,8 +327,31 @@ def snap_plan_ranges(
         except ValueError:
             continue
         snapped = snap_range(start, end, boundaries_for_clip)
+        if snapped.end_snapped_to_shot and snapped.end_snapped and video_paths:
+            video_path = video_paths.get(key)
+            if video_path is not None:
+                precise = _refine_shot_boundary(video_path, snapped.end, ffmpeg)
+                if precise is not None and not _inside_speech(precise, boundaries_for_clip.speech):
+                    refined_end = precise - max(0.0, frame_duration_sec)
+                    if snapped.start + MIN_SNAP_DURATION_SEC <= refined_end <= snapped.end + SNAP_MAX_DISTANCE_SEC:
+                        snapped = SnappedRange(
+                            start=snapped.start,
+                            end=refined_end,
+                            start_snapped=snapped.start_snapped,
+                            end_snapped=True,
+                            end_snapped_to_shot=True,
+                        )
         if not (snapped.start_snapped or snapped.end_snapped):
             continue
+        current = (snapped.start, snapped.end)
+        # A snap must never turn two cuts from the same source into an overlap.
+        if any(
+            _ranges_overlap(current, other)
+            for other_position, other in original_ranges.get(key, {}).items()
+            if other_position != position
+        ):
+            continue
         segment["use_timeline"] = f"{_format_time(snapped.start)}-{_format_time(snapped.end)}"
+        original_ranges.setdefault(key, {})[position] = current
         changed += 1
     return changed

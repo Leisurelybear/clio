@@ -12,6 +12,7 @@ import pytest
 from clio.analyze_windows import (
     AnalyzeWindow,
     TimelineGap,
+    analysis_window_time_issues,
     build_analyze_windows,
     cleanup_analyze_windows_dir,
     measure_timeline_coverage,
@@ -190,6 +191,36 @@ class TestSliceTranscriptContext:
 
 
 class TestShiftAndMerge:
+    def test_window_time_issues_reject_out_of_range_and_reversed(self):
+        analysis = {
+            "timeline": [
+                {"start": "00:00", "end": "00:30"},
+                {"start": "00:40", "end": "00:20"},
+                {"start": "00:55", "end": "01:05"},
+            ]
+        }
+
+        issues = analysis_window_time_issues(analysis, 60.0)
+
+        assert any("start 40.00s > end 20.00s" in issue for issue in issues)
+        assert any("outside window" in issue for issue in issues)
+        assert not any("30.00s" in issue for issue in issues)
+
+    def test_shift_validates_window_before_applying_offset(self):
+        analysis = {"timeline": [{"start": "00:10", "end": "00:70"}]}
+
+        with pytest.raises(ValueError, match="outside window"):
+            shift_analysis_times(analysis, 100, window_duration_sec=60.0)
+
+    def test_shift_window_local_times_are_offset_once(self):
+        analysis = {"timeline": [{"start": "00:10", "end": "00:30"}]}
+
+        shifted = shift_analysis_times(analysis, 100, window_duration_sec=60.0)
+
+        assert shifted["timeline"][0]["start"] == "01:50"
+        assert shifted["timeline"][0]["end"] == "02:10"
+        assert analysis["timeline"][0]["start"] == "00:10"
+
     def test_shift_timeline_numeric(self):
         raw: dict[str, Any] = {"title": "t", "summary": "s", "timeline": [{"start": 10, "end": 20, "text": "a"}]}
         out = shift_analysis_times(raw, 100)

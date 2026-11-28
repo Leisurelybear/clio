@@ -696,8 +696,9 @@ def test_planner_snaps_plan_ranges_to_analysis_timeline(cfg: AppConfig):
         result = run_plan_vlog(cfg, day_label="day1", overwrite=True)
 
     assert result is not None
-    assert result["sequence"][0]["use_timeline"] == "00:05-00:15"
-    assert result["total_estimated_sec"] == 10
+    # A snap may not move the start into the following shot.
+    assert result["sequence"][0]["use_timeline"] == "00:04-00:15"
+    assert result["total_estimated_sec"] == 11
 
 
 def test_plan_clips_exclude_analysis_without_compressed_media(cfg: AppConfig) -> None:
