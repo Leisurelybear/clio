@@ -225,6 +225,8 @@
   "asr.aliyun.task_cancelled": "云端 ASR 任务已取消",
   "asr.aliyun.transcribe_failed": "阿里云 ASR 转录失败: {message}",
   "asr.aliyun.unknown_error": "未知错误",
+  "asr.response.invalid": "{service} 返回了无效的响应结构（缺少 {field}）",
+  "asr.response.missing_field": "{service} 响应缺少字段: {field}",
   "asr.api_key_missing": "DASHSCOPE_API_KEY 未设置，请在 .env 中配置",
   "asr.factory.engine_not_configured": "ASR engine 未配置，请在 whisper.engine 中指定",
   "asr.factory.none": "无",

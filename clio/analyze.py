@@ -6,6 +6,7 @@ import json
 import math
 import threading
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -29,6 +30,7 @@ from clio.config.models import resolve_model_prices
 from clio.cut import _to_seconds, parse_time_range
 from clio.i18n import t
 from clio.log import format_size, timed
+from clio.plan_context import PlanContext
 from clio.plan_input import (
     build_plan_shortlist_cards,
     plan_candidate_limit,
@@ -1960,6 +1962,98 @@ def _parse_plan_review(text_value: str, fallback: dict) -> dict:
     return candidate
 
 
+@dataclass
+class _PlanStageState:
+    """Values produced by the outline/shots stages and reused by review."""
+
+    selected_clips: list[dict]
+    selected_validation_clips: list[dict]
+    review_template: str
+    clips_json: str
+    max_clips: int
+    max_segments: int
+    target_duration_sec: float
+    min_segment_sec: float
+    context_suffix: str
+    call_review: Callable[[str, dict], dict]
+    try_pacing_repair: Callable[[dict, list[str]], dict | None]
+
+
+def _review_plan_stage(
+    ctx: PlanContext,
+    state: _PlanStageState,
+    draft: dict,
+    draft_issues: list[str],
+    raw_sequence_count: int,
+) -> dict:
+    """Review the drafted plan, retry validation, then repair pacing (O-13)."""
+    review_issues = [*draft_issues, *_plan_pacing_issues(draft, state.target_duration_sec)]
+
+    def _review_prompt(plan: dict, issues: list[str]) -> str:
+        return _make_plan_review_prompt(
+            plan,
+            issues,
+            review_template=state.review_template,
+            clips_json=state.clips_json,
+            max_clips=state.max_clips,
+            max_segments=state.max_segments,
+            target_duration_sec=state.target_duration_sec,
+            min_segment_sec=state.min_segment_sec,
+            day_label=ctx.day_label,
+            context_suffix=state.context_suffix,
+            config=ctx.config,
+            context_override=ctx.context_override,
+        )
+
+    reviewed = state.call_review(_review_prompt(draft, review_issues), draft)
+    valid_plan: dict | None = None
+    for attempt in range(2):
+        result, issues = _validate_plan_candidate(
+            reviewed,
+            selected_clips=state.selected_clips,
+            day_label=ctx.day_label,
+            selected_validation_clips=state.selected_validation_clips,
+            target_duration_sec=state.target_duration_sec,
+            min_segment_sec=state.min_segment_sec,
+            max_clips=state.max_clips,
+            max_segments=state.max_segments,
+            entity_consistency=ctx.entity_consistency,
+        )
+        if not issues:
+            valid_plan = result
+            break
+        if attempt == 1:
+            if not draft_issues:
+                print(t("analyze.plan_review_fallback"))
+                valid_plan = draft
+                break
+            if not result.get("sequence"):
+                raise RuntimeError(t("analyze.plan_no_usable_clips", {"count": raw_sequence_count}))
+            raise RuntimeError(t("analyze.plan_validation_failed", {"errors": "；".join(issues)}))
+
+        print(t("analyze.plan_validation_retry", {"errors": "；".join(issues)}))
+        reviewed = state.call_review(_review_prompt(result, issues), result)
+
+    if valid_plan is None:
+        raise AssertionError("plan review loop exited unexpectedly")
+    pacing_issues = _plan_pacing_issues(valid_plan, state.target_duration_sec)
+    if pacing_issues:
+        print(t("analyze.plan_pacing_repair", {"errors": "；".join(pacing_issues)}))
+        repaired_plan = state.try_pacing_repair(valid_plan, pacing_issues)
+        if repaired_plan is not None and is_pacing_improvement(valid_plan, repaired_plan, state.target_duration_sec):
+            valid_plan = repaired_plan
+            remaining = _plan_pacing_issues(valid_plan, state.target_duration_sec)
+            if remaining:
+                print(t("analyze.plan_pacing_still_short", {"errors": "；".join(remaining)}))
+            else:
+                print(t("analyze.plan_pacing_repaired", {"total": f"{total_seconds(valid_plan['sequence']):.1f}"}))
+        elif repaired_plan is None:
+            print(t("analyze.plan_pacing_repair_failed"))
+        else:
+            print(t("analyze.plan_pacing_repair_no_improvement"))
+    return valid_plan
+
+
 def plan_daily_vlog(
     clips: list[dict],
     config: AppConfig,
@@ -1973,7 +2067,36 @@ def plan_daily_vlog(
     entity_consistency: dict | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict:
-    validation_clips = full_clips if full_clips is not None else clips
+    """Public entry point; parameters are carried inside a PlanContext."""
+    ctx = PlanContext(
+        clips=clips,
+        config=config,
+        day_label=day_label,
+        cancel_event=cancel_event,
+        context_override=context_override,
+        task_prompts=task_prompts,
+        transcripts_map=transcripts_map,
+        use_transcripts=use_transcripts,
+        token_store=token_store,
+        full_clips=full_clips,
+        entity_consistency=entity_consistency,
+    )
+    return _plan_daily_vlog(ctx)
+
+
+def _plan_daily_vlog(ctx: PlanContext) -> dict:
+    """AI planning stages: outline -> shot selection -> review -> pacing."""
+    clips = ctx.clips
+    config = ctx.config
+    day_label = ctx.day_label
+    transcripts_map = ctx.transcripts_map
+    use_transcripts = ctx.use_transcripts
+    token_store = ctx.token_store
+    context_override = ctx.context_override
+    task_prompts = ctx.task_prompts
+    entity_consistency = ctx.entity_consistency
+    cancel_event = ctx.cancel_event
+    validation_clips = ctx.validation_clips
     provider, model = get_task_provider(config, TaskName.VLOG_PLAN)
 
     plan_template = resolve_prompt_template("vlog_plan", PLAN_PROMPT, config, task_prompts=task_prompts)
@@ -2223,91 +2346,25 @@ def plan_daily_vlog(
             max_segments=max_segments,
             entity_consistency=entity_consistency,
         )
-        review_issues = [*draft_issues, *_plan_pacing_issues(draft, target_duration_sec)]
-
-        reviewed = call_review(
-            _make_plan_review_prompt(
-                draft,
-                review_issues,
+        valid_plan = _review_plan_stage(
+            ctx,
+            _PlanStageState(
+                selected_clips=selected_clips,
+                selected_validation_clips=selected_validation_clips,
                 review_template=review_template,
                 clips_json=clips_json,
                 max_clips=max_clips,
                 max_segments=max_segments,
                 target_duration_sec=target_duration_sec,
                 min_segment_sec=min_segment_sec,
-                day_label=day_label,
                 context_suffix=context_suffix,
-                config=config,
-                context_override=context_override,
+                call_review=call_review,
+                try_pacing_repair=try_pacing_repair,
             ),
             draft,
+            draft_issues,
+            raw_sequence_count,
         )
-        for attempt in range(2):
-            result, issues = _validate_plan_candidate(
-                reviewed,
-                selected_clips=selected_clips,
-                day_label=day_label,
-                selected_validation_clips=selected_validation_clips,
-                target_duration_sec=target_duration_sec,
-                min_segment_sec=min_segment_sec,
-                max_clips=max_clips,
-                max_segments=max_segments,
-                entity_consistency=entity_consistency,
-            )
-            if not issues:
-                valid_plan = result
-                break
-            if attempt == 1:
-                if not draft_issues:
-                    print(t("analyze.plan_review_fallback"))
-                    valid_plan = draft
-                    break
-                if not result.get("sequence"):
-                    raise RuntimeError(t("analyze.plan_no_usable_clips", {"count": raw_sequence_count}))
-                raise RuntimeError(t("analyze.plan_validation_failed", {"errors": "；".join(issues)}))
-
-            issue_text = "；".join(issues)
-            print(t("analyze.plan_validation_retry", {"errors": issue_text}))
-            reviewed = call_review(
-                _make_plan_review_prompt(
-                    result,
-                    issues,
-                    review_template=review_template,
-                    clips_json=clips_json,
-                    max_clips=max_clips,
-                    max_segments=max_segments,
-                    target_duration_sec=target_duration_sec,
-                    min_segment_sec=min_segment_sec,
-                    day_label=day_label,
-                    context_suffix=context_suffix,
-                    config=config,
-                    context_override=context_override,
-                ),
-                result,
-            )
-
-        if valid_plan is not None:
-            pacing_issues = _plan_pacing_issues(valid_plan, target_duration_sec)
-            if pacing_issues:
-                print(t("analyze.plan_pacing_repair", {"errors": "；".join(pacing_issues)}))
-                repaired_plan = try_pacing_repair(valid_plan, pacing_issues)
-                if repaired_plan is not None and is_pacing_improvement(valid_plan, repaired_plan, target_duration_sec):
-                    valid_plan = repaired_plan
-                    remaining = _plan_pacing_issues(valid_plan, target_duration_sec)
-                    if remaining:
-                        print(t("analyze.plan_pacing_still_short", {"errors": "；".join(remaining)}))
-                    else:
-                        print(
-                            t("analyze.plan_pacing_repaired", {"total": f"{total_seconds(valid_plan['sequence']):.1f}"})
-                        )
-                else:
-                    if repaired_plan is None:
-                        print(t("analyze.plan_pacing_repair_failed"))
-                    else:
-                        print(t("analyze.plan_pacing_repair_no_improvement"))
-
-    if valid_plan is None:
-        raise AssertionError("plan review loop exited unexpectedly")
     # Visual transition review runs in tasks/plan.py after snapping/observation
     # so its start/end tweaks reach the final cut. Running it here would only
     # relabel transitions and lose the adjustment during snapping.

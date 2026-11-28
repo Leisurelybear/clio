@@ -1391,19 +1391,31 @@ def _process_video_item(
     compressed: Path,
     original: Path,
     idx_str: str,
-    config: AppConfig,
-    token_store: FileTokenUsageStore,
-    overwrite: bool,
-    tracker: ProgressReporter | None,
-    state: ProcessingState,
-    failure_counter: _FailureCounter,
+    run_ctx: _AnalyzeRunContext,
     day_label: str = "day1",
-    cancel_event: threading.Event | None = None,
-    context_override: str | None = None,
-    task_prompts: dict[str, str] | None = None,
-    confirm_artifact_overwrite: bool = False,
-    use_transcripts: bool = True,
 ) -> ClipRecord | None:
+    """Public per-clip entry; shared run options live in _AnalyzeRunContext."""
+    return _process_video_item_bundle(compressed, original, idx_str, run_ctx, day_label)
+
+
+def _process_video_item_bundle(
+    compressed: Path,
+    original: Path,
+    idx_str: str,
+    run_ctx: _AnalyzeRunContext,
+    day_label: str,
+) -> ClipRecord | None:
+    config = run_ctx.config
+    token_store = run_ctx.token_store
+    overwrite = run_ctx.overwrite
+    tracker = run_ctx.tracker
+    state = run_ctx.state
+    failure_counter = run_ctx.failure_counter
+    cancel_event = run_ctx.cancel_event
+    context_override = run_ctx.context_override
+    task_prompts = run_ctx.task_prompts
+    confirm_artifact_overwrite = run_ctx.confirm_artifact_overwrite
+    use_transcripts = run_ctx.use_transcripts
     idx_val = int(idx_str)
     duration_sec = _probe_media_duration(compressed, original, config)
     cache = analysis_cache_status(
@@ -1794,18 +1806,8 @@ def _submit_next_analysis(
         compressed,
         original,
         idx_str,
-        ctx.config,
-        ctx.token_store,
-        ctx.overwrite,
-        ctx.tracker,
-        ctx.state,
-        ctx.failure_counter,
+        ctx,
         ctx.day_labels.get(str(original.resolve()), "day1"),
-        ctx.cancel_event,
-        ctx.context_override,
-        ctx.task_prompts,
-        ctx.confirm_artifact_overwrite,
-        ctx.use_transcripts,
     )
     pending[future] = compressed.name
     return True

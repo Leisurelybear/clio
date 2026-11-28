@@ -18,6 +18,24 @@ from clio.i18n import t
 _POLL_INTERVAL_S = 3
 _MAX_NETWORK_RETRIES = 3
 _POLL_TIMEOUT_S = 30 * 60
+_SERVICE_NAME = "aliyun"
+
+
+def _required_field(payload: Any, field: str, *, service: str = _SERVICE_NAME) -> Any:
+    """Read *field* from a JSON object, reporting structure errors clearly.
+
+    Responses from cloud services are untrusted input: a missing key must not
+    surface as a bare ``KeyError``. The original lookup error is kept as the
+    cause so the exception chain survives (O-23).
+    """
+    if not isinstance(payload, dict):
+        raise RuntimeError(t("asr.response.invalid", {"service": service, "field": field})) from TypeError(
+            type(payload).__name__
+        )
+    try:
+        return payload[field]
+    except KeyError as exc:
+        raise RuntimeError(t("asr.response.missing_field", {"service": service, "field": field})) from exc
 
 
 @register_provider
@@ -33,6 +51,13 @@ class AliyunASRProvider:
 
     def __init__(self, config) -> None:
         self._config = config
+
+    def _poll_timeout_seconds(self) -> float:
+        """Poll budget from project config, falling back to 30 minutes (O-19)."""
+        configured = getattr(getattr(self._config, "whisper", None), "poll_timeout_sec", None)
+        if isinstance(configured, (int, float)) and not isinstance(configured, bool) and configured > 0:
+            return float(configured)
+        return float(_POLL_TIMEOUT_S)
 
     def readiness_error(self, environ=None) -> str | None:
         if get_api_key(environ, self._config):
@@ -104,7 +129,8 @@ class AliyunASRProvider:
             cancel_event=cancel_event,
         )
         data = resp.json()
-        return data["output"]["task_id"]
+        output = _required_field(data, "output")
+        return _required_field(output, "task_id")
 
     def _poll_task(
         self,
@@ -114,11 +140,12 @@ class AliyunASRProvider:
         cancel_event: threading.Event | None,
     ) -> dict:
         start = time.monotonic()
+        poll_timeout = self._poll_timeout_seconds()
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 raise RuntimeError(t("asr.aliyun.task_cancelled"))
-            if time.monotonic() - start > _POLL_TIMEOUT_S:
-                raise RuntimeError(t("asr.aliyun.poll_timeout", {"minutes": _POLL_TIMEOUT_S // 60}))
+            if time.monotonic() - start > poll_timeout:
+                raise RuntimeError(t("asr.aliyun.poll_timeout", {"minutes": int(poll_timeout // 60)}))
 
             resp = request_with_retry(
                 lambda: httpx.get(
@@ -131,16 +158,19 @@ class AliyunASRProvider:
                 cancel_event=cancel_event,
             )
             data: dict = resp.json()
-            status = data["output"]["task_status"]
+            output = _required_field(data, "output")
+            status = _required_field(output, "task_status")
             if status == "SUCCEEDED":
                 return data
             if status == "FAILED":
-                message = data["output"].get("message", t("asr.aliyun.unknown_error"))
-                raise RuntimeError(t("asr.aliyun.transcribe_failed", {"message": message}))
+                message = output.get("message", t("asr.aliyun.unknown_error")) if isinstance(output, dict) else None
+                raise RuntimeError(
+                    t("asr.aliyun.transcribe_failed", {"message": message or t("asr.aliyun.unknown_error")})
+                )
 
             elapsed = time.monotonic() - start
-            if progress_callback and _POLL_TIMEOUT_S > 0:
-                pct = min(95, int(5 + (elapsed / _POLL_TIMEOUT_S) * 90))
+            if progress_callback and poll_timeout > 0:
+                pct = min(95, int(5 + (elapsed / poll_timeout) * 90))
                 progress_callback(pct)
             if cancel_event is None:
                 time.sleep(_POLL_INTERVAL_S)

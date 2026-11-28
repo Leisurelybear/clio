@@ -18,6 +18,7 @@ class TaskName(StrEnum):
 class ProviderCapability(StrEnum):
     TEXT = "text"
     VIDEO = "video"
+    REASONING = "reasoning"
 
 
 @dataclass(frozen=True)
@@ -147,3 +148,16 @@ def provider_supports_video(cfg: object) -> bool:
     if caps is None:
         return getattr(cfg, "type", None) == "gemini"
     return ProviderCapability.VIDEO.value in caps
+
+
+def is_reasoning_model(cfg: object, model: str) -> bool:
+    """Whether a model rejects OpenAI's ``temperature``/``max_tokens`` fields.
+
+    Capability tags are configured on a provider: ``reasoning`` applies to all
+    its models, ``reasoning:<model-id>` marks a single reasoning model.  This
+    keeps the OpenAI-compatible transport generic — no model-name heuristics.
+    """
+    caps = getattr(cfg, "capabilities", None) or ()
+    if ProviderCapability.REASONING.value in caps:
+        return True
+    return f"{ProviderCapability.REASONING.value}:{model}" in caps

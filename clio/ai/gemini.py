@@ -124,11 +124,16 @@ class GeminiProvider:
             raise ValueError(t("ai.gemini_missing_key", {"provider": cfg.name, "env": env_name}))
         settings = resolve_http_settings(proxy, timeout=float(cfg.timeout_sec))
         http_options_kwargs: dict = {"timeout": max(1, int((settings.timeout or 0) * 1000))}
+        # A configured base_url must reach the SDK (O-19); empty keeps the
+        # google-genai default endpoint.
+        if cfg.base_url:
+            http_options_kwargs["base_url"] = cfg.base_url.rstrip("/")
         http_options_kwargs.update(build_transports(proxy))
         http_options = types.HttpOptions(**http_options_kwargs)
         self._client = genai.Client(api_key=cfg.api_key, http_options=http_options)
         self._rl = make_rate_limiter(cfg.requests_per_minute)
         self._poll_interval = cfg.poll_interval_sec
+        self._file_wait_timeout_sec = float(getattr(cfg, "file_wait_timeout_sec", 0) or 300.0)
         self._retry_attempts = max(1, cfg.retry_attempts + 1)
         self._max_tokens = int(cfg.max_tokens)
         self._video_upload_max_mb = int(cfg.video_upload_max_mb)
@@ -277,10 +282,13 @@ class GeminiProvider:
     def _wait_for_file(
         self,
         uploaded,
-        timeout: float = 300,
+        timeout: float | None = None,
         on_progress: Callable[[str], None] | None = None,
         cancel_event: threading.Event | None = None,
     ):
+        # Explicit timeout wins (used by focused tests); otherwise use the
+        # provider-level configured budget instead of the old hardcoded 300s.
+        timeout = self._file_wait_timeout_sec if timeout is None else float(timeout)
         deadline = time.monotonic() + timeout
         while uploaded.state == types.FileState.PROCESSING:
             # Check for cancellation

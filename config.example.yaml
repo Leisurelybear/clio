@@ -114,6 +114,7 @@ ai:
       api_key_env: GEMINI_API_KEY
       # base_url: 留空即可，SDK 自动使用 Google 官方 API 地址
       poll_interval_sec: 5
+      # file_wait_timeout_sec: 300  # 文件处理等待上限（秒）；0 = 使用默认 300
       video_upload_max_mb: 200
       retry_attempts: 5
       # Keep concurrent video analysis below your Gemini quota. 0 = unlimited.
@@ -131,6 +132,7 @@ ai:
       api_key_env: OPENAI_API_KEY
       base_url: https://api.openai.com/v1
       capabilities: [text]
+      # 推理模型（如 gpt-5 / o 系列）改为 [text, reasoning]，不接受 temperature/max_tokens
       # timeout_sec: 120
       models:
         - gpt-4o

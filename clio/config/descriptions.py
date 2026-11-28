@@ -39,12 +39,14 @@ CONFIG_DESCRIPTIONS: dict[str, str] = {
     "ai.providers.{name}.timeout_sec": "该提供方所有 HTTP 请求的超时时间（秒），默认 120；"
     "兼容接口、Gemini 文件处理等请求均适用",
     "ai.providers.{name}.max_tokens": "单次生成最大 token 数；0 = 不限制（由模型/服务端决定，规划类任务推荐）",
+    "ai.providers.{name}.file_wait_timeout_sec": "Gemini 文件处理等待超时（秒），默认 300",
     "ai.providers.{name}.model_prices": "按模型名设置的 token 单价映射（USD / 100 万 token），覆盖提供方级旧字段",
     "ai.providers.{name}.video_upload_max_mb": "Gemini 视频上传上限（MB），超过则先压缩",
     "ai.providers.{name}.prompt_price_per_1m_usd": "每 100 万 prompt token 的美元单价（0 = 不估算费用）",
     "ai.providers.{name}.completion_price_per_1m_usd": "每 100 万 completion token 的美元单价（0 = 不估算费用）",
     "ai.providers.{name}.models": "该厂商支持的模型名称列表（如 gemini-2.5-flash），用于任务绑定的下拉选择",
-    "ai.providers.{name}.capabilities": "能力标签列表。video 表示可做视频理解，text 表示可做文本生成",
+    "ai.providers.{name}.capabilities": "能力标签列表。video=视频理解，text=文本生成，"
+    "reasoning=推理模型（或 reasoning:模型ID），推理模型不发送 temperature/max_tokens",
     "ai.providers.{name}.requests_per_minute": "每分钟最多调用次数，0 为不限流",
     # ai.tasks.*
     "ai.tasks.{name}.provider": "此任务使用的 AI 厂商名称（在 providers 中定义）",
@@ -114,6 +116,7 @@ CONFIG_DESCRIPTIONS: dict[str, str] = {
     "whisper.cache_dir": "Whisper 模型缓存目录，留空使用程序默认路径",
     "whisper.transcripts_subdir": "转录结果存放的子目录名",
     "whisper.hf_endpoint": "HuggingFace 镜像地址。国内推荐 hf-mirror.com，留空用官方",
+    "whisper.poll_timeout_sec": "云端 ASR 轮询等待上限（秒），0 = 使用引擎默认（1800 秒）",
     # preview.subtitles
     "preview.subtitles.enabled": "plan 预览是否显示字幕",
     "preview.subtitles.mode": "字幕显示模式: auto | multi | scroll",

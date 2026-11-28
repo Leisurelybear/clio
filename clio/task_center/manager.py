@@ -95,6 +95,11 @@ class TaskManager:
         self._progress_states: dict[str, _ProgressState] = {}
         self._semaphores: dict[str, threading.BoundedSemaphore] = {}
         self._semaphore_limits: dict[str, int] = {}
+        # Cached cancellation outcomes (O-20). First check is restored from the
+        # store once at startup; later checks never hit the DB unless a task id
+        # is unknown. request_cancel() flips the in-memory flag immediately.
+        self._cancel_cache: dict[str, bool] = {}
+        self._restore_cancel_cache()
         self._closed = False
         # Per-instance identity: the owner marks which manager last wrote a
         # task, and the heartbeat stamp says when it was still alive.
@@ -116,6 +121,11 @@ class TaskManager:
         heartbeat = utc_now_iso()
         self._heartbeat = heartbeat
         return replace(task, owner=self._owner, heartbeat=heartbeat)
+
+    def _restore_cancel_cache(self) -> None:
+        """Warm cancellation flags with one DB read at startup (O-20)."""
+        for task in self.store.active_tasks():
+            self._cancel_cache[task.id] = bool(task.cancel_requested)
 
     def register(
         self,
@@ -219,6 +229,7 @@ class TaskManager:
                                 f"an active task already uses concurrency key {key!r}: {existing.id}"
                             )
             self.store.create(task)
+            self._cancel_cache[task.id] = False
             self._runtime[task.id] = _RuntimeTask(
                 thread=thread,
                 cancel_event=cancel_event,
@@ -269,6 +280,7 @@ class TaskManager:
                 runtime = self._runtime.get(task_id)
                 if runtime is not None:
                     runtime.cancel_event.set()
+                self._cancel_cache[task_id] = True
             target = TaskStatus.CANCELLED if task.status is TaskStatus.QUEUED else TaskStatus.CANCELLING
             if task.status is TaskStatus.CANCELLING:
                 return task
@@ -288,11 +300,22 @@ class TaskManager:
         return updated
 
     def is_cancel_requested(self, task_id: str) -> bool:
+        """Check cancellation without a DB round-trip on every poll (O-20)."""
         with self._lock:
+            cached = self._cancel_cache.get(task_id)
+            if cached is True:
+                return True
             runtime = self._runtime.get(task_id)
             if runtime is not None and runtime.cancel_event.is_set():
+                self._cancel_cache[task_id] = True
                 return True
-        return self.store.require(task_id).cancel_requested
+            if cached is False:
+                return False
+        # Unknown id: load the persisted state once, then cache it.
+        requested = bool(self.store.require(task_id).cancel_requested)
+        with self._lock:
+            self._cancel_cache[task_id] = requested
+        return requested
 
     def increment_progress(self, task_id: str, *, message: str | None = None) -> int:
         """Atomically advance ``current`` under the task lock and return it."""

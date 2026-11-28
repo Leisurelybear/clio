@@ -666,26 +666,87 @@ def run_probe(
     cancel_event: threading.Event | None = None,
     max_output_bytes: int = 4096,
 ) -> subprocess.CompletedProcess:
-    """Run ffprobe with timeout, cancel signal, and output limit."""
+    """Run ffprobe with timeout, cancel signal, and a streaming output cap.
+
+    Output is read incrementally and the process is terminated as soon as the
+    cumulative byte budget is exceeded (O-22). Cancellation is polled while the
+    process runs instead of being checked only once before it starts.
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("probe cancelled")
     proc = popen_subprocess(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
     register_process(proc)
-    try:
-        if cancel_event and cancel_event.is_set():
-            proc.terminate()
-            raise InterruptedError("probe cancelled")
+    cap = max(0, int(max_output_bytes))
+    total = 0
+    cap_lock = threading.Lock()
+    overflow = threading.Event()
+    stdout_parts: list[str] = []
+    stderr_parts: list[str] = []
+
+    def drain(stream, sink: list[str]) -> None:
+        nonlocal total
         try:
-            stdout, stderr = proc.communicate(timeout=timeout)
+            while not overflow.is_set():
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                with cap_lock:
+                    room = cap - total
+                    if room <= 0:
+                        overflow.set()
+                        break
+                    sink.append(chunk[:room])
+                    total += len(chunk[:room])
+                    if total >= cap:
+                        overflow.set()
+                if overflow.is_set():
+                    with suppress(Exception):
+                        proc.terminate()
+                    break
+        except (OSError, ValueError):
+            pass
+        finally:
+            with suppress(Exception):
+                stream.close()
+
+    readers = [
+        threading.Thread(target=drain, args=(proc.stdout, stdout_parts), daemon=True),
+        threading.Thread(target=drain, args=(proc.stderr, stderr_parts), daemon=True),
+    ]
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    try:
+        for reader in readers:
+            reader.start()
+        while any(reader.is_alive() for reader in readers):
+            if cancel_event is not None and cancel_event.is_set():
+                with suppress(Exception):
+                    proc.terminate()
+                raise InterruptedError("probe cancelled")
+            if time.monotonic() > deadline:
+                with suppress(Exception):
+                    proc.kill()
+                raise TimeoutError(f"probe timed out after {timeout}s: {' '.join(cmd)}")
+            time.sleep(0.01)
+        # Readers finish at EOF; reap the child before inspecting its status.
+        try:
+            proc.wait(timeout=max(1.0, float(timeout)))
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-            raise TimeoutError(f"probe timed out after {timeout}s: {' '.join(cmd)}") from None
-        if len(stdout) > max_output_bytes:
-            stdout = stdout[:max_output_bytes]
-        result = subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
-        if proc.returncode != 0:
+            with suppress(Exception):
+                proc.kill()
+            proc.wait(timeout=1.0)
+        returncode = 0 if overflow.is_set() else proc.returncode
+        result = subprocess.CompletedProcess(cmd, returncode, "".join(stdout_parts), "".join(stderr_parts))
+        if returncode != 0:
             result.check_returncode()
         return result
     finally:
+        if proc.poll() is None:
+            with suppress(Exception):
+                proc.kill()
+            with suppress(Exception):
+                proc.wait(timeout=1.0)
+        for reader in readers:
+            reader.join(timeout=0.5)
         unregister_process(proc)
 
 
