@@ -385,6 +385,82 @@ def test_run_entity_consistency_rejects_malformed_ai_output(cfg: AppConfig) -> N
     assert not out_md.exists()
 
 
+def test_normalize_entity_consistency_drops_invalid_items_with_warnings() -> None:
+    from clio.tasks.consistency import normalize_entity_consistency
+
+    warnings: list[str] = []
+    report = normalize_entity_consistency(
+        {
+            "entities": [
+                {"canonical_name": "Harbor", "kind": "location", "aliases": [], "clips": ["001"]},
+                {"canonical_name": "", "kind": "location", "aliases": [], "clips": ["001"]},
+                {
+                    "canonical_name": "Boats",
+                    "kind": "object",
+                    "aliases": [],
+                    "clips": ["999"],
+                },
+            ],
+            "duplicate_scenes": [
+                {
+                    "canonical_name": "Boats",
+                    "reason": "same subject",
+                    "clips": [
+                        {"index": "001", "start": "00:00", "end": "00:10"},
+                        {"index": "002", "start": "00:05", "end": "00:15"},
+                    ],
+                },
+                {
+                    "canonical_name": "Bad",
+                    "reason": "same subject",
+                    "clips": [
+                        {"index": "001", "start": "00:10", "end": "00:05"},
+                        {"index": "002", "start": "00:05", "end": "00:15"},
+                    ],
+                },
+            ],
+        },
+        _clips(),
+        warnings,
+    )
+
+    assert [entity["canonical_name"] for entity in report["entities"]] == ["Harbor"]
+    assert [group["canonical_name"] for group in report["duplicate_scenes"]] == ["Boats"]
+    assert len(warnings) == 3
+    assert report["_warnings"] == warnings
+
+
+def test_file_scoped_consistency_report_uses_material_set_as_identity(cfg: AppConfig) -> None:
+    from clio.tasks.consistency import (
+        entity_consistency_paths,
+        load_entity_consistency,
+        material_set_key,
+        run_entity_consistency,
+    )
+
+    clips = _clips()
+    key = material_set_key(clips)
+    with (
+        _patch_collect(clips),
+        patch("clio.tasks.consistency.get_task_provider", return_value=(_provider(), "deepseek-chat")),
+        patch("clio.tasks.consistency.provider_use"),
+        patch(
+            "clio.tasks.consistency._call_ai",
+            return_value=json.dumps({"entities": [], "duplicate_scenes": []}),
+        ),
+    ):
+        report = run_entity_consistency(cfg, day_label="day1", files=["A.mp4"])
+
+    assert report is not None
+    assert report["material_key"] == key
+    out_json, out_md = entity_consistency_paths(cfg, "day1", key)
+    assert out_json.is_file() and out_md.is_file()
+    assert not entity_consistency_paths(cfg, "day1")[0].exists()
+    assert load_entity_consistency(cfg, "day1", clips, material_key=key) == report
+    # The plan loads the same report from clips alone (no explicit files).
+    assert load_entity_consistency(cfg, "day1", clips) is not None
+
+
 def test_consistency_prompt_schema_and_placeholders_are_registered() -> None:
     assert PROMPT_PLACEHOLDERS["entity_consistency"] == {"clips_json"}
     assert PROMPT_PLACEHOLDERS["entity_consistency_context"] == {"consistency_json"}

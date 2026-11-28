@@ -508,6 +508,24 @@ class TestExportPlanToJianying:
         assert meta["tm_duration"] == draft["duration"]
         assert meta["draft_materials"] == []
 
+
+def test_draft_fps_aggregates_all_materials_as_an_integer(tmp_path: Path):
+    from clio.export.jianying import _draft_fps
+
+    a = tmp_path / "a.mp4"
+    b = tmp_path / "b.mp4"
+    c = tmp_path / "c.mp4"
+    details = {a: {"fps": 23.976}, b: {"fps": None}, c: {"fps": 60.0}}
+
+    with patch(
+        "clio.export.jianying.probe_media_details",
+        side_effect=lambda path, ffprobe: details[Path(path)],
+    ):
+        fps = _draft_fps({"videos": [{"path": str(a)}, {"path": str(b)}, {"path": str(c)}]}, "ffprobe")
+
+    assert isinstance(fps, int)
+    assert fps == 60
+
     def test_raises_when_no_video_material_resolves(self, tmp_path: Path) -> None:
         """A plan with segments but zero resolvable videos must NOT export an
         empty draft — it must raise instead of silently producing an empty file."""

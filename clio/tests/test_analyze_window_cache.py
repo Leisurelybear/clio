@@ -240,8 +240,8 @@ def test_failed_window_run_resumes_from_cache(monkeypatch, tmp_path: Path) -> No
 
     assert len(records) == 1
     assert analyze_calls == [
-        (str(compressed), 880.0, 1780.0, 3.0, "medium", True),
-        (str(compressed), 1760.0, 2400.0, 3.0, "medium", True),
+        (str(compressed), 793.3333333333334, 1606.6666666666667, 3.0, "medium", True),
+        (str(compressed), 1586.6666666666667, 2400.0, 3.0, "medium", True),
     ]
     assert len(summarize_calls) == 1
     assert not list(cache.glob("*.json"))
@@ -287,13 +287,21 @@ def test_window_prompts_receive_only_relative_window_transcript(monkeypatch, tmp
 
     assert len(records) == 1
     assert [(start, end, [(seg["start"], seg["end"]) for seg in segments]) for start, end, segments in calls] == [
-        (0.0, 900.0, [(10.0, 20.0), (890.0, 900.0)]),
-        (880.0, 1780.0, [(10.0, 30.0), (120.0, 125.0), (820.0, 900.0)]),
-        (1760.0, 2400.0, [(0.0, 40.0), (540.0, 590.0)]),
+        (0.0, 813.3333333333334, [(10.0, 20.0)]),
+        (
+            793.3333333333334,
+            1606.6666666666667,
+            [(96.66666666666663, 116.66666666666663), (206.66666666666663, 211.66666666666663)],
+        ),
+        (
+            1586.6666666666667,
+            2400.0,
+            [(113.33333333333326, 213.33333333333326), (713.3333333333333, 763.3333333333333)],
+        ),
     ]
     assert [[seg["text"] for seg in segments] for _, _, segments in calls] == [
-        ["first", "overlap"],
-        ["overlap", "second", "third"],
+        ["first"],
+        ["overlap", "second"],
         ["third", "fourth"],
     ]
 

@@ -35,13 +35,25 @@ class TestBuildAnalyzeWindows:
 
     def test_multi_with_overlap(self):
         ws = build_analyze_windows(2400, window_max_min=15, overlap_sec=20)
-        assert len(ws) >= 3
+        assert len(ws) == 3
         assert ws[0].start_sec == 0
-        assert ws[0].end_sec == 900
-        assert ws[1].start_sec == 900 - 20
+        assert ws[0].duration_sec == pytest.approx((2400 + 2 * 20) / 3)
+        assert ws[1].start_sec == pytest.approx(ws[0].end_sec - 20)
         assert ws[-1].end_sec == 2400
         for a, b in pairwise(ws):
             assert b.start_sec < a.end_sec
+
+    def test_windows_are_even_without_a_short_tail(self):
+        ws = build_analyze_windows(1000, window_max_min=15, overlap_sec=20)
+        assert len(ws) == 2
+        assert [w.duration_sec for w in ws] == pytest.approx([510.0, 510.0])
+        assert ws[-1].end_sec == 1000.0
+
+    def test_large_overlap_does_not_override_even_split(self):
+        ws = build_analyze_windows(1000, window_max_min=15, overlap_sec=500)
+        assert len(ws) == 2
+        assert all(w.duration_sec <= 900 for w in ws)
+        assert all(w.duration_sec == pytest.approx(ws[0].duration_sec) for w in ws)
 
     def test_excessive_window_count_fails_closed(self):
         with pytest.raises(ValueError, match="分析窗数量过多"):
@@ -280,6 +292,25 @@ class TestShiftAndMerge:
         }
         merged = merge_window_analyses([(w0, a0), (w1, a1)], overlap_sec=20)
         assert sum(1 for t in merged["timeline"] if t.get("text") == "dup") == 1
+
+    def test_merge_collapses_same_shot_with_major_time_overlap(self):
+        w0 = AnalyzeWindow(0, 0, 900)
+        w1 = AnalyzeWindow(1, 880, 1800)
+        a0 = {
+            "title": "A",
+            "summary": "s0",
+            "timeline": [{"start": 870, "end": 900, "description": "海边日落"}],
+        }
+        a1 = {
+            "title": "B",
+            "summary": "s1",
+            "timeline": [{"start": 875, "end": 895, "description": "海边日落"}],
+        }
+
+        merged = merge_window_analyses([(w0, a0), (w1, a1)], overlap_sec=20)
+
+        assert len(merged["timeline"]) == 1
+        assert merged["timeline"][0]["description"] == "海边日落"
 
     def test_merge_keeps_similar_events_outside_overlap(self):
         w0 = AnalyzeWindow(0, 0, 900)

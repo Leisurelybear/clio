@@ -96,6 +96,44 @@ def _cache_fields(
     }
 
 
+def test_window_call_writes_matching_transcript_slice_to_analysis(monkeypatch, tmp_path: Path):
+    from clio.tasks.analyze import _window_one_call
+
+    cfg = _cfg(tmp_path)
+    transcript = json.dumps(
+        {
+            "source_stem": "X",
+            "segments": [
+                {"start": 0.0, "end": 10.0, "text": "本窗口台词"},
+                {"start": 100.0, "end": 110.0, "text": "窗口外台词"},
+            ],
+        }
+    )
+    injected: dict[str, str] = {}
+
+    def _fake_analyze(_path, _config, **kwargs):
+        injected["transcript"] = kwargs["transcript_context"]
+        return {"title": "t", "summary": "s", "timeline": []}
+
+    monkeypatch.setattr("clio.tasks.analyze.analyze_video", _fake_analyze)
+
+    analysis = _window_one_call(
+        tmp_path / "clip.mp4",
+        config=cfg,
+        token_store=None,
+        cancel_event=None,
+        effective_context=None,
+        task_prompts=None,
+        transcript_context=transcript,
+        start_sec=0.0,
+        end_sec=20.0,
+    )
+
+    assert "本窗口台词" in injected["transcript"]
+    assert "窗口外台词" not in injected["transcript"]
+    assert analysis["transcript_context"]["segments"][0]["text"] == "本窗口台词"
+
+
 def test_effective_context_falls_back_when_gpmf_enrichment_fails(monkeypatch, tmp_path: Path, capsys):
     from clio.tasks.analyze import _effective_analysis_context
 
@@ -1226,11 +1264,11 @@ class TestRunAnalyzeAll:
         assert len(records) == 1
         assert len(call_args) >= 3
         assert {path for path, _kwargs in call_args} == {str(comp)}
-        assert [(kwargs["video_start_sec"], kwargs["video_end_sec"]) for _path, kwargs in call_args[:3]] == [
-            (0.0, 900.0),
-            (880.0, 1780.0),
-            (1760.0, 2400.0),
-        ]
+        assert [
+            (kwargs["video_start_sec"], kwargs["video_end_sec"]) for _path, kwargs in call_args[:3]
+        ] == pytest.approx(
+            [(0.0, 813.3333333333334), (793.3333333333334, 1606.6666666666667), (1586.6666666666667, 2400.0)]
+        )
         assert all(kwargs["video_fps"] == 3 for _path, kwargs in call_args)
         assert all(kwargs["media_resolution"] == "medium" for _path, kwargs in call_args)
         assert len(summary_calls) == 1
@@ -1360,12 +1398,13 @@ class TestRunAnalyzeAll:
         monkeypatch.setattr("clio.tasks.analyze.summarize_window_analysis", lambda analysis, *a, **kw: analysis)
         calls: list[tuple[float | None, float | None]] = []
         first_window_requested = False
+        first_end = (2400.0 + 2 * 20) / 3
 
         def fake_analyze(path, *args, **kwargs):
             nonlocal first_window_requested
             span = (kwargs["video_start_sec"], kwargs["video_end_sec"])
             calls.append(span)
-            if span == (0.0, 900.0) and not first_window_requested:
+            if span[0] == 0.0 and not first_window_requested:
                 first_window_requested = True
                 return {
                     "title": "Sparse",
@@ -1373,7 +1412,7 @@ class TestRunAnalyzeAll:
                     "location": "X",
                     "timeline": [{"start": 0, "end": 10, "text": "base"}],
                 }
-            if span == (10.0, 900.0):
+            if span == (10.0, first_end):
                 return {
                     "title": "Completion",
                     "summary": "retry",
@@ -1394,7 +1433,7 @@ class TestRunAnalyzeAll:
 
         assert len(records) == 1
         assert len(calls) == 4
-        assert calls.count((10.0, 900.0)) == 1
+        assert calls.count((10.0, first_end)) == 1
         analysis = records[0].analysis
         assert analysis is not None
         assert any(item.get("text") == "retry" for item in analysis["timeline"])
@@ -1526,9 +1565,11 @@ class TestRunAnalyzeAll:
 
         run_analyze_all(cfg)
 
-        assert calls[0]["scene_boundaries"] == [0.0, 100.0, 900.0]
-        assert calls[1]["scene_boundaries"] == [0.0, 50.0, 900.0]
-        assert calls[2]["scene_boundaries"] == [0.0, 40.0, 570.0, 640.0]
+        assert calls[0]["scene_boundaries"] == pytest.approx([0.0, 100.0, 813.3333333333334])
+        assert calls[1]["scene_boundaries"] == pytest.approx([0.0, 136.66666666666663, 813.3333333333333])
+        assert calls[2]["scene_boundaries"] == pytest.approx(
+            [0.0, 213.33333333333326, 743.3333333333333, 813.3333333333333]
+        )
 
     def test_window_failure_writes_nothing(self, monkeypatch, tmp_path: Path):
         cfg = _cfg(tmp_path)

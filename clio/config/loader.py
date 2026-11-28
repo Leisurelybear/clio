@@ -334,6 +334,24 @@ def _filter_project_only(raw: dict) -> dict:
     return result
 
 
+# Defaults changed after V2 shipped (Q-13). A migrated config must keep the
+# behavior its author had, so write the old values explicitly instead of
+# relying on the new dataclass defaults.
+_LEGACY_COMPRESS_DEFAULTS: dict[str, dict[str, object]] = {
+    "global": {"fps": 15},
+    "project": {"max_width": 640},
+}
+
+
+def _pin_legacy_compress_defaults(raw: dict, layer: str) -> None:
+    section = raw.get("compress")
+    if not isinstance(section, dict):
+        section = {}
+        raw["compress"] = section
+    for key, value in _LEGACY_COMPRESS_DEFAULTS[layer].items():
+        section.setdefault(key, value)
+
+
 def _migrate_v1_to_v2(config_path: Path) -> None:
     """Migrate merged V1 config.yaml to split V2 structure."""
     raw = _load_yaml_mapping(config_path)
@@ -346,6 +364,7 @@ def _migrate_v1_to_v2(config_path: Path) -> None:
 
     # Write V2 global config.yaml
     global_raw = _filter_global_only(raw)
+    _pin_legacy_compress_defaults(global_raw, "global")
     global_raw[_CONFIG_VERSION] = _V2
     from clio.utils import write_text_atomic
 
@@ -359,6 +378,7 @@ def _migrate_v1_to_v2(config_path: Path) -> None:
     # Extract project fields from V1 config and write project.yaml if not present
     project_out = _filter_project_only(raw)
     if project_out:
+        _pin_legacy_compress_defaults(project_out, "project")
         proj_path = config_path.parent / "project.yaml"
         if not proj_path.exists():
             try:
@@ -408,6 +428,7 @@ def _migrate_v1_to_v2(config_path: Path) -> None:
                 proj_yaml.unlink(missing_ok=True)
                 print(f"[config] {proj_dir.name}/project.yaml: no project-only fields, removed")
             else:
+                _pin_legacy_compress_defaults(project_out, "project")
                 try:
                     text = yaml.dump(project_out, default_flow_style=False, allow_unicode=True, sort_keys=False)
                     write_text_atomic(proj_yaml, text)
@@ -510,7 +531,7 @@ def load_global_config(config_path: str | Path = "config.yaml") -> GlobalConfig:
         ai=ai_cfg,
         compress=GlobalCompressConfig(
             codec=compress_typed.get("codec", "libx264"),
-            fps=compress_typed.get("fps", 15),
+            fps=compress_typed.get("fps", GlobalCompressConfig().fps),
             remove_audio=compress_typed.get("remove_audio", False),
             crf=compress_typed.get("crf", 32),
         ),
@@ -557,7 +578,7 @@ def load_project_config(
         ),
         compress=ProjectCompressConfig(
             target_size_mb=compress_typed.get("target_size_mb", 5.0),
-            max_width=compress_typed.get("max_width", 640),
+            max_width=compress_typed.get("max_width", ProjectCompressConfig().max_width),
             min_video_kbps=compress_typed.get("min_video_kbps", 800),
             max_video_kbps=compress_typed.get("max_video_kbps", 8000),
         ),

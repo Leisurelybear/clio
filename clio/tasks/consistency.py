@@ -45,12 +45,35 @@ _MAX_REASON_CHARS = 500
 _DURATION_TOLERANCE_SEC = 0.05
 
 
-def entity_consistency_paths(config: AppConfig, day_label: str) -> tuple[Path, Path]:
+def entity_consistency_paths(
+    config: AppConfig,
+    day_label: str,
+    material_key: str | None = None,
+) -> tuple[Path, Path]:
+    """Report paths; file-scoped runs are keyed by their material set."""
     safe_day = plan_day_stem(day_label)
+    stem = f"{safe_day}_{material_key}" if material_key else safe_day
     return (
-        config.plans_dir / f"{safe_day}_entity_consistency.json",
-        config.plans_dir / f"{safe_day}_entity_consistency.md",
+        config.plans_dir / f"{stem}_entity_consistency.json",
+        config.plans_dir / f"{stem}_entity_consistency.md",
     )
+
+
+def material_set_key(clips: list[dict[str, Any]]) -> str:
+    """Stable identity of the selected material set for file-scoped runs."""
+    items = sorted(
+        {
+            (
+                str(clip.get("source_stem") or "").strip().casefold(),
+                str(clip.get("match_stem") or "").strip().casefold(),
+                _index_key(clip.get("index")),
+            )
+            for clip in clips
+            if isinstance(clip, dict)
+        }
+    )
+    payload = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
 
 
 def _invalid(detail: str) -> ValueError:
@@ -157,24 +180,44 @@ def _normalize_aliases(value: Any, canonical_name: str) -> list[str]:
     return aliases
 
 
-def _normalize_entities(value: Any, clips: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _drop_item(warnings: list[str] | None, field: str, position: int, exc: ValueError) -> None:
+    """Record one invalid item and continue when tolerant validation is active."""
+    if warnings is None:
+        raise exc
+    warnings.append(
+        t(
+            "task.consistency.dropped_item",
+            {"field": field, "position": position, "detail": str(exc)},
+        )
+    )
+
+
+def _normalize_entities(
+    value: Any,
+    clips: list[dict[str, Any]],
+    warnings: list[str] | None = None,
+) -> list[dict[str, Any]]:
     if not isinstance(value, list):
         raise _invalid(t("task.consistency.invalid_list", {"field": "entities"}))
     exact, numeric = _clip_index_map(clips)
     merged: dict[str, dict[str, Any]] = {}
-    for item in value[:_MAX_ENTITIES]:
-        if not isinstance(item, dict):
-            raise _invalid(t("task.consistency.invalid_item", {"field": "entities"}))
-        canonical_name = _bounded_text(item.get("canonical_name"), "canonical_name", _MAX_NAME_CHARS)
-        kind = _bounded_text(item.get("kind"), "kind", _MAX_KIND_CHARS)
-        aliases = _normalize_aliases(item.get("aliases"), canonical_name)
-        entity_clips = _normalized_clip_refs(
-            item.get("clips"),
-            field="entity clips",
-            exact=exact,
-            numeric=numeric,
-            limit=_MAX_ENTITY_CLIPS,
-        )
+    for position, item in enumerate(value[:_MAX_ENTITIES], start=1):
+        try:
+            if not isinstance(item, dict):
+                raise _invalid(t("task.consistency.invalid_item", {"field": "entities"}))
+            canonical_name = _bounded_text(item.get("canonical_name"), "canonical_name", _MAX_NAME_CHARS)
+            kind = _bounded_text(item.get("kind"), "kind", _MAX_KIND_CHARS)
+            aliases = _normalize_aliases(item.get("aliases"), canonical_name)
+            entity_clips = _normalized_clip_refs(
+                item.get("clips"),
+                field="entity clips",
+                exact=exact,
+                numeric=numeric,
+                limit=_MAX_ENTITY_CLIPS,
+            )
+        except ValueError as exc:
+            _drop_item(warnings, "entities", position, exc)
+            continue
         key = canonical_name.casefold()
         existing = merged.get(key)
         if existing is None:
@@ -210,51 +253,66 @@ def _timestamp(value: Any, field: str) -> tuple[str, float]:
     return text, seconds
 
 
-def _normalize_duplicate_scenes(value: Any, clips: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _normalize_duplicate_scenes(
+    value: Any,
+    clips: list[dict[str, Any]],
+    warnings: list[str] | None = None,
+) -> list[dict[str, Any]]:
     if not isinstance(value, list):
         raise _invalid(t("task.consistency.invalid_list", {"field": "duplicate_scenes"}))
     exact, numeric = _clip_index_map(clips)
     durations = _clip_durations(clips)
     groups: list[dict[str, Any]] = []
-    for item in value[:_MAX_DUPLICATE_GROUPS]:
-        if not isinstance(item, dict):
-            raise _invalid(t("task.consistency.invalid_item", {"field": "duplicate_scenes"}))
-        canonical_name = _bounded_text(item.get("canonical_name"), "canonical_name", _MAX_NAME_CHARS)
-        reason = _bounded_text(item.get("reason"), "reason", _MAX_REASON_CHARS)
-        raw_clips = item.get("clips")
-        if not isinstance(raw_clips, list):
-            raise _invalid(t("task.consistency.invalid_list", {"field": "duplicate scene clips"}))
-        normalized_clips: list[dict[str, str]] = []
-        seen_indexes: set[str] = set()
-        for raw_clip in raw_clips[:_MAX_GROUP_CLIPS]:
-            if not isinstance(raw_clip, dict):
-                raise _invalid(t("task.consistency.invalid_item", {"field": "duplicate scene clips"}))
-            index = _clip_index(raw_clip.get("index"), exact, numeric)
-            if index in seen_indexes:
-                raise _invalid(t("task.consistency.duplicate_clip_index", {"index": index}))
-            start_text, start = _timestamp(raw_clip.get("start"), "start")
-            end_text, end = _timestamp(raw_clip.get("end"), "end")
-            if end <= start:
-                raise _invalid(t("task.consistency.invalid_range", {"index": index}))
-            duration = durations.get(index)
-            if duration is not None and end > duration + _DURATION_TOLERANCE_SEC:
-                raise _invalid(t("task.consistency.range_out_of_bounds", {"index": index}))
-            normalized_clips.append({"index": index, "start": start_text, "end": end_text})
-            seen_indexes.add(index)
-        if len({clip["index"] for clip in normalized_clips}) < 2:
-            raise _invalid(t("task.consistency.not_enough_clips", {"name": canonical_name}))
+    for position, item in enumerate(value[:_MAX_DUPLICATE_GROUPS], start=1):
+        try:
+            if not isinstance(item, dict):
+                raise _invalid(t("task.consistency.invalid_item", {"field": "duplicate_scenes"}))
+            canonical_name = _bounded_text(item.get("canonical_name"), "canonical_name", _MAX_NAME_CHARS)
+            reason = _bounded_text(item.get("reason"), "reason", _MAX_REASON_CHARS)
+            raw_clips = item.get("clips")
+            if not isinstance(raw_clips, list):
+                raise _invalid(t("task.consistency.invalid_list", {"field": "duplicate scene clips"}))
+            normalized_clips: list[dict[str, str]] = []
+            seen_indexes: set[str] = set()
+            for raw_clip in raw_clips[:_MAX_GROUP_CLIPS]:
+                if not isinstance(raw_clip, dict):
+                    raise _invalid(t("task.consistency.invalid_item", {"field": "duplicate scene clips"}))
+                index = _clip_index(raw_clip.get("index"), exact, numeric)
+                if index in seen_indexes:
+                    raise _invalid(t("task.consistency.duplicate_clip_index", {"index": index}))
+                start_text, start = _timestamp(raw_clip.get("start"), "start")
+                end_text, end = _timestamp(raw_clip.get("end"), "end")
+                if end <= start:
+                    raise _invalid(t("task.consistency.invalid_range", {"index": index}))
+                duration = durations.get(index)
+                if duration is not None and end > duration + _DURATION_TOLERANCE_SEC:
+                    raise _invalid(t("task.consistency.range_out_of_bounds", {"index": index}))
+                normalized_clips.append({"index": index, "start": start_text, "end": end_text})
+                seen_indexes.add(index)
+            if len({clip["index"] for clip in normalized_clips}) < 2:
+                raise _invalid(t("task.consistency.not_enough_clips", {"name": canonical_name}))
+        except ValueError as exc:
+            _drop_item(warnings, "duplicate_scenes", position, exc)
+            continue
         groups.append({"canonical_name": canonical_name, "clips": normalized_clips, "reason": reason})
     return groups
 
 
-def normalize_entity_consistency(data: Any, clips: list[dict[str, Any]]) -> dict[str, Any]:
-    """Validate and normalize an AI consistency report against known clips."""
+def normalize_entity_consistency(
+    data: Any,
+    clips: list[dict[str, Any]],
+    warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    """Validate a report; with *warnings*, drop invalid items instead of failing."""
     if not isinstance(data, dict):
         raise _invalid(t("task.consistency.invalid_root"))
-    return {
-        "entities": _normalize_entities(data.get("entities"), clips),
-        "duplicate_scenes": _normalize_duplicate_scenes(data.get("duplicate_scenes"), clips),
+    result: dict[str, Any] = {
+        "entities": _normalize_entities(data.get("entities"), clips, warnings),
+        "duplicate_scenes": _normalize_duplicate_scenes(data.get("duplicate_scenes"), clips, warnings),
     }
+    if warnings:
+        result["_warnings"] = warnings
+    return result
 
 
 def _consistency_projection(clips: list[dict[str, Any]], config: AppConfig) -> list[dict[str, Any]]:
@@ -322,31 +380,53 @@ def load_entity_consistency(
     clips: list[dict[str, Any]],
     task_prompts: dict[str, str] | None = None,
     context_override: str | None = None,
+    material_key: str | None = None,
 ) -> dict[str, Any] | None:
-    """Return a valid current-lineage report, or None when planning must ignore it."""
-    out_json, out_md = entity_consistency_paths(config, day_label)
-    if not out_json.is_file() or not out_md.is_file():
-        return None
-    try:
-        data = json.loads(out_json.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return None
-        if data.get("_schema_version") != ARTIFACT_SCHEMA_VERSION:
-            return None
-        if data.get("day_label") != day_label:
-            return None
-        current = entity_consistency_lineage_fingerprint(config, clips, task_prompts, context_override)
-        if data.get("_lineage") != current:
-            return None
-        normalized = normalize_entity_consistency(data, clips)
-        return {
-            **normalized,
-            "day_label": day_label,
-            "_schema_version": ARTIFACT_SCHEMA_VERSION,
-            "_lineage": current,
-        }
-    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
-        return None
+    """Return a current-lineage report, or None when planning must ignore it.
+
+    File-scoped reports live under the selected material set, not just the day,
+    so a selected-file run and a day-wide run cannot overwrite each other.
+    """
+    computed_key = material_key or material_set_key(clips)
+    for key in dict.fromkeys((computed_key, None)):
+        out_json, out_md = entity_consistency_paths(config, day_label, key)
+        if not out_json.is_file() or not out_md.is_file():
+            continue
+        try:
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                continue
+            if data.get("_schema_version") != ARTIFACT_SCHEMA_VERSION:
+                continue
+            if data.get("day_label") != day_label:
+                continue
+            stored_key = data.get("material_key")
+            if (key is None and stored_key is not None) or (key is not None and stored_key != key):
+                continue
+            current = entity_consistency_lineage_fingerprint(config, clips, task_prompts, context_override)
+            if data.get("_lineage") != current:
+                continue
+            warnings: list[str] = []
+            normalized = normalize_entity_consistency(data, clips, warnings)
+            if warnings:
+                print(
+                    t(
+                        "task.consistency.warnings",
+                        {"count": len(warnings), "details": "；".join(warnings)},
+                    )
+                )
+            result = {
+                **normalized,
+                "day_label": day_label,
+                "_schema_version": ARTIFACT_SCHEMA_VERSION,
+                "_lineage": current,
+            }
+            if key is not None:
+                result["material_key"] = key
+            return result
+        except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
+            continue
+    return None
 
 
 def _report_markdown(report: dict[str, Any], day_label: str) -> str:
@@ -357,9 +437,22 @@ def _report_markdown(report: dict[str, Any], day_label: str) -> str:
         "",
         t("task.consistency.md_summary", {"entities": len(entities), "duplicates": len(duplicates)}),
         "",
-        t("task.consistency.md_entities_section"),
-        "",
     ]
+    warnings = report.get("_warnings")
+    if isinstance(warnings, list) and warnings:
+        lines.extend(
+            [
+                t("task.consistency.md_warnings"),
+                *(f"- {warning}" for warning in warnings if isinstance(warning, str)),
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            t("task.consistency.md_entities_section"),
+            "",
+        ]
+    )
     if not entities:
         lines.append(t("task.consistency.md_no_entities"))
     for entity in entities:
@@ -415,12 +508,13 @@ def run_entity_consistency(
     )
 
     config.plans_dir.mkdir(parents=True, exist_ok=True)
-    out_json, out_md = entity_consistency_paths(config, day_label)
+    # A selected file set is the scope; do not silently add same-day materials
+    # the user did not select (and then key the report by day alone).
     clips, skipped_inputs, cancelled = _collect_plan_clips(
         config,
         day_label,
         files,
-        filter_by_day=True,
+        filter_by_day=files is None,
         cancel_event=cancel_event,
     )
     if cancelled:
@@ -437,8 +531,10 @@ def run_entity_consistency(
         print(t("task.consistency.no_usable_media"))
         return None
 
-    if files is None and not overwrite and config.analyze.skip_existing and out_json.is_file() and out_md.is_file():
-        existing = load_entity_consistency(config, day_label, clips, task_prompts, context_override)
+    material_key = material_set_key(clips) if files is not None else None
+    out_json, out_md = entity_consistency_paths(config, day_label, material_key)
+    if not overwrite and config.analyze.skip_existing and out_json.is_file() and out_md.is_file():
+        existing = load_entity_consistency(config, day_label, clips, task_prompts, context_override, material_key)
         if existing is not None:
             print(t("task.consistency.skip_existing", {"day": day_label}))
             return existing
@@ -484,22 +580,26 @@ def run_entity_consistency(
         print(t("task.consistency.cancelled"))
         return None
 
+    warnings: list[str] = []
     try:
-        normalized = normalize_entity_consistency(extract_json(text), clips)
+        normalized = normalize_entity_consistency(extract_json(text), clips, warnings)
     except (TypeError, ValueError, json.JSONDecodeError) as exc:
         raise _invalid(str(exc)) from exc
-    report = add_schema_version(
-        {
-            **normalized,
-            "day_label": day_label,
-            "_lineage": entity_consistency_lineage_fingerprint(
-                config,
-                clips,
-                task_prompts,
-                context_override,
-            ),
-        }
-    )
+    if warnings:
+        print(t("task.consistency.warnings", {"count": len(warnings), "details": "；".join(warnings)}))
+    report_data: dict[str, Any] = {
+        **normalized,
+        "day_label": day_label,
+        "_lineage": entity_consistency_lineage_fingerprint(
+            config,
+            clips,
+            task_prompts,
+            context_override,
+        ),
+    }
+    if material_key is not None:
+        report_data["material_key"] = material_key
+    report = add_schema_version(report_data)
     write_json_atomic(out_json, report)
     write_text_atomic(out_md, _report_markdown(report, day_label))
     print(f"  -> {out_md.name}")

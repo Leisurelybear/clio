@@ -60,12 +60,12 @@ CONFIG_DESCRIPTIONS: dict[str, str] = {
     "ai.provider_ttl_min": "已缓存的 AI 提供商过期间隔（分钟），超时后自动关闭重建。0 为永不过期",
     # compress
     "compress.target_size_mb": "压缩体积预算（MB）；0 为 CRF 模式。短片按预算计算，长片受最低码率保护",
-    "compress.max_width": "压缩后视频最大宽度（像素），高度按比例缩放；high 分析建议 960-1280",
+    "compress.max_width": "压缩后视频最大宽度（像素），高度按比例缩放；默认 1280 便于识别招牌文字，640 用于省空间",
     "compress.min_video_kbps": "视频最低目标码率（kbps），长片避免画面细节不足",
     "compress.max_video_kbps": "视频最高目标码率（kbps），短素材避免码率无限升高",
     "compress.fps": (
-        "压缩后视频帧率；默认 15（均衡）。三档参考：5 适合长片与省空间，15 为默认，"
-        "30 适合高速运动或更细的镜头边界；分析模型约按 3 fps 采样，高于 15 收益有限"
+        "压缩后视频帧率；默认 3，与分析模型约 3 fps 的采样率一致。三档参考："
+        "5 适合长片与省空间，3 为默认，30 适合高速运动或更细的镜头边界；高于 15 收益有限"
     ),
     "compress.codec": "视频编码器，默认 libx264",
     "compress.crf": "CRF 压缩质量（0-51，越小质量越高，文件越大）",

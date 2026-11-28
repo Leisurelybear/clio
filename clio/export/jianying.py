@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import platform
 import time
 import uuid
@@ -427,17 +428,32 @@ def _build_tracks(
 
 
 def _draft_fps(materials: dict, ffprobe: str | None) -> int:
-    """Use the first source clip's frame rate; fall back to 30 fps."""
-    if not ffprobe or not materials.get("videos"):
+    """Derive the draft frame rate from every selected material.
+
+    Using only the first clip loses higher-rate sources in a mixed set; an
+    integer draft fps that can carry all of them is the safe timeline base.
+    """
+    videos = materials.get("videos")
+    if not ffprobe or not isinstance(videos, list) or not videos:
         return 30
-    try:
-        details = probe_media_details(Path(materials["videos"][0]["path"]), ffprobe)
-    except (OSError, RuntimeError, ValueError):
+    rates: list[float] = []
+    for material in videos:
+        if not isinstance(material, dict):
+            continue
+        path = material.get("path")
+        if not path:
+            continue
+        try:
+            details = probe_media_details(Path(path), ffprobe)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        fps = details.get("fps")
+        if isinstance(fps, bool) or not isinstance(fps, (int, float)) or not math.isfinite(float(fps)) or fps <= 0:
+            continue
+        rates.append(float(fps))
+    if not rates:
         return 30
-    fps = details.get("fps")
-    if not isinstance(fps, (int, float)) or fps <= 0:
-        return 30
-    return int(round(fps))
+    return max(1, int(round(max(rates))))
 
 
 def _draft_os() -> str:

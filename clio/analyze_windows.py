@@ -50,26 +50,27 @@ def build_analyze_windows(
         overlap = max(0, window_max - 1)
     if duration_sec <= window_max:
         return [AnalyzeWindow(0, 0.0, float(duration_sec))]
-    step = window_max - overlap
-    window_count = 1 + ceil((duration_sec - window_max) / step)
-    if window_count > MAX_ANALYZE_WINDOWS:
+    # Fail closed on pathological overlaps that would have produced an
+    # unreasonable number of sliding windows before the even-split rewrite.
+    raw_step = max(1, window_max - overlap)
+    raw_count = 1 + ceil((duration_sec - window_max) / raw_step)
+    window_count = ceil(duration_sec / window_max)
+    if max(raw_count, window_count) > MAX_ANALYZE_WINDOWS:
         raise ValueError(
             t(
                 "analyze.too_many_windows",
-                {"count": window_count, "max": MAX_ANALYZE_WINDOWS},
+                {"count": max(raw_count, window_count), "max": MAX_ANALYZE_WINDOWS},
             )
         )
-    windows: list[AnalyzeWindow] = []
-    start = 0.0
-    i = 0
-    while start < duration_sec:
-        end = min(start + window_max, duration_sec)
-        windows.append(AnalyzeWindow(i, float(start), float(end)))
-        if end >= duration_sec:
-            break
-        start += step
-        i += 1
-    return windows
+    # Split the whole duration into equal windows. Keep the requested overlap
+    # by shortening the effective overlap when even windows would not fit;
+    # the last window then ends exactly at duration_sec instead of becoming a
+    # tiny tail slice.
+    max_overlap = max(0.0, (window_count * window_max - duration_sec) / (window_count - 1))
+    effective_overlap = min(float(overlap), max_overlap)
+    span = (duration_sec + (window_count - 1) * effective_overlap) / window_count
+    step = span - effective_overlap
+    return [AnalyzeWindow(i, float(i * step), float(min(duration_sec, i * step + span))) for i in range(window_count)]
 
 
 _TIME_KEYS = ("start", "end", "time", "t", "timestamp", "cover_timestamp")
@@ -361,7 +362,7 @@ def merge_timeline_completion(base: dict, completion: dict, gap: TimelineGap) ->
                 deduped.append(item)
             else:
                 deduped[duplicate_index] = _merge_duplicate_item(deduped[duplicate_index], item)
-        out[key] = deduped
+        out[key] = _dedupe_overlapping_items(deduped, [])
 
     _merge_items("timeline")
     _merge_items("key_moments")
@@ -520,9 +521,22 @@ def _overlap_zones(windows: list[tuple[AnalyzeWindow, dict]]) -> list[tuple[floa
     return zones
 
 
+def _time_overlap_ratio(left: dict, right: dict) -> float:
+    """Fraction of the shorter row covered by the other row's time span."""
+    left_start, left_end = _item_start(left), _item_end(left)
+    right_start, right_end = _item_start(right), _item_end(right)
+    shorter = min(left_end - left_start, right_end - right_start)
+    if shorter <= 0:
+        return 0.0
+    overlap = min(left_end, right_end) - max(left_start, right_start)
+    return max(0.0, overlap) / shorter
+
+
 def _dedupe_overlapping_items(items: list[dict], zones: list[tuple[float, float]]) -> list[dict]:
-    def _in_overlap(t: float) -> bool:
-        return any(lo <= t <= hi for lo, hi in zones)
+    def _rows_overlap_zone(left: dict, right: dict) -> bool:
+        lo = max(_item_start(left), _item_start(right))
+        hi = min(_item_end(left), _item_end(right))
+        return any(hi >= zone_lo and lo <= zone_hi for zone_lo, zone_hi in zones)
 
     deduped: list[dict] = []
     for item in items:
@@ -531,9 +545,19 @@ def _dedupe_overlapping_items(items: list[dict], zones: list[tuple[float, float]
         for index in range(len(deduped) - 1, -1, -1):
             previous = deduped[index]
             t_previous = _item_start(previous)
-            if t_item - t_previous > 5:
+            if _item_end(previous) + 0.05 < t_item:
                 break
-            if _in_overlap(t_item) and _in_overlap(t_previous) and _similar_item_text(item, previous):
+            in_overlap_zone = _rows_overlap_zone(previous, item)
+            same_shot = (
+                in_overlap_zone
+                and _time_overlap_ratio(previous, item) > 0.5
+                and (
+                    _similar_item_text(item, previous)
+                    or (abs(t_item - t_previous) <= 0.5 and abs(_item_end(item) - _item_end(previous)) <= 2.0)
+                )
+            )
+            same_nearby_shot = t_item - t_previous <= 5 and in_overlap_zone and _similar_item_text(item, previous)
+            if same_shot or same_nearby_shot:
                 duplicate_index = index
                 break
         if duplicate_index is not None:
@@ -592,6 +616,29 @@ def merge_window_analyses(
         uniq_loc = list(dict.fromkeys(locations))
         base["location"] = uniq_loc[0] if len(uniq_loc) == 1 else " / ".join(uniq_loc)
     base["analyze_windows"] = _window_metadata(windows, overlap_sec)
+    transcript_payloads = [
+        raw["transcript_context"] for _w, raw in windows if isinstance(raw.get("transcript_context"), dict)
+    ]
+    if transcript_payloads:
+        segments: list[dict] = []
+        seen: set[tuple[float, str]] = set()
+        for payload in transcript_payloads:
+            raw_segments = payload.get("segments")
+            if not isinstance(raw_segments, list):
+                continue
+            for segment in raw_segments:
+                if not isinstance(segment, dict):
+                    continue
+                start = _parse_ts(segment.get("start"))
+                key = (round(start, 2) if start is not None else -1.0, str(segment.get("text") or ""))
+                if key in seen:
+                    continue
+                seen.add(key)
+                segments.append(segment)
+        if segments:
+            merged_payload = dict(transcript_payloads[0])
+            merged_payload["segments"] = sorted(segments, key=_item_start)
+            base["transcript_context"] = merged_payload
     return base
 
 

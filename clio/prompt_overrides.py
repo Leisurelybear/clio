@@ -52,6 +52,7 @@ PROMPT_PLACEHOLDERS: dict[str, set[str]] = {
     "refine_script": {"analysis_json", "existing_json"},
     "refine_script_fix": {"fix_instruction", "analysis_json", "existing_json"},
     "transcript_context": {"transcripts_json"},
+    "analyze_transcript_context": {"transcripts_json"},
 }
 
 PROMPT_OPTIONAL_PLACEHOLDERS: dict[str, set[str]] = {

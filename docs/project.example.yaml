@@ -39,7 +39,7 @@ ai:
 
 compress:
   target_size_mb: 5              # 0 = CRF mode using global compress.crf; >0 is a best-effort size budget
-  max_width: 640                # high analysis recommends 960-1280 after re-compress
+  max_width: 1280               # default keeps sign text legible; 640 for fast/long-clip tier
   min_video_kbps: 800           # long clips keep this analysis-quality floor
   max_video_kbps: 8000          # short clips are capped to avoid extreme bitrate
 

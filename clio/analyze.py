@@ -52,6 +52,7 @@ from clio.prompt_overrides import format_prompt_template, resolve_prompt_templat
 from clio.prompts import (
     ANALYSIS_VALIDATION_RETRY_PROMPT,
     ANALYZE_PROMPT,
+    ANALYZE_TRANSCRIPT_CONTEXT,
     DEFAULT_MIN_SEGMENT_SEC,
     ENTITY_CONSISTENCY_CONTEXT,
     PARSE_RETRY_PROMPT,
@@ -1439,9 +1440,11 @@ def analyze_video(
     if scene_context:
         base += "\n\n" + scene_context
     if transcript_context:
-        transcript_template = resolve_prompt_template("transcript_context", TRANSCRIPT_CONTEXT, config)
+        transcript_template = resolve_prompt_template(
+            "analyze_transcript_context", ANALYZE_TRANSCRIPT_CONTEXT, config, task_prompts=task_prompts
+        )
         base += "\n\n" + format_prompt_template(
-            "transcript_context", transcript_template, transcripts_json=transcript_context
+            "analyze_transcript_context", transcript_template, transcripts_json=transcript_context
         )
     system = _system_context(config)
     prompt = _wrap_with_context(base, config, context_override=context_override, include_spec=False)
