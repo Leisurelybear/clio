@@ -503,8 +503,8 @@ it('advances past explicitly disabled optional steps while retaining missing-inp
 });
 
 describe('guided run session persistence', () => {
-  const SESSION_KEY = 'vlog_ui_run_session';
-  const session = () => JSON.parse(localStorage.getItem(SESSION_KEY) || 'null');
+  const sessionKey = () => `vlog_ui_run_session:${state.currentProjectDir}`;
+  const session = () => JSON.parse(localStorage.getItem(sessionKey()) || 'null');
 
   beforeEach(async () => {
     document.body.innerHTML = '';

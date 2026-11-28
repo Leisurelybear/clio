@@ -4,7 +4,7 @@ import copy
 import json
 import subprocess
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import ceil
 from pathlib import Path
 from typing import Any
@@ -78,7 +78,7 @@ from clio.ui.services.run_estimate import (
     voiceover_call,
 )
 from clio.utils import get_duration_sec, plan_day_stem, resolve_binary
-from clio.vmeta import VideoMeta
+from clio.vmeta import VMETA_EXT, VideoMeta
 
 
 def _step_label(name: str) -> str:
@@ -646,6 +646,7 @@ class _PreviewReuse:
     asr_ready: bool
     durations: dict[tuple[Path, Path], float] = field(default_factory=dict)
     upload_warnings: list[str] = field(default_factory=list)
+    metadata_warnings: list[str] = field(default_factory=list)
 
     @property
     def compressed_inputs(self) -> list[Path]:
@@ -697,6 +698,14 @@ def _build_preview_reuse(
         transcripts_dir=config.transcripts_dir,
     )
     index.build()
+
+    # Validate every compressed sidecar once. A corrupt file becomes a warning
+    # on the affected preview rows instead of an exception that 500s the API.
+    metadata_warnings: list[str] = []
+    if config.compressed_dir.is_dir():
+        for compressed in sorted(config.compressed_dir.iterdir()):
+            if compressed.is_file() and compressed.suffix.lower() in VIDEO_EXTENSIONS:
+                _preview_video_meta(compressed, metadata_warnings)
 
     all_analysis_jsons = _analysis_jsons(config, files=files)
     # The voiceover task only sees analyses for videos still in the project.
@@ -751,6 +760,7 @@ def _build_preview_reuse(
         pending_transcript_stems=pending_transcripts,
         asr_ready=asr_ready,
         upload_warnings=upload_warnings,
+        metadata_warnings=metadata_warnings,
     )
 
 
@@ -843,6 +853,12 @@ def build_run_preview(
         )
         if _preview_signature(preview_steps) == before:
             break
+
+    # Attach bad-sidecar warnings after cascade evaluation so they stay
+    # informational (they must not turn a stage into "blocked").
+    if reuse.metadata_warnings:
+        for step in preview_steps:
+            step["warnings"] = [*step.get("warnings", []), *reuse.metadata_warnings]
 
     # Surface empty selection so UI/CLI can prompt migrate / add-videos.
     # Attach once on input, not per-step, so totals.warnings stays step-scoped.
@@ -1273,8 +1289,35 @@ def _file_size(path: Path) -> int:
         return 0
 
 
+def _preview_video_meta(path: Path, warnings: list[str] | None = None) -> VideoMeta | None:
+    """Read a compressed video's sidecar without letting one bad file abort preview.
+
+    ``VideoMeta.read`` swallows malformed JSON, but a syntactically valid file
+    with wrong value types still produces a usable-looking object. Those values
+    are validated here before any step row consumes them, and the offending
+    artifact gets a row-level warning instead of a 500 (R-50).
+    """
+    if not path.with_suffix(VMETA_EXT).is_file():
+        return None
+    meta = VideoMeta.read(path)
+    if meta is not None:
+        try:
+            float(meta.source_duration_sec)
+            duration = float(meta.target_duration_sec)
+            if not isinstance(meta.source_path, str) or not isinstance(meta.target_path, str):
+                raise ValueError("invalid sidecar path fields")
+            if not isinstance(meta.compress_settings, dict):
+                raise ValueError("invalid compress settings")
+            meta = replace(meta, source_duration_sec=float(meta.source_duration_sec), target_duration_sec=duration)
+        except (OSError, ValueError, TypeError, AttributeError):
+            meta = None
+    if meta is None and warnings is not None:
+        warnings.append(t("api.preview_metadata_unreadable", {"name": path.name}))
+    return meta
+
+
 def _analysis_duration_sec(config: AppConfig, compressed: Path, original: Path) -> float:
-    meta = VideoMeta.read(compressed)
+    meta = _preview_video_meta(compressed)
     if meta is not None and meta.target_duration_sec > 0:
         return meta.target_duration_sec
     try:
@@ -1346,7 +1389,7 @@ def _legacy_audio_compress_count(config: AppConfig, *, files: list[str] | None) 
     for compressed in sorted(config.compressed_dir.iterdir()):
         if not compressed.is_file() or compressed.suffix.lower() not in VIDEO_EXTENSIONS:
             continue
-        meta = VideoMeta.read(compressed)
+        meta = _preview_video_meta(compressed)
         if meta is None or meta.compress_settings.get("remove_audio") is not False:
             continue
         source_key = _path_key(meta.source_path)
@@ -1719,10 +1762,10 @@ def _consistency_step(
 ) -> dict[str, Any]:
     if not analysis_jsons:
         return _warning_step("consistency", t("api.preview_missing_analyze_consistency"))
-    total = len(day_labels)
     available_days = discover_day_labels(config)
     running_days: list[str] = []
     blocking_warnings: list[str] = []
+    applicable_days = 0
     for scoped_day in day_labels:
         out_json, out_md = entity_consistency_paths(config, scoped_day)
         clips, _, _ = _collect_plan_clips(
@@ -1733,6 +1776,9 @@ def _consistency_step(
             if scope_warning is not None:
                 blocking_warnings.append(scope_warning)
                 continue
+        # A day with no usable material is not_applicable: it must not be
+        # counted in the row's total or charged as a planned call (R-49).
+        applicable_days += 1
         if (
             force
             or files is not None
@@ -1742,9 +1788,9 @@ def _consistency_step(
     usage = estimate_usage(config, (consistency_call() for _ in running_days))
     return _step(
         "consistency",
-        total=total,
+        total=applicable_days,
         will_run=len(running_days),
-        will_skip=total - len(running_days),
+        will_skip=applicable_days - len(running_days),
         warnings=blocking_warnings,
         blocking=bool(blocking_warnings),
         usage=usage,
@@ -1792,11 +1838,14 @@ def _plan_step(
 ) -> dict[str, Any]:
     if not analysis_jsons:
         return _warning_step("plan", t("api.preview_missing_analyze_plan"))
-    total = len(day_labels)
-    filter_by_day = _resolve_filter_by_day(config, files, None)
+    # Without an explicit file selection the requested day defines the usable
+    # material, even in a single-day project: a day with no clips is not
+    # applicable and must not be charged as a plan (R-49).
+    filter_by_day = files is None or _resolve_filter_by_day(config, files, None)
     available_days = discover_day_labels(config)
     running_days: list[str] = []
     blocking_warnings: list[str] = []
+    applicable_days = 0
     for scoped_day in day_labels:
         safe_day = plan_day_stem(scoped_day)
         plan_json = config.plans_dir / f"{safe_day}_plan.json"
@@ -1814,6 +1863,9 @@ def _plan_step(
             if scope_warning is not None:
                 blocking_warnings.append(scope_warning)
                 continue
+        # No material means no plan work at all; leave the row not_applicable
+        # with a zero count instead of charging a phantom day (R-49).
+        applicable_days += 1
         lineage = _plan_lineage_fingerprint(
             config, clips, day_label=scoped_day, task_prompts=task_prompts, context_override=context_override
         )
@@ -1828,9 +1880,9 @@ def _plan_step(
     usage = estimate_usage(config, calls)
     return _step(
         "plan",
-        total=total,
+        total=applicable_days,
         will_run=len(running_days),
-        will_skip=total - len(running_days),
+        will_skip=applicable_days - len(running_days),
         warnings=blocking_warnings,
         blocking=bool(blocking_warnings),
         usage=usage,
@@ -1949,8 +2001,11 @@ def _step(
 
 
 def _analysis_jsons(config: AppConfig, files: list[str] | None = None) -> list[Path]:
-    texts_dirs = _find_texts_dirs(config.texts_dir)
-    paths = sorted(path for texts_dir in texts_dirs for path in texts_dir.iterdir() if path.suffix.lower() == ".json")
+    # Only the configured texts directory is an input. A nested directory with
+    # the same name under output is never adopted as a fallback (R-51).
+    if not config.texts_dir.is_dir():
+        return []
+    paths = sorted(path for path in config.texts_dir.iterdir() if path.suffix.lower() == ".json")
     if not paths:
         return []
     # Re-analysis can leave two artifacts for the same source identity under
@@ -1963,15 +2018,6 @@ def _analysis_jsons(config: AppConfig, files: list[str] | None = None) -> list[P
     # missing so label/plan rows can report them as skipped instead of silently
     # dropping them. Planning scopes continue to use ``resolved.analyses``.
     return resolved.all_deduplicated_analyses
-
-
-def _find_texts_dirs(texts_dir: Path) -> list[Path]:
-    if texts_dir.is_dir():
-        return [texts_dir]
-    output_dir = texts_dir.parent
-    if not output_dir.is_dir():
-        return []
-    return sorted(path for path in output_dir.rglob(texts_dir.name) if path.is_dir())
 
 
 def _filter_stem_paths(paths: list[Path], selected: MediaSelection | None, *, artifact: bool = False) -> list[Path]:

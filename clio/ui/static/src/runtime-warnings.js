@@ -2,7 +2,8 @@ import { registerNotification } from './notification-center.js';
 import { state } from './state.js';
 import { hasKey, onLocaleChange, t } from './i18n.js';
 
-const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '']);
+// Browsers report an IPv6 loopback host as bracketed in location.hostname.
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]', '']);
 const WARNING_STATE_KEY = 'clio.runtime-warning-state.v1';
 
 function taskLabel(name) {
@@ -16,6 +17,16 @@ function isLocalHost(hostname) {
 
 function warningScope() {
   return String(state.currentProjectDir || state.currentProjectName || 'global');
+}
+
+/**
+ * Stable identity from the warning id and its raw parameters. Translation text
+ * must never take part: switching locale must not create a second notification
+ * or increment the occurrence count for the same underlying condition.
+ */
+function warningIdentity(warning) {
+  const params = warning.params && typeof warning.params === 'object' ? warning.params : {};
+  return `${warning.id}:${JSON.stringify(params)}`;
 }
 
 function warningOccurrences(warnings) {
@@ -33,10 +44,11 @@ function warningOccurrences(warnings) {
   const occurrences = new Map();
   for (const warning of warnings) {
     const key = `${scope}:${warning.id}`;
-    const previous = stored[key] || { occurrence: 0, active: false, text: '' };
-    const changed = previous.text && previous.text !== warning.text;
+    const identity = warningIdentity(warning);
+    const previous = stored[key] || { occurrence: 0, active: false, identity };
+    const changed = previous.identity && previous.identity !== identity;
     const occurrence = previous.occurrence + (previous.active && !changed ? 0 : 1);
-    stored[key] = { occurrence, active: true, text: warning.text, seen_at: Date.now() };
+    stored[key] = { occurrence, active: true, identity, text: warning.text, seen_at: Date.now() };
     occurrences.set(warning.id, occurrence);
   }
   const entries = Object.entries(stored).sort((a, b) => (b[1]?.seen_at || 0) - (a[1]?.seen_at || 0));
@@ -66,6 +78,7 @@ function buildRuntimeWarnings({
       id: 'debug-prompt',
       level: 'warning',
       text: t('runtime.warn.debug_prompt'),
+      params: { enabled: true },
     });
   }
 
@@ -78,6 +91,7 @@ function buildRuntimeWarnings({
       id: 'ai-tasks-unbound',
       level: 'danger',
       text: t('runtime.warn.ai_tasks_unbound', { names }),
+      params: { names: unboundTasks.filter(Boolean).join(',') },
       action: { id: 'go-settings-tasks', label: t('runtime.action.go_global_binding') },
     });
   }
@@ -88,6 +102,7 @@ function buildRuntimeWarnings({
       id: 'deps-keys-missing',
       level: 'danger',
       text: t('runtime.warn.deps_keys_missing', { names }),
+      params: { names: missingKeys.map((k) => k.provider || '').filter(Boolean).join(',') },
       action: { id: 'go-settings-keys', label: t('runtime.action.go_settings') },
     });
   }
@@ -98,12 +113,14 @@ function buildRuntimeWarnings({
         id: 'lan-host',
         level: 'warning',
         text: t('runtime.warn.lan_host', { hostname }),
+        params: { hostname },
       });
     } else {
       warnings.push({
         id: 'lan-no-token',
         level: 'danger',
         text: t('runtime.warn.lan_no_token', { hostname }),
+        params: { hostname },
       });
     }
   }
@@ -122,6 +139,10 @@ function buildRuntimeWarnings({
       text: sample
         ? t('runtime.warn.cut_orphaned_bak_sample', { sample: `${sample}${more}` })
         : t('runtime.warn.cut_orphaned_bak_count', { count: orphans.length }),
+      params: {
+        names: orphans.slice(0, 3).map((o) => o.name || o.target || '').filter(Boolean).join(','),
+        count: orphans.length,
+      },
       action: { id: 'restore-cut-backups', label: t('runtime.action.restore_backups') },
     });
   }
@@ -131,6 +152,7 @@ function buildRuntimeWarnings({
       id: 'ffmpeg-missing',
       level: 'warning',
       text: ffmpegDeps.detail || t('runtime.warn.ffmpeg_missing'),
+      params: { detail: ffmpegDeps.detail || '' },
       action: { id: 'show-ffmpeg-help', label: t('runtime.action.how_to_install') },
     });
   }
@@ -198,7 +220,7 @@ function updateRuntimeWarnings(config, opts = {}) {
       title: t('runtime.warn.title'),
       sourceType: 'runtime_warning',
       sourceId: `${warning.id}:${occurrence}`,
-      dedupeKey: `runtime-warning:${warningScope()}:${warning.id}:${occurrence}:${warning.text}`,
+      dedupeKey: `runtime-warning:${warningScope()}:${warningIdentity(warning)}:${occurrence}`,
       data: {
         action_id: warning.action?.id || null,
         warning_id: warning.id,
@@ -214,4 +236,4 @@ onLocaleChange(() => {
   }
 });
 
-export { buildRuntimeWarnings, renderRuntimeWarnings, updateRuntimeWarnings, warningOccurrences };
+export { buildRuntimeWarnings, renderRuntimeWarnings, updateRuntimeWarnings, warningIdentity, warningOccurrences };
