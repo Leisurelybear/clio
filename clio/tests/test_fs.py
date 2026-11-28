@@ -96,13 +96,13 @@ class TestHandleGetFsVideos:
         handler._send_json.assert_called_once_with({"error": "path is required"}, 400)
 
     def test_access_denied(self, monkeypatch):
-        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p: False)
+        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p, *a, **kw: False)
         handler = MagicMock()
         handle_get_fs_videos(handler, {"path": ["C:\\Windows"]})
         handler._send_json.assert_called_once_with({"error": "access denied"}, 403)
 
     def test_non_directory_returns_400(self, tmp_path, monkeypatch):
-        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p: True)
+        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p, *a, **kw: True)
         f = tmp_path / "file.txt"
         f.write_bytes(b"")
         handler = MagicMock()
@@ -110,7 +110,7 @@ class TestHandleGetFsVideos:
         handler._send_json.assert_called_once_with({"error": "not a directory"}, 400)
 
     def test_lists_video_files_only(self, tmp_path, monkeypatch):
-        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p: True)
+        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p, *a, **kw: True)
         (tmp_path / "a.mp4").write_bytes(b"")
         (tmp_path / "b.mov").write_bytes(b"")
         (tmp_path / "c.txt").write_bytes(b"")
@@ -127,7 +127,7 @@ class TestHandleGetFsVideos:
         assert payload["parent"] == str(tmp_path.parent)
 
     def test_includes_file_sizes(self, tmp_path, monkeypatch):
-        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p: True)
+        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p, *a, **kw: True)
         f = tmp_path / "v.mp4"
         f.write_bytes(b"x" * 1234)
         handler = MagicMock()
@@ -136,7 +136,7 @@ class TestHandleGetFsVideos:
         assert payload["files"][0]["size"] == 1234
 
     def test_permission_error_returns_403(self, monkeypatch):
-        def mock_is_allowed(resolved):
+        def mock_is_allowed(resolved, *a, **kw):
             raise PermissionError("access denied")
 
         monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", mock_is_allowed)
@@ -182,7 +182,7 @@ class TestHandleGetFsEntries:
         )
 
     def test_lists_dirs_and_filters_video_files(self, tmp_path, monkeypatch):
-        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p: True)
+        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p, *a, **kw: True)
         (tmp_path / "b-dir").mkdir()
         (tmp_path / "a-dir").mkdir()
         (tmp_path / "clip.mp4").write_bytes(b"video")
@@ -199,7 +199,7 @@ class TestHandleGetFsEntries:
 
     def test_empty_path_uses_config_scope_base(self, tmp_path, monkeypatch):
         monkeypatch.setattr("sys.platform", "linux")
-        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p: True)
+        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p, *a, **kw: True)
         config_dir = tmp_path / "settings"
         config_dir.mkdir()
         handler = MagicMock()
@@ -212,7 +212,7 @@ class TestHandleGetFsEntries:
         assert payload["path"] == str(config_dir.resolve())
 
     def test_file_initial_path_opens_parent(self, tmp_path, monkeypatch):
-        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p: True)
+        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p, *a, **kw: True)
         file_path = tmp_path / "tool.bin"
         file_path.write_bytes(b"x")
         handler = MagicMock()
@@ -225,7 +225,7 @@ class TestHandleGetFsEntries:
         assert payload["selected_path"] == str(file_path.resolve())
 
     def test_relative_path_uses_project_scope(self, tmp_path, monkeypatch):
-        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p: True)
+        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p, *a, **kw: True)
         project_dir = tmp_path / "project"
         output_dir = project_dir / "output"
         output_dir.mkdir(parents=True)
@@ -243,7 +243,7 @@ class TestHandleGetFsEntries:
         assert payload["path"] == str(output_dir.resolve())
 
     def test_relative_path_uses_config_scope(self, tmp_path, monkeypatch):
-        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p: True)
+        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p, *a, **kw: True)
         config_dir = tmp_path / "settings"
         logs_dir = config_dir / "logs"
         logs_dir.mkdir(parents=True)
@@ -307,20 +307,20 @@ class TestHandlePostFsMkdir:
         handler._send_json.assert_called_once_with({"ok": False, "error": "invalid name"}, 400)
 
     def test_parent_not_allowed_returns_403(self, monkeypatch):
-        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p: False)
+        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p, *a, **kw: False)
         handler = MagicMock()
         handle_post_fs_mkdir(handler, {"parent": "/tmp", "name": "newdir"})
         handler._send_json.assert_called_once_with({"ok": False, "error": "access denied"}, 403)
 
     def test_new_dir_not_allowed_returns_403(self, tmp_path, monkeypatch):
         """New dir resolves outside the allowed tree after symlink."""
-        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p: p == tmp_path.resolve())
+        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p, *a, **kw: p == tmp_path.resolve())
         handler = MagicMock()
         handle_post_fs_mkdir(handler, {"parent": str(tmp_path), "name": "newdir"})
         handler._send_json.assert_called_once_with({"ok": False, "error": "access denied"}, 403)
 
     def test_os_error_returns_500(self, monkeypatch):
-        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p: True)
+        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p, *a, **kw: True)
 
         def mock_mkdir(*a, **kw):
             raise OSError("permission denied")
@@ -360,19 +360,19 @@ class TestHandlePostFsReveal:
         handler._send_json.assert_called_once_with({"ok": False, "error": "path is required"}, 400)
 
     def test_access_denied(self, monkeypatch):
-        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p: False)
+        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p, *a, **kw: False)
         handler = MagicMock()
         handle_post_fs_reveal(handler, {"path": "/etc"})
         handler._send_json.assert_called_once_with({"ok": False, "error": "access denied"}, 403)
 
     def test_missing_path_on_disk(self, tmp_path, monkeypatch):
-        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p: True)
+        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p, *a, **kw: True)
         handler = MagicMock()
         handle_post_fs_reveal(handler, {"path": str(tmp_path / "missing.txt")})
         handler._send_json.assert_called_once_with({"ok": False, "error": "path not found"}, 400)
 
     def test_opens_file(self, tmp_path, monkeypatch):
-        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p: True)
+        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p, *a, **kw: True)
         file_path = tmp_path / "clip.mp4"
         file_path.write_bytes(b"x")
         opened: list[Path] = []
@@ -390,7 +390,7 @@ class TestHandlePostFsReveal:
         assert handler._send_json.call_args.args[0]["ok"] is True
 
     def test_opens_directory(self, tmp_path, monkeypatch):
-        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p: True)
+        monkeypatch.setattr("clio.ui.routes.fs._is_allowed_path", lambda p, *a, **kw: True)
         opened: list[Path] = []
 
         def fake_reveal(path: Path) -> Path:

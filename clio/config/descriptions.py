@@ -11,7 +11,7 @@ CONFIG_DESCRIPTIONS: dict[str, str] = {
     "proxy.enabled": "是否启用代理（访问 Gemini 等需要）",
     "proxy.url": "代理地址，如 socks5://localhost:1080",
     # server
-    "server.api_token": "Web UI API 访问令牌；本地模式留空即可，非本地访问会自动生成",
+    "server.api_token": "Web UI API 访问令牌；留空也会自动生成，本地访问同样需要令牌",
     "server.task_retention_days": "任务中心历史保留天数，仅清理已结束的任务",
     "server.task_max_terminal_tasks": "任务中心最多保留的已结束任务数量",
     "server.task_cleanup_interval_min": "任务中心清理间隔（分钟）",

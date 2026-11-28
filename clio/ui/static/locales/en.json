@@ -675,7 +675,7 @@
   "settings.desc.server.access_log_body_bytes": "Max bytes captured from request/response bodies; 0 disables capture, max 4096",
   "settings.desc.server.access_log_mode": "HTTP access log level: off, errors only, business API only, or everything",
   "settings.desc.server.access_log_slow_ms": "Slow request threshold in milliseconds; slower requests are always logged",
-  "settings.desc.server.api_token": "Web UI API token; leave empty for localhost, non-local access generates one",
+  "settings.desc.server.api_token": "Web UI API token; generated even when left empty, loopback access requires it too",
   "settings.desc.server.log_retention_days": "Days of hourly logs to keep; 0 keeps them forever",
   "settings.desc.server.task_cleanup_interval_min": "Task Center cleanup interval in minutes",
   "settings.desc.server.task_max_terminal_tasks": "Maximum finished tasks retained in Task Center",

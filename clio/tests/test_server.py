@@ -16,6 +16,7 @@ import pytest
 from clio.task_center.manager import TaskManager
 from clio.task_center.models import TaskKind
 from clio.task_center.store import TaskStore
+from clio.ui.handler_security import API_TOKEN_COOKIE
 from clio.ui.server import (
     MAX_JSON_BODY_BYTES,
     SECURITY_HEADERS,
@@ -1281,6 +1282,43 @@ class TestAuth:
         handler.do_POST()
         handler.send_response.assert_called_once_with(401)
 
+    @patch("clio.ui.server.handle_get_env")
+    def test_loopback_get_without_token_returns_401(self, mock_fn, auth_cls):
+        """Loopback APIs reject unauthenticated reads of sensitive data."""
+        handler = _build_handler(auth_cls, path="/api/env")
+        handler.do_GET()
+        handler.send_response.assert_called_once_with(401)
+        mock_fn.assert_not_called()
+
+    @patch("clio.ui.server.handle_get_env")
+    def test_loopback_get_with_token_returns_200(self, mock_fn, auth_cls):
+        handler = _build_handler(auth_cls, path="/api/env?token=test-token-789")
+        handler.do_GET()
+        mock_fn.assert_called_once()
+
+    @patch("clio.ui.server.handle_get_env")
+    def test_loopback_get_accepts_auth_cookie(self, mock_fn, auth_cls):
+        handler = _build_handler(auth_cls, path="/api/env")
+        handler.headers.get.side_effect = lambda key, default=None: (
+            f"{API_TOKEN_COOKIE}=test-token-789" if key == "Cookie" else default
+        )
+        handler.do_GET()
+        mock_fn.assert_called_once()
+
+    def test_token_validation_sets_httponly_samesite_cookie(self, monkeypatch, handler_cls):
+        """A URL token is exchanged once for a hardened auth cookie."""
+        monkeypatch.setattr(handler_cls, "_api_token", "test-token-789")
+        handler = _build_response_handler(handler_cls)
+        handler.path = "/api/env?token=test-token-789"
+        handler.headers = MagicMock()
+        handler.headers.get.return_value = None
+
+        assert handler._require_auth() is True
+        handler._send_json({"ok": True})
+
+        head = _response_head(handler)
+        assert f"Set-Cookie: {API_TOKEN_COOKIE}=test-token-789; Path=/; HttpOnly; SameSite=Strict" in head
+
     # --- No auth needed for default (empty token) ---
 
     def test_unprotected_default_no_auth(self, handler_cls):
@@ -1551,10 +1589,10 @@ class TestRunPortErrors:
         ("host", "expected_token", "expected_local_session"),
         [
             ("0.0.0.0", "generated-token", False),
-            ("127.0.0.1", "", True),
+            ("127.0.0.1", "generated-token", True),
         ],
     )
-    def test_blank_token_is_normalized_by_access_mode(self, monkeypatch, host, expected_token, expected_local_session):
+    def test_token_is_generated_for_every_bind(self, monkeypatch, capsys, host, expected_token, expected_local_session):
         from clio.ui import server
 
         active = self._active_config()
@@ -1576,4 +1614,23 @@ class TestRunPortErrors:
         assert make_handler.call_args.kwargs["enforce_local_session"] is expected_local_session
         assert make_handler.call_args.kwargs["enforce_json_content_type"] is True
         assert make_handler.call_args.kwargs["enforce_request_origin"] is True
+        assert f"http://{host}:8800/?token={expected_token}" in capsys.readouterr().out
         bound_server.serve_forever.assert_called_once_with()
+
+    def test_port_zero_token_url_uses_bound_port(self, monkeypatch, capsys):
+        from clio.ui import server
+
+        active = self._active_config()
+        bound_server = MagicMock()
+        bound_server.server_address = ("127.0.0.1", 9123)
+        monkeypatch.setattr(server, "install_hooks", lambda: None)
+        monkeypatch.setattr(server, "resolve_last_project_config", lambda *_a, **_k: active)
+        monkeypatch.setattr(server, "auto_reindex_if_needed", lambda *_a, **_k: False)
+        monkeypatch.setattr(server, "make_handler", lambda *_a, **_k: MagicMock())
+        monkeypatch.setattr(server, "BoundedThreadingHTTPServer", lambda *_a, **_k: bound_server)
+        monkeypatch.setattr(server, "shutdown_task_manager", lambda *_a, **_k: None)
+        monkeypatch.setattr(server, "before_stop", lambda: None)
+        monkeypatch.setattr(server.secrets, "token_urlsafe", lambda _size: "generated-token")
+
+        assert server.run(active, host="127.0.0.1", port=0, open_browser=False) == 0
+        assert "http://127.0.0.1:9123/?token=generated-token" in capsys.readouterr().out

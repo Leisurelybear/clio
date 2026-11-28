@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from clio.i18n import t
+from clio.ui.routes.fs import is_handler_path_allowed
 from clio.ui.services.file_service import _create_project_yaml, _save_atomic
 from clio.ui.services.project_service import (
     _add_to_registry,
@@ -94,6 +95,11 @@ def handle_get_projects(handler: HandlerProtocol, qs: dict[str, Any]) -> None:
 def handle_put_project(handler: HandlerProtocol, qs: dict[str, Any], obj: dict) -> None:
     """Handle PUT /api/project."""
     proj_dir = handler._resolve_project_dir(qs)
+    if not is_handler_path_allowed(handler, proj_dir):
+        return handler._send_json({"ok": False, "error": "access denied"}, 403)
+    output_dir_raw = _clean_text(obj.get("output_dir"))
+    if output_dir_raw and not is_handler_path_allowed(handler, output_dir_raw):
+        return handler._send_json({"ok": False, "error": "access denied"}, 403)
     proj_file = proj_dir / "project.json"
     data = _load_project_json(proj_dir)
     merged = {**handler.DEFAULT_PROJECT, **data, **obj}
@@ -124,6 +130,8 @@ def handle_post_project_create(handler: HandlerProtocol, obj: dict) -> None:
     input_path = Path(project_dir_raw)
     if not input_path.is_dir():
         return handler._send_json({"ok": False, "error": f"project_dir not found: {project_dir_raw}"}, 400)
+    if not is_handler_path_allowed(handler, input_path):
+        return handler._send_json({"ok": False, "error": "access denied"}, 403)
     proj_file = input_path / "project.json"
     if proj_file.is_file():
         return handler._send_json(
@@ -131,6 +139,8 @@ def handle_post_project_create(handler: HandlerProtocol, obj: dict) -> None:
             409,
         )
     proj_out = Path(output_dir_raw) if output_dir_raw else input_path / "output"
+    if output_dir_raw and not is_handler_path_allowed(handler, proj_out):
+        return handler._send_json({"ok": False, "error": "access denied"}, 403)
     now = datetime.datetime.now().isoformat(timespec="seconds")
     proj_data = {
         "name": name,
@@ -180,6 +190,8 @@ def handle_post_project_add(handler: HandlerProtocol, obj: dict) -> None:
             {"ok": False, "error": t("api.project_dir_missing", {"path": project_dir_raw})},
             400,
         )
+    if not is_handler_path_allowed(handler, input_path):
+        return handler._send_json({"ok": False, "error": "access denied"}, 403)
     proj_file = input_path / "project.json"
     if not proj_file.is_file():
         # Auto-create project.json + project.yaml (similar to create project)

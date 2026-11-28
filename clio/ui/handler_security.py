@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import hmac
-from typing import Literal, Protocol, overload
+from typing import Any, Literal, Protocol, overload
 from urllib.parse import parse_qs, urlparse
 
 LocalSessionError = Literal["api.invalid_host", "api.invalid_origin"]
+
+# Set after a query/Bearer token is accepted so later API/SSE requests need no
+# token in the URL. HttpOnly keeps it away from page scripts.
+API_TOKEN_COOKIE = "clio_api_token"
 
 
 class HeaderLookup(Protocol):
@@ -19,17 +23,41 @@ class HeaderLookup(Protocol):
     def get(self, key: str, default: str | None = None) -> str | None: ...
 
 
+def _header_text(headers: HeaderLookup, key: str) -> str:
+    value = headers.get(key, "")
+    return value if isinstance(value, str) else ""
+
+
+def _token_matches(provided: Any, token: str) -> bool:
+    return isinstance(provided, str) and len(provided) == len(token) and hmac.compare_digest(provided, token)
+
+
+def _cookie_token(headers: HeaderLookup) -> str | None:
+    for part in _header_text(headers, "Cookie").split(";"):
+        name, sep, value = part.strip().partition("=")
+        if sep and name == API_TOKEN_COOKIE:
+            return value.strip().strip('"')
+    return None
+
+
+def api_token_source(headers: HeaderLookup, path: str, token: str | None) -> str | None:
+    """Return how the request authenticated: bearer/query/cookie/none, or None."""
+    if not token:
+        return "none"
+    auth = _header_text(headers, "Authorization")
+    if auth.startswith("Bearer ") and _token_matches(auth[7:], token):
+        return "bearer"
+    query_token = parse_qs(urlparse(path).query).get("token", [None])[0]
+    if _token_matches(query_token, token):
+        return "query"
+    if _token_matches(_cookie_token(headers), token):
+        return "cookie"
+    return None
+
+
 def has_valid_api_token(headers: HeaderLookup, path: str, token: str | None) -> bool:
     """Return whether a request carries the configured API token."""
-    if not token:
-        return True
-    auth = headers.get("Authorization", "")
-    if isinstance(auth, str) and auth.startswith("Bearer "):
-        provided = auth[7:]
-        if isinstance(provided, str) and len(provided) == len(token) and hmac.compare_digest(provided, token):
-            return True
-    query_token = parse_qs(urlparse(path).query).get("token", [None])[0]
-    return isinstance(query_token, str) and len(query_token) == len(token) and hmac.compare_digest(query_token, token)
+    return api_token_source(headers, path, token) is not None
 
 
 def validate_request_origin(
