@@ -1555,3 +1555,165 @@ class TestRunAnalyzeAll:
         assert records == []
         assert records.failed == 0
         assert calls == 1
+
+
+def _add_source_at(cfg: AppConfig, path: Path) -> Path:
+    """Register a source video at an arbitrary path in the project selection."""
+    from clio.tasks._video_loader import load_selected_videos, save_selected_videos
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\x00" * 1000)
+    selected = load_selected_videos(cfg.project_dir)
+    if path.resolve() not in {item.resolve() for item in selected}:
+        selected.append(path)
+    save_selected_videos(cfg.project_dir, selected)
+    return path
+
+
+def _compressed_with_meta(source: Path, cfg: AppConfig, name: str) -> Path:
+    compressed = cfg.compressed_dir / name
+    compressed.write_bytes(b"\x00" * 1000)
+    VideoMeta.build(source, compressed, 60.0, 60.0).write(compressed)
+    return compressed
+
+
+def _mock_single_analyze(monkeypatch, seen: list[str]) -> None:
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr("clio.tasks.analyze.get_duration_sec", lambda *a, **kw: 60.0)
+
+    def _fake(path, *args, **kwargs):
+        seen.append(Path(path).name)
+        return {"title": "x", "summary": "s", "location": "L"}
+
+    monkeypatch.setattr("clio.tasks.analyze.analyze_video", _fake)
+
+
+def test_single_file_rerun_matches_exact_source_not_prefix(monkeypatch, tmp_path: Path):
+    """R-01: IMG_1 must never inherit IMG_12's compressed artifact."""
+    from clio.tasks.analyze import _collect_single_file_items
+
+    cfg = _cfg(tmp_path)
+    src1 = _add_source_at(cfg, cfg.project_dir / "IMG_0001.mp4")
+    src12 = _add_source_at(cfg, cfg.project_dir / "IMG_0012.mp4")
+    comp1 = _compressed_with_meta(src1, cfg, "001_IMG_0001.mp4")
+    comp12 = _compressed_with_meta(src12, cfg, "002_IMG_0012.mp4")
+
+    assert [(p.name, s.name, idx) for p, s, idx in _collect_single_file_items(src1, cfg)] == [
+        (comp1.name, src1.name, "001")
+    ]
+    assert [(p.name, s.name, idx) for p, s, idx in _collect_single_file_items(src12, cfg)] == [
+        (comp12.name, src12.name, "002")
+    ]
+
+    seen: list[str] = []
+    _mock_single_analyze(monkeypatch, seen)
+    records = run_analyze_all(cfg, single_file=src1)
+    assert seen == [comp1.name]
+    assert len(records) == 1
+    assert records[0].source_path.resolve() == src1.resolve()
+    assert records[0].analysis is not None
+    assert records[0].analysis["source_file"] == src1.name
+
+    seen.clear()
+    records12 = run_analyze_all(cfg, single_file=src12)
+    assert seen == [comp12.name]
+    assert len(records12) == 1
+    assert records12[0].source_path.resolve() == src12.resolve()
+    assert records12[0].analysis is not None
+    assert records12[0].analysis["source_file"] == src12.name
+
+
+def test_single_file_rerun_same_name_in_two_dirs(monkeypatch, tmp_path: Path):
+    """R-01: same basename in different dirs must use sidecar source paths."""
+    from clio.tasks.analyze import _collect_single_file_items
+    from clio.vmeta import SegmentEntry, VideoIndex
+
+    cfg = _cfg(tmp_path)
+    src_a = _add_source_at(cfg, tmp_path / "camA" / "IMG_0001.MP4")
+    src_b = _add_source_at(cfg, tmp_path / "camB" / "IMG_0001.MP4")
+    comp_a = _compressed_with_meta(src_a, cfg, "001_IMG_0001.mp4")
+    comp_b = _compressed_with_meta(src_b, cfg, "002_IMG_0001.mp4")
+
+    # Both sources share a stem, so their .vindex file collides on disk. It
+    # belongs to src_a and must not capture src_b's rerun.
+    VideoIndex.build(
+        src_a,
+        60.0,
+        [
+            SegmentEntry(
+                index="001",
+                filename=comp_a.name,
+                offset_sec=0.0,
+                duration_sec=60.0,
+                segment_number=1,
+                total_segments=1,
+            )
+        ],
+    ).write(cfg.compressed_dir)
+
+    assert [(p.name, s.name, idx) for p, s, idx in _collect_single_file_items(src_a, cfg)] == [
+        (comp_a.name, src_a.name, "001")
+    ]
+    assert [(p.name, s.name, idx) for p, s, idx in _collect_single_file_items(src_b, cfg)] == [
+        (comp_b.name, src_b.name, "002")
+    ]
+
+    seen: list[str] = []
+    _mock_single_analyze(monkeypatch, seen)
+    records = run_analyze_all(cfg, single_file=src_b)
+    assert seen == [comp_b.name]
+    assert len(records) == 1
+    assert records[0].source_path.resolve() == src_b.resolve()
+    assert records[0].analysis is not None
+    assert records[0].analysis["source_file"] == src_b.name
+
+
+def test_single_file_unresolved_identity_raises_numbered_error(tmp_path: Path):
+    """R-01: missing or ambiguous artifacts must fail loudly, not guess."""
+    from clio.tasks.analyze import _collect_single_file_items
+
+    cfg = _cfg(tmp_path)
+    missing = _add_source_at(cfg, cfg.project_dir / "IMG_0002.mp4")
+    with pytest.raises(RuntimeError, match=r"E-R01"):
+        _collect_single_file_items(missing, cfg)
+
+    src_a = _add_source_at(cfg, tmp_path / "dupA" / "IMG_0003.mp4")
+    src_b = _add_source_at(cfg, tmp_path / "dupB" / "IMG_0003.mp4")
+    for name in ("001_IMG_0003.mp4", "002_IMG_0003.mp4"):
+        (cfg.compressed_dir / name).write_bytes(b"\x00" * 1000)
+    with pytest.raises(RuntimeError, match=r"E-R01"):
+        _collect_single_file_items(src_a, cfg)
+    with pytest.raises(RuntimeError, match=r"E-R01"):
+        _collect_single_file_items(src_b, cfg)
+
+
+def test_analysis_user_save_during_ai_is_backed_up_and_preserved(monkeypatch, tmp_path: Path):
+    """R-02: the analyze finalize writeback must not clobber a mid-AI save."""
+    from clio.artifact_guard import mark_user_edited
+
+    cfg = _cfg(tmp_path)
+    source = _add_original(cfg, "GL010695.mp4")
+    compressed = cfg.compressed_dir / "001_GL010695.mp4"
+    compressed.write_bytes(b"video")
+    VideoMeta.build(source, compressed, 60.0, 60.0).write(compressed)
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr("clio.tasks.analyze.get_duration_sec", lambda *a, **kw: 60.0)
+
+    target = cfg.texts_dir / "001_Fresh.json"
+
+    def _user_saves_during_ai(*args, **kwargs):
+        edited = {"title": "Fresh", "source_file": source.name, "voiceover": "user saved during AI"}
+        mark_user_edited(edited, edited_at="2026-11-28T00:00:00Z")
+        target.write_text(json.dumps(edited), encoding="utf-8")
+        return {"title": "Fresh", "summary": "s", "location": "L"}
+
+    monkeypatch.setattr("clio.tasks.analyze.analyze_video", _user_saves_during_ai)
+    records = run_analyze_all(cfg)
+
+    assert len(records) == 1
+    preserved = json.loads(target.read_text(encoding="utf-8"))
+    assert preserved["_user_edited"] is True
+    assert preserved["voiceover"] == "user saved during AI"
+    backups = sorted(cfg.texts_dir.glob("001_Fresh.json.bak.*"))
+    assert len(backups) == 1
+    assert json.loads(backups[0].read_text(encoding="utf-8"))["voiceover"] == "user saved during AI"
