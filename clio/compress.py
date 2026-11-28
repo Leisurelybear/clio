@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import os
+import subprocess
 import tempfile
 import threading
 from collections.abc import Callable
@@ -12,7 +13,7 @@ from typing import Any, Literal
 from clio.config import AppConfig
 from clio.i18n import t
 from clio.log import format_size, timed
-from clio.utils import get_duration_sec, probe_media_details, resolve_binary, run_ffmpeg
+from clio.utils import get_duration_sec, probe_media_details, resolve_binary, run_ffmpeg, run_subprocess
 
 ProgressCB = Callable[[float, float], None]  # (current_sec, total_sec)
 AUDIO_BITRATE = 64_000
@@ -22,6 +23,8 @@ ANALYSIS_WIDTH_MAX = 1280
 ANALYSIS_FPS_MIN = 2
 ANALYSIS_FPS_MAX = 5
 _HDR_COLOR_TRANSFERS = frozenset({"arib-std-b67", "smpte2084"})
+_FILTER_CACHE: dict[str, frozenset[str]] = {}
+_FILTER_CACHE_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -204,6 +207,44 @@ def _is_hdr_source(input_path: Path, ffprobe: str) -> bool:
     return transfer in _HDR_COLOR_TRANSFERS
 
 
+def _available_filters(ffmpeg: str) -> frozenset[str] | None:
+    """Parse ``ffmpeg -filters`` once per binary; None when it cannot be probed."""
+    with _FILTER_CACHE_LOCK:
+        cached = _FILTER_CACHE.get(ffmpeg)
+        if cached is not None:
+            return cached
+    try:
+        result = run_subprocess(
+            [str(ffmpeg), "-hide_banner", "-filters"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        # No usable probe: stay optimistic and let the encode report a missing
+        # filter, which is the old behavior before this capability check.
+        return None
+    names: set[str] = set()
+    for line in (result.stdout or "").splitlines():
+        parts = line.split()
+        # ffmpeg renders each filter as " T.C. name ..."; header/blank lines
+        # have no flag column and are skipped.
+        if len(parts) >= 2 and len(parts[0]) == 4:
+            names.add(parts[1].lower())
+    filters = frozenset(names)
+    with _FILTER_CACHE_LOCK:
+        _FILTER_CACHE[str(ffmpeg)] = filters
+    return filters
+
+
+def has_filter(ffmpeg: str, name: str) -> bool:
+    """True when *ffmpeg* advertises the named filter (O-14)."""
+    available = _available_filters(ffmpeg)
+    if available is None:
+        return True
+    return name.lower() in available
+
+
 def compress_video(
     input_path: Path,
     output_path: Path,
@@ -230,13 +271,18 @@ def compress_video(
     scale_and_fps = f"scale=min({cfg.max_width}\\,iw):-2,fps={cfg.fps}"
     if _is_hdr_source(input_path, ffprobe):
         # zscale converts PQ/HLG into linear light before Hable tone mapping,
-        # then establishes standard BT.709 metadata for the SDR output.
-        vf = (
-            "zscale=t=linear:npl=100,format=gbrpf32le,"
-            "zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
-            f"zscale=t=bt709:m=bt709:r=tv,{scale_and_fps},format=yuv420p"
-        )
-        print(t("compress.hdr_tonemap", {"src": input_path.name}))
+        # then establishes standard BT.709 metadata for the SDR output. Builds
+        # without those filters fall back to the same plain draw path as SDR.
+        if has_filter(ffmpeg, "zscale") and has_filter(ffmpeg, "tonemap"):
+            vf = (
+                "zscale=t=linear:npl=100,format=gbrpf32le,"
+                "zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
+                f"zscale=t=bt709:m=bt709:r=tv,{scale_and_fps},format=yuv420p"
+            )
+            print(t("compress.hdr_tonemap", {"src": input_path.name}))
+        else:
+            vf = f"{scale_and_fps},format=yuv420p"
+            print(t("compress.hdr_tonemap_unavailable", {"src": input_path.name}))
     else:
         vf = f"{scale_and_fps},format=yuv420p"
 

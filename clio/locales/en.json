@@ -341,6 +341,7 @@
   "compress.duration_unreadable": "Cannot read the video duration: {path}",
   "compress.output_duration_unreadable": "Cannot read the duration of the compressed output: {name}",
   "compress.hdr_tonemap": "HDR source detected; applying HDR-to-SDR tone mapping during compression: {src}",
+  "compress.hdr_tonemap_unavailable": "HDR source detected, but this ffmpeg build lacks zscale/tonemap; compressing without tone mapping: {src}",
   "compress.upload_budget_hint": "Material is ~{minutes} min; CRF mode could exceed the {limit} MB upload cap, so a capped bitrate is used",
   "compress.upload_budget_overflow": "Material is ~{minutes} min and cannot fit the {limit} MB upload cap; shorten the analysis window or split the clip",
   "compress.size_summary": "  Size: {before} -> {after} (compressed {ratio}%; video target {bitrate} kbps from a best-effort {budget} MB budget)",

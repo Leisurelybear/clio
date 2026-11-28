@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import mimetypes
@@ -44,6 +45,7 @@ from clio.ui.handler_security import (
 )
 from clio.ui.http_server import (
     BUSY_ERROR,
+    HTTP_PROTOCOL_VERSION,
     REQUEST_TIMEOUT_SEC,
     RequestBudget,
     header_bytes_too_large,
@@ -56,6 +58,10 @@ from clio.ui.services.project_service import ProjectResolutionError, _load_proje
 from clio.utils import write_json_atomic
 
 logger = logging.getLogger(__name__)
+
+# Static assets are immutable per content hash (strong ETag), so browsers may
+# cache them; every JSON/artifact response keeps its no-store policy.
+STATIC_CACHE_CONTROL = "public, max-age=3600"
 
 _STATE_CREATE_LOCK = threading.Lock()
 _TASK_MANAGER_CREATE_LOCK = threading.Lock()
@@ -107,6 +113,7 @@ def _allowed_request_hosts(host: str, port: int) -> tuple[str, ...]:
 
 class _RequestHandler(BaseHTTPRequestHandler, HandlerProtocol):
     timeout = REQUEST_TIMEOUT_SEC
+    protocol_version = HTTP_PROTOCOL_VERSION
     _static_dir: ClassVar[Path]
     _security_headers: ClassVar[tuple[tuple[str, str], ...]]
     _router: ClassVar[Router]
@@ -410,13 +417,14 @@ class _RequestHandler(BaseHTTPRequestHandler, HandlerProtocol):
         content_type: str = "application/octet-stream",
         *,
         extra_headers: dict[str, str] | None = None,
+        cache_control: str = "no-store",
     ) -> None:
         self._http_response_bytes = len(data)
         self._http_response_started = True
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         if extra_headers:
             for key, value in extra_headers.items():
                 self.send_header(key, value)
@@ -442,7 +450,25 @@ class _RequestHandler(BaseHTTPRequestHandler, HandlerProtocol):
             ct = "text/html; charset=utf-8"
         elif target.suffix == ".json":
             ct = "application/json; charset=utf-8"
-        self._send_bytes(target.read_bytes(), ct)
+        data = target.read_bytes()
+        # Strong ETag + public caching keeps the 80+ ES modules from being
+        # re-downloaded on every page load; API/artifact bodies stay no-store.
+        etag = f'"{hashlib.sha256(data).hexdigest()}"'
+        if getattr(self, "headers", None) is not None:
+            if_match = self.headers.get("If-None-Match")
+            if isinstance(if_match, str) and (if_match.strip() == etag or if_match.strip() == "*"):
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", STATIC_CACHE_CONTROL)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+        self._send_bytes(
+            data,
+            ct,
+            cache_control=STATIC_CACHE_CONTROL,
+            extra_headers={"ETag": etag},
+        )
 
     def _get_config(self, project_input: Path | None = None) -> AppConfig:
         return self.__class__._config_cache.get(project_input)

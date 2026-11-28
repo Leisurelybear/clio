@@ -218,10 +218,10 @@ def _save_atomic_unlocked(path: Path, data: bytes) -> None:
     import os
     import time
 
-    from clio.utils import _cleanup_stale_atomic_tmps, _exclusive_random_tmp, _fsync_dir
+    from clio.utils import _exclusive_random_tmp, _fsync_dir, _throttled_cleanup_stale_atomic_tmps
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    _cleanup_stale_atomic_tmps(path)
+    _throttled_cleanup_stale_atomic_tmps(path)
     existing_mode: int | None = None
     if path.exists():
         try:
@@ -230,6 +230,7 @@ def _save_atomic_unlocked(path: Path, data: bytes) -> None:
             existing_mode = None
     bak = path.with_suffix(path.suffix + ".bak")
     tmp, fd = _exclusive_random_tmp(path)
+    bak_tmp: Path | None = None
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
@@ -245,17 +246,29 @@ def _save_atomic_unlocked(path: Path, data: bytes) -> None:
                     bak.replace(rotated)
                 except OSError:
                     shutil.copy2(bak, rotated)
-            try:
-                path.replace(bak)
-            except OSError:
-                shutil.copy2(path, bak)
-                path.unlink(missing_ok=True)
+            # Copy the current primary aside first, then atomically install it
+            # as the backup. Moving the primary to ``.bak`` used to leave a
+            # window where *path* did not exist before the new file was
+            # renamed in (O-11).
+            bak_tmp, bak_fd = _exclusive_random_tmp(path)
+            os.close(bak_fd)
+            shutil.copy2(path, bak_tmp)
+            with contextlib.suppress(OSError), bak_tmp.open("rb") as f:
+                os.fsync(f.fileno())
+            if existing_mode is not None:
+                with contextlib.suppress(OSError):
+                    os.chmod(bak_tmp, existing_mode)
+            os.replace(bak_tmp, bak)
+            bak_tmp = None
         os.replace(tmp, path)
         _fsync_dir(path.parent)
     except BaseException:
         with contextlib.suppress(OSError):
             os.close(fd)
         tmp.unlink(missing_ok=True)
+        if bak_tmp is not None:
+            with contextlib.suppress(OSError):
+                bak_tmp.unlink(missing_ok=True)
         raise
     _prune_rotated_backups(path)
 

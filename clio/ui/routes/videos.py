@@ -48,6 +48,12 @@ _VIDEOS_CACHE_LOCK = threading.Lock()
 _VIDEOS_CACHE_MAX = 20
 _VIDEOS_DISK_CACHE_VERSION = 2
 _VIDEOS_CACHE: dict[tuple[str, str, str], tuple[tuple[Any, ...], dict[str, Any]]] = {}
+# videos.json holds the curated (possibly external) source list. Reparsing and
+# re-sorting it on every /api/videos call is redundant, so cache the preload by
+# the file's mtime+size just like projects.json (O-10).
+_SELECTION_PRELOAD_MAX = 64
+_SELECTION_PRELOAD_LOCK = threading.Lock()
+_SELECTION_PRELOAD: dict[Path, tuple[tuple[int, int], list[Path]]] = {}
 
 
 def _cache_dir(proj_out: Path) -> Path:
@@ -203,10 +209,29 @@ def _load_videos_json_selection(proj_dir: Path) -> list[Path] | None:
 
     Returns None only when videos.json is absent (legacy project).
     Empty list / offline paths still yield a list so selection mode stays active.
+    The parsed list is cached by videos.json mtime+size; an external edit is
+    visible on the next call.
     """
-    if not (proj_dir / "videos.json").is_file():
+    video_file = proj_dir / "videos.json"
+    if not video_file.is_file():
         return None
-    return load_selected_videos(proj_dir)
+    try:
+        st = video_file.stat()
+        key = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = None
+    if key is not None:
+        with _SELECTION_PRELOAD_LOCK:
+            cached = _SELECTION_PRELOAD.get(video_file)
+            if cached is not None and cached[0] == key:
+                return list(cached[1])
+    paths = load_selected_videos(proj_dir)
+    if key is not None:
+        with _SELECTION_PRELOAD_LOCK:
+            _SELECTION_PRELOAD[video_file] = (key, list(paths))
+            while len(_SELECTION_PRELOAD) > _SELECTION_PRELOAD_MAX:
+                _SELECTION_PRELOAD.pop(next(iter(_SELECTION_PRELOAD)))
+    return paths
 
 
 def _selection_path_set(selected: list[Path] | None) -> set[Path] | None:
@@ -323,7 +348,8 @@ def _videos_cache_signature(proj_dir: Path, proj_out: Path, comp_dir: Path, cfg:
     if texts_dir not in text_dirs:
         text_dirs += (texts_dir,)
     videos_json = proj_dir / "videos.json"
-    selected_videos = load_selected_videos(proj_dir)
+    # Reuse the cached preload instead of parsing videos.json twice per request.
+    selected_videos = _load_videos_json_selection(proj_dir) or []
     selected_fingerprints: list[tuple[str, tuple[Any, ...]]] = []
     for video in selected_videos:
         # Source files may live outside the project (including on a NAS), so
@@ -357,6 +383,12 @@ def _invalidate_videos_cache(proj_dir: Path | None = None) -> None:
         for key in list(_VIDEOS_CACHE):
             if key[0] == key_prefix:
                 _VIDEOS_CACHE.pop(key, None)
+    with _SELECTION_PRELOAD_LOCK:
+        if proj_dir is None:
+            _SELECTION_PRELOAD.clear()
+            return
+        preload_key = proj_dir.resolve() / "videos.json"
+        _SELECTION_PRELOAD.pop(preload_key, None)
 
 
 def _dir_fingerprint(path: Path, *, video_only: bool = False, json_only: bool = False) -> tuple[Any, ...]:

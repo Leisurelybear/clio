@@ -4,6 +4,7 @@ import datetime as dt
 import threading
 import time
 import uuid
+import weakref
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -59,6 +60,8 @@ class _RuntimeTask:
     thread: threading.Thread
     cancel_event: threading.Event
     private_input_data: dict[str, Any]
+    # Strong holder so a queued/running task's weak lock stays alive (O-17).
+    lock: threading.Lock
 
 
 @dataclass(slots=True)
@@ -86,7 +89,9 @@ class TaskManager:
         self._lock = threading.RLock()
         self._condition = threading.Condition(self._lock)
         self._runtime: dict[str, _RuntimeTask] = {}
-        self._task_locks: dict[str, threading.Lock] = {}
+        # Weak values: locks vanish once no caller holds them, and cancelling
+        # an unknown task must not create a permanent entry (O-17).
+        self._task_locks: weakref.WeakValueDictionary[str, threading.Lock] = weakref.WeakValueDictionary()
         self._progress_states: dict[str, _ProgressState] = {}
         self._semaphores: dict[str, threading.BoundedSemaphore] = {}
         self._semaphore_limits: dict[str, int] = {}
@@ -218,8 +223,8 @@ class TaskManager:
                 thread=thread,
                 cancel_event=cancel_event,
                 private_input_data=dict(private_input_data or {}),
+                lock=self._task_lock(task.id),
             )
-            self._task_locks.setdefault(task.id, threading.Lock())
             thread.start()
             self._condition.notify_all()
         return task
@@ -249,6 +254,9 @@ class TaskManager:
         )
 
     def request_cancel(self, task_id: str) -> TaskRecord:
+        # Verify existence before taking/creating a lock: cancelling a random
+        # ID must not leave a lock behind (O-17).
+        self.store.require(task_id)
         lock = self._task_lock(task_id)
         with lock:
             self._flush_pending_progress_locked(task_id)

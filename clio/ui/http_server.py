@@ -19,6 +19,10 @@ from collections.abc import Iterable
 from http.server import ThreadingHTTPServer
 from typing import Any, Protocol
 
+# Respond with HTTP/1.1 so a single connection can serve multiple requests.
+# Every response must then carry Content-Length (or be deliberately
+# close-delimited, as the SSE streams are).
+HTTP_PROTOCOL_VERSION = "HTTP/1.1"
 # Per-connection read deadline for headers + body (seconds).
 REQUEST_TIMEOUT_SEC = 60.0
 # Concurrent short-lived request handlers.
