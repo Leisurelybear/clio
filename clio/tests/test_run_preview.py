@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import subprocess
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -144,6 +145,19 @@ def _not_applicable_usage() -> dict[str, Any]:
         "estimate_status": "not_applicable",
         "estimated_upload_bytes": 0,
     }
+
+
+def _write_cached_transcript(config: AppConfig, compressed: Path, *, with_segments: bool = False) -> None:
+    """Write a transcript matching the runtime cache metadata gate."""
+    config.transcripts_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "engine": getattr(config.whisper, "engine", "local"),
+        "model_size": config.whisper.model_size,
+        "language": config.whisper.language,
+        "source_stem": compressed.stem,
+        "segments": [{"start": 0.0, "end": 1.0, "text": "hello"}] if with_segments else [],
+    }
+    (config.transcripts_dir / f"{compressed.stem}_transcript.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
 def _price_ai_tasks(config: AppConfig) -> AppConfig:
@@ -539,6 +553,8 @@ def test_preview_analyze_counts_source_file_matched_json_outputs(tmp_path: Path)
     (compressed_dir / "001_A.mp4").write_bytes(b"compressed")
     (compressed_dir / "002_B.mp4").write_bytes(b"compressed")
     (compressed_dir / "003_C.mp4").write_bytes(b"compressed")
+    VideoMeta.build(input_dir / "A.MP4", compressed_dir / "001_A.mp4", 10, 10).write(compressed_dir / "001_A.mp4")
+    VideoMeta.build(input_dir / "B.mov", compressed_dir / "002_B.mp4", 10, 10).write(compressed_dir / "002_B.mp4")
     config = _config(input_dir, output_dir)
     _write_current_analysis(config, input_dir / "A.MP4", compressed_dir / "001_A.mp4")
     (texts_dir / "002_Broken.json").write_text("{", encoding="utf-8")
@@ -735,6 +751,7 @@ def test_preview_analyze_ignores_compressed_without_resolved_original(tmp_path: 
     (input_dir / "A.MP4").write_bytes(b"video")
     (compressed_dir / "001_A.mp4").write_bytes(b"compressed")
     (compressed_dir / "002_missing.mp4").write_bytes(b"compressed")
+    VideoMeta.build(input_dir / "A.MP4", compressed_dir / "001_A.mp4", 10, 10).write(compressed_dir / "001_A.mp4")
     (texts_dir / "002_missing.json").write_text(json.dumps({"source_file": "missing.mp4"}), encoding="utf-8")
 
     from clio.tasks._video_loader import save_selected_videos
@@ -766,6 +783,7 @@ def test_preview_analyze_resolves_nested_original_even_when_project_not_recursiv
     compressed_dir.mkdir(parents=True)
     (nested_dir / "A.mp4").write_bytes(b"video")
     (compressed_dir / "001_A.mp4").write_bytes(b"compressed")
+    VideoMeta.build(nested_dir / "A.mp4", compressed_dir / "001_A.mp4", 10, 10).write(compressed_dir / "001_A.mp4")
 
     from clio.tasks._video_loader import save_selected_videos
 
@@ -974,7 +992,6 @@ def test_preview_transcribe_uses_compressed_inputs_and_transcript_json_outputs(t
     (input_dir / "B.mp4").write_bytes(b"video")
     (compressed_dir / "001_A.mp4").write_bytes(b"compressed")
     (compressed_dir / "002_B.mp4").write_bytes(b"compressed")
-    (transcripts_dir / "001_A_transcript.json").write_text("{}", encoding="utf-8")
 
     from clio.tasks._video_loader import save_selected_videos
 
@@ -982,6 +999,7 @@ def test_preview_transcribe_uses_compressed_inputs_and_transcript_json_outputs(t
         p for p in input_dir.rglob("*") if p.is_file() and p.suffix.lower() in {".mp4", ".mov", ".webm", ".mkv", ".avi"}
     ]
     save_selected_videos(input_dir, vids)
+    _write_cached_transcript(_config(input_dir, output_dir), compressed_dir / "001_A.mp4")
     preview = build_run_preview(
         _config(input_dir, output_dir),
         steps=["transcribe"],
@@ -1291,9 +1309,18 @@ def test_preview_files_selection_filters_non_plan_steps(tmp_path: Path, monkeypa
     monkeypatch.setattr("clio.tasks.compress.get_duration_sec", lambda *a: 10)
     monkeypatch.setattr("clio.ui.services.run_preview.resolve_binary", lambda *a: "ffprobe")
     config = _config(input_dir, output_dir)
+    from clio.tasks.compress import _compress_settings_fingerprint
+
+    settings = _compress_settings_fingerprint(config)
+    VideoMeta.build(input_dir / "A.mp4", compressed_dir / "001_A.mp4", 10, 10, compress_settings=settings).write(
+        compressed_dir / "001_A.mp4"
+    )
+    VideoMeta.build(input_dir / "B.mp4", compressed_dir / "002_B.mp4", 10, 10, compress_settings=settings).write(
+        compressed_dir / "002_B.mp4"
+    )
     _write_current_analysis(config, input_dir / "A.mp4", compressed_dir / "001_A.mp4")
     _write_current_analysis(config, input_dir / "B.mp4", compressed_dir / "002_B.mp4")
-    (transcripts_dir / "001_A_transcript.json").write_text("{}", encoding="utf-8")
+    _write_cached_transcript(config, compressed_dir / "001_A.mp4")
     (scripts_dir / "001_A_voiceover.json").write_text("{}", encoding="utf-8")
     (labeled_dir / "001_A_labeled.mp4").write_bytes(b"labeled")
 
@@ -2443,9 +2470,10 @@ def test_preview_transcribe_rerun_cascades_to_reusable_analyze(tmp_path: Path, m
 
     assert _row(preview, "transcribe")["will_run"] == 1
     analyze_row = _row(preview, "analyze")
-    assert analyze_row["cascade_from"] == ["transcribe"]
-    assert analyze_row["will_run_max"] == 1
-    assert analyze_row["will_skip_min"] == 0
+    # A transcript regenerated in this run invalidates the analysis input, so
+    # analysis is confirmed work rather than a merely uncertain reusable row.
+    assert analyze_row["will_run"] == 1
+    assert analyze_row["will_skip"] == 0
     assert preview["analysis_rerun"]["reasons"] == [{"key": "upstream", "count": 1}]
 
 
@@ -2673,3 +2701,305 @@ def test_delivery_stage_counts_deduplicated_identities(tmp_path: Path) -> None:
     delivery = next(stage for stage in preview["stages"] if stage["key"] == "voiceover_delivery")
 
     assert delivery["total"] == 1
+
+
+# ---------------------------------------------------------------------------
+# P2 preview review fixes (R-41 .. R-48)
+# ---------------------------------------------------------------------------
+
+
+def _asr_ready(_config: AppConfig):  # type: ignore[no-untyped-def]
+    from types import SimpleNamespace
+
+    return SimpleNamespace(ready=True, display_name="local", error="")
+
+
+def _asr_not_ready(_config: AppConfig):  # type: ignore[no-untyped-def]
+    from types import SimpleNamespace
+
+    return SimpleNamespace(ready=False, display_name="local", error="binary missing")
+
+
+def _prepare_preview_project(
+    tmp_path: Path,
+    names: list[str],
+    *,
+    durations: dict[str, float] | None = None,
+    settings: dict[str, Any] | None = None,
+) -> tuple[AppConfig, list[tuple[Path, Path]]]:
+    """Create selected sources plus compressed artifacts with probe-free sidecars."""
+    input_dir = tmp_path / "videos"
+    output_dir = tmp_path / "output"
+    compressed_dir = output_dir / "compressed"
+    input_dir.mkdir(parents=True)
+    compressed_dir.mkdir(parents=True)
+    durations = durations or {}
+    from clio.tasks.compress import _compress_settings_fingerprint
+
+    config = _config(input_dir, output_dir)
+    pairs: list[tuple[Path, Path]] = []
+    for index, name in enumerate(names, start=1):
+        original = input_dir / name
+        compressed = compressed_dir / f"{index:03d}_{Path(name).stem}.mp4"
+        original.write_bytes(f"source-{name}".encode())
+        compressed.write_bytes(f"compressed-{name}".encode())
+        duration = durations.get(name, 10.0)
+        VideoMeta.build(
+            original,
+            compressed,
+            duration,
+            duration,
+            compress_settings=settings if settings is not None else _compress_settings_fingerprint(config),
+        ).write(compressed)
+        pairs.append((original, compressed))
+    from clio.tasks._video_loader import save_selected_videos
+
+    save_selected_videos(input_dir, [original for original, _compressed in pairs])
+    return config, pairs
+
+
+def test_preview_transcript_model_change_marks_transcribe_and_analyze_to_redo(tmp_path, monkeypatch) -> None:
+    """R-41: changing whisper.model_size invalidates both cached artifacts."""
+    from clio.i18n import t
+    from clio.tasks.analyze import _analysis_lineage_components, _lineage_fingerprint_from_components
+
+    config, pairs = _prepare_preview_project(tmp_path, ["A.mp4"])
+    original, compressed = pairs[0]
+    monkeypatch.setattr("clio.ui.services.run_preview.check_asr_ready", _asr_ready)
+    _write_cached_transcript(config, compressed, with_segments=True)
+    context = json.dumps(
+        {"source_stem": compressed.stem, "segments": [{"start": 0.0, "end": 1.0, "text": "hello"}]},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    components = _analysis_lineage_components(config, None, None, context, multi_window=False, compressed=compressed)
+    config.texts_dir.mkdir(parents=True, exist_ok=True)
+    (config.texts_dir / f"{compressed.stem}.json").write_text(
+        json.dumps(
+            {
+                "index": 1,
+                "title": "A",
+                "source_file": original.name,
+                "_lineage": _lineage_fingerprint_from_components(components),
+                "_lineage_components": components,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    before = build_run_preview(config, ["transcribe", "analyze"], force=False, use_transcripts=True)
+    assert [row["will_skip"] for row in before["steps"]] == [1, 1]
+    assert t("api.preview_transcribe_disabled") not in before["steps"][0]["warnings"]
+
+    assert config.project_cfg is not None
+    config.project_cfg.whisper.model_size = "small"
+    after = build_run_preview(config, ["transcribe", "analyze"], force=False, use_transcripts=True)
+    assert [row["will_run"] for row in after["steps"]] == [1, 1]
+    assert [row["will_skip"] for row in after["steps"]] == [0, 0]
+
+
+def test_preview_compress_matches_same_named_sources_by_resolved_path(tmp_path, monkeypatch) -> None:
+    """R-42: two same-named videos in different dirs keep independent reuse."""
+    input_dir = tmp_path / "videos"
+    output_dir = tmp_path / "output"
+    compressed_dir = output_dir / "compressed"
+    a_dir = input_dir / "a"
+    b_dir = input_dir / "b"
+    a_dir.mkdir(parents=True)
+    b_dir.mkdir(parents=True)
+    compressed_dir.mkdir(parents=True)
+    a = a_dir / "clip.mp4"
+    b = b_dir / "clip.mp4"
+    a.write_bytes(b"a")
+    b.write_bytes(b"b")
+    config = _config(input_dir, output_dir)
+    monkeypatch.setattr("clio.ui.services.run_preview.resolve_binary", lambda *a: "ffprobe")
+    monkeypatch.setattr("clio.tasks.compress.get_duration_sec", lambda *a: 10)
+    from clio.tasks.compress import _compress_settings_fingerprint
+
+    settings = _compress_settings_fingerprint(config)
+    comp_a = compressed_dir / "001_clip.mp4"
+    comp_b = compressed_dir / "002_clip.mp4"
+    comp_a.write_bytes(b"ca")
+    comp_b.write_bytes(b"cb")
+    VideoMeta.build(a, comp_a, 10.0, 10.0, compress_settings=settings).write(comp_a)
+    changed = {**settings, "codec": "libx265"}
+    VideoMeta.build(b, comp_b, 10.0, 10.0, compress_settings=changed).write(comp_b)
+
+    from clio.tasks._video_loader import save_selected_videos
+
+    save_selected_videos(input_dir, [a, b])
+    preview = build_run_preview(config, ["compress"], force=False, use_transcripts=True)
+    step = preview["steps"][0]
+    assert step["total"] == 2
+    assert step["will_run"] == 1
+    assert step["will_skip"] == 1
+
+
+def test_preview_new_media_raises_downstream_limits(tmp_path, monkeypatch) -> None:
+    """R-43: newly added sources extend voiceover/label upper limits."""
+    config, pairs = _prepare_preview_project(tmp_path, ["A.mp4"])
+    monkeypatch.setattr("clio.ui.services.run_preview.resolve_binary", lambda *a: "ffprobe")
+    monkeypatch.setattr("clio.tasks.compress.get_duration_sec", lambda *a: 10)
+    original, compressed = pairs[0]
+    config.texts_dir.mkdir(parents=True, exist_ok=True)
+    _write_current_analysis(config, original, compressed)
+    input_dir = config.project_dir
+    assert input_dir is not None
+    for name in ("new1.mp4", "new2.mp4"):
+        (input_dir / name).write_bytes(b"new")
+    from clio.tasks._video_loader import save_selected_videos
+
+    save_selected_videos(input_dir, [original, input_dir / "new1.mp4", input_dir / "new2.mp4"])
+
+    preview = build_run_preview(
+        config,
+        ["compress", "analyze", "voiceover", "label"],
+        force=False,
+        use_transcripts=True,
+    )
+    by_name = {row["name"]: row for row in preview["steps"]}
+    assert by_name["compress"]["will_run"] == 2
+    assert by_name["voiceover"]["total"] == 3
+    assert by_name["voiceover"]["will_run_max"] >= 2
+    assert by_name["label"]["total"] == 3
+    assert by_name["label"]["will_run_max"] >= 2
+
+
+def test_preview_excludes_runtime_skipped_analyses_and_warns(tmp_path) -> None:
+    """R-44: over-long and unreadable-duration items cost nothing in preview."""
+    from clio.i18n import t
+
+    config, pairs = _prepare_preview_project(
+        tmp_path,
+        ["short.mp4", "long.mp4", "broken.mp4"],
+        durations={"short.mp4": 60.0, "long.mp4": 700.0},
+    )
+    # The third artifact has no sidecar and no ffprobe, so runtime skips it.
+    (config.compressed_dir / "003_broken.mp4").unlink(missing_ok=True)
+    (config.compressed_dir / "003_broken.vmeta").unlink(missing_ok=True)
+    (config.compressed_dir / "003_broken.mp4").write_bytes(b"broken")
+    assert config.project_cfg is not None
+    config.project_cfg.analyze.max_analyze_duration_min = 10
+
+    preview = build_run_preview(config, ["analyze"], force=True, use_transcripts=True)
+    step = preview["steps"][0]
+    assert step["total"] == 1
+    assert step["will_run"] == 1
+    assert step["estimated_prompt_tokens"] > 0
+    assert t("api.preview_analyze_skipped_too_long", {"count": 1}) in step["warnings"]
+    assert t("api.preview_analyze_skipped_no_duration", {"count": 1}) in step["warnings"]
+
+
+def test_preview_transcribe_warns_when_asr_not_ready(tmp_path, monkeypatch) -> None:
+    """R-44: ASR-not-ready means runtime skips every transcription item."""
+    from clio.i18n import t
+
+    config, _pairs = _prepare_preview_project(tmp_path, ["A.mp4"])
+    monkeypatch.setattr("clio.ui.services.run_preview.check_asr_ready", _asr_not_ready)
+    preview = build_run_preview(config, ["transcribe"], force=False, use_transcripts=True)
+    step = preview["steps"][0]
+    assert step["total"] == 1
+    assert step["will_run"] == 0
+    assert step["planned_calls"] == 0
+    assert t("api.preview_transcribe_not_ready") in step["warnings"]
+
+
+def test_preview_large_project_probe_calls_are_bounded(tmp_path, monkeypatch) -> None:
+    """R-45: one reuse snapshot keeps ffprobe calls linear in video count."""
+    import time
+
+    import clio.utils as utils
+
+    count = 600
+    input_dir = tmp_path / "videos"
+    output_dir = tmp_path / "output"
+    compressed_dir = output_dir / "compressed"
+    input_dir.mkdir(parents=True)
+    compressed_dir.mkdir(parents=True)
+    sources: list[Path] = []
+    for index in range(count):
+        original = input_dir / f"clip{index:04d}.mp4"
+        compressed = compressed_dir / f"{index + 1:03d}_clip{index:04d}.mp4"
+        original.write_bytes(b"src")
+        compressed.write_bytes(b"cmp")
+        sources.append(original)
+    from clio.tasks._video_loader import save_selected_videos
+
+    save_selected_videos(input_dir, sources)
+    config = _config(input_dir, output_dir)
+    monkeypatch.setattr("clio.ui.services.run_preview.check_asr_ready", _asr_ready)
+    monkeypatch.setattr("clio.ui.services.run_preview.resolve_binary", lambda *a: "ffprobe")
+    monkeypatch.setattr("clio.tasks.analyze.resolve_binary", lambda *a: "ffprobe")
+    monkeypatch.setattr("clio.utils.resolve_binary", lambda *a: "ffprobe")
+    probe_calls: list[list[str]] = []
+
+    def fake_probe(cmd, **_kwargs):  # type: ignore[no-untyped-def]
+        probe_calls.append(list(cmd))
+        return subprocess.CompletedProcess(list(cmd), 0, "10", "")
+
+    monkeypatch.setattr("clio.utils.run_probe", fake_probe)
+    utils._PROBE_INFO_CACHE.clear()
+    assert 4 * count <= utils._PROBE_INFO_CACHE_MAX
+
+    started = time.perf_counter()
+    preview = build_run_preview(config, ["analyze"], force=True, use_transcripts=True)
+    elapsed = time.perf_counter() - started
+    print(f"R-45: {count} videos, {len(probe_calls)} ffprobe calls, {elapsed:.2f}s")
+    assert preview["steps"][0]["total"] == count
+    assert len(probe_calls) <= 4 * count
+
+
+def test_preview_ignores_leftover_split_file(tmp_path) -> None:
+    """R-46: preview uses the runtime analysis-item collector."""
+    config, pairs = _prepare_preview_project(tmp_path, ["A.mp4"])
+    _original, compressed = pairs[0]
+    leftover = compressed.with_name(f"{compressed.stem}_seg2.mp4")
+    leftover.write_bytes(b"leftover")
+
+    preview = build_run_preview(config, ["analyze"], force=False, use_transcripts=True)
+    assert preview["steps"][0]["total"] == 1
+
+
+def test_preview_ignores_removed_video_in_voiceover_and_overwrites(tmp_path) -> None:
+    """R-47: removed videos produce no voiceover count or overwrite prompt."""
+    config, pairs = _prepare_preview_project(tmp_path, ["A.mp4", "B.mp4"])
+    config.texts_dir.mkdir(parents=True, exist_ok=True)
+    config.scripts_dir.mkdir(parents=True, exist_ok=True)
+    for original, compressed in pairs:
+        analysis_path = _write_current_analysis(config, original, compressed)
+        voiceover = _write_current_voiceover(config, analysis_path)
+        voiceover.write_text(
+            json.dumps({"voiceover": "stale", "_lineage": "stale", "_user_edited": True}),
+            encoding="utf-8",
+        )
+        (voiceover.with_suffix(".md")).write_text("stale", encoding="utf-8")
+    input_dir = config.project_dir
+    assert input_dir is not None
+    from clio.tasks._video_loader import save_selected_videos
+
+    save_selected_videos(input_dir, [pairs[0][0]])
+
+    preview = build_run_preview(config, ["voiceover"], force=False, use_transcripts=True)
+    step = preview["steps"][0]
+    assert step["total"] == 1
+    items = preview["artifact_overwrite"]["items"]
+    assert all("001_A" in item for item in items)
+    assert not any("002_B" in item for item in items)
+
+
+def test_preview_analyze_cost_uses_3fps_frame_and_audio_formula(tmp_path) -> None:
+    """R-48: fixed duration/resolution matches the documented token formula."""
+    config, _pairs = _prepare_preview_project(tmp_path, ["A.mp4"], durations={"A.mp4": 60.0})
+    config = _price_ai_tasks(config)
+    assert config.project_cfg is not None
+    config.project_cfg.analyze.media_resolution = "low"
+
+    preview = build_run_preview(config, ["analyze"], force=True, use_transcripts=True)
+    step = preview["steps"][0]
+    # 60s * 3 fps * 66 tokens/frame + 60s * 32 audio tokens/s + 1200 overhead.
+    assert step["estimated_prompt_tokens"] == 1200 + 60 * 3 * 66 + 60 * 32
+    assert step["estimated_completion_tokens"] == 900
+    assert step["estimated_cost_usd"] == pytest.approx(0.0168)
+    formula = preview["estimate_formula"]
+    assert "3 fps" in formula and "66 tokens/frame" in formula and "32 audio tokens/sec" in formula

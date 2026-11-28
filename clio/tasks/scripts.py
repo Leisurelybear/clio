@@ -190,10 +190,9 @@ def voiceover_artifact_overwrite_required(
     task_prompts: dict[str, str] | None = None,
 ) -> list[Path]:
     """Return existing voiceover artifacts that this run would replace."""
-    input_files = [Path(single_file)] if single_file is not None else sorted(config.texts_dir.glob("*.json"))
-    if files is not None:
-        selected = _selection_from_files(files)
-        input_files = [path for path in input_files if _matches_selected_artifact(path, selected)]
+    # Use the same selected-input resolver as the run itself: an analysis for a
+    # video removed from videos.json must not ask for overwrite confirmation.
+    input_files = _resolve_script_input_files(config, single_file, files)
     template = _load_script_template(config)
     risky: list[Path] = []
     for json_file in input_files:
@@ -388,11 +387,18 @@ def run_generate_scripts(
         raise RuntimeError(t("task.scripts.incomplete", {"count": failures}))
 
 
-def _resolve_script_input_files(
+def voiceover_analysis_inputs(
     config: AppConfig,
-    single_file: Path | None,
-    files: list[str] | None,
+    *,
+    single_file: Path | None = None,
+    files: list[str] | None = None,
 ) -> list[Path]:
+    """Analysis JSONs the voiceover task will actually see for this run.
+
+    Both the runtime and the pre-run preview call this resolver. Project
+    ``videos.json`` is an allowlist, so an analysis left behind for a removed
+    video is excluded from counts, estimates and overwrite confirmations.
+    """
     input_files = [Path(single_file)] if single_file else sorted(config.texts_dir.glob("*.json"))
     selected: MediaSelection | None
     if files is not None:
@@ -401,9 +407,21 @@ def _resolve_script_input_files(
         selected = _project_selection_stems(config)
     else:
         selected = None
+    # An empty selection means "not selected yet", not "nothing may run";
+    # discovery code treats it the same way to keep legacy projects usable.
+    if selected is not None and not len(selected):
+        selected = None
     if selected is not None:
         input_files = [f for f in input_files if _matches_selected_artifact(f, selected)]
     return input_files
+
+
+def _resolve_script_input_files(
+    config: AppConfig,
+    single_file: Path | None,
+    files: list[str] | None,
+) -> list[Path]:
+    return voiceover_analysis_inputs(config, single_file=single_file, files=files)
 
 
 def _run_scripts_sequential(
