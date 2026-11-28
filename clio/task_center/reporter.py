@@ -66,8 +66,9 @@ class TaskProgressReporter:
             self._legacy.update(phase=phase, current=current, total=total, message=message)
 
     def next(self, *, message: str | None = None) -> None:
-        task = self._reporter._manager.store.require(self._reporter.task_id)
-        self._reporter.progress(current=task.current + 1, message=message)
+        # Read-modify-write must happen under the manager's per-task lock;
+        # otherwise concurrent workers overwrite each other's count.
+        self._reporter._manager.increment_progress(self._reporter.task_id, message=message)
         if self._legacy is not None:
             self._legacy.next(message=message)
 

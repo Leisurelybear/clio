@@ -4,6 +4,7 @@ import builtins
 import json
 import sqlite3
 import threading
+import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -89,34 +90,103 @@ class TaskStore:
             raise ValueError("busy_timeout_ms must be positive")
         self.path = path
         self._busy_timeout_ms = busy_timeout_ms
-        self._schema_lock = threading.Lock()
+        self._schema_lock = threading.RLock()
         self._schema_identity: tuple[int, int, int] | None = None
+        # One connection per thread: reconnecting and replaying PRAGMAs for
+        # every task read/write was the dominant task-center overhead.
+        self._local = threading.local()
+        self._connections_lock = threading.Lock()
+        self._connections: list[sqlite3.Connection] = []
+        self._db_signature: tuple[int, int, int, int, tuple[int, int] | None] | None = None
+        # The committed event cursor is mirrored in memory so SSE waiters can
+        # compare a sequence under the condition without querying SQLite.
+        self._seq_lock = threading.Lock()
+        self._latest_event_seq = 0
         # Writers notify this condition after committing; SSE streams wait here
         # instead of polling SQLite while idle.
         self._change_condition = threading.Condition()
         self._waiters_stopped = False
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        # Create the database eagerly so startup failures are reported at the
-        # owner boundary rather than on the first asynchronous event query.
-        with self._connect():
-            pass
+        self._init_()
 
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
+    def _init_(self) -> None:
+        """Create the database and bootstrap the schema exactly once."""
+        connection = self._new_connection()
+        self._local.connection = connection
+        self._ensure_schema(connection)
+        self._db_signature = self._file_signature()
+        self._latest_event_seq = self._query_latest_event_seq(connection)
+
+    def _file_signature(self) -> tuple[int, int, int, int, tuple[int, int] | None]:
+        stat = self.path.stat()
+        # An external writer usually appends to the WAL instead of touching the
+        # main file, so include it when detecting out-of-band schema changes.
+        wal = Path(f"{self.path}-wal")
+        try:
+            wal_stat = wal.stat()
+            wal_signature: tuple[int, int] | None = (wal_stat.st_mtime_ns, wal_stat.st_size)
+        except FileNotFoundError:
+            wal_signature = None
+        return (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size, wal_signature)
+
+    def _new_connection(self) -> sqlite3.Connection:
         connection = sqlite3.connect(
             self.path,
             timeout=self._busy_timeout_ms / 1000,
             isolation_level=None,
+            # Connections stay thread-affine via ``_local``; allowing cross-thread
+            # close lets ``close()`` release pooled connections during teardown.
+            check_same_thread=False,
         )
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms}")
+        connection.execute("PRAGMA journal_mode = WAL")
+        connection.execute("PRAGMA synchronous = NORMAL")
+        with self._connections_lock:
+            self._connections.append(connection)
+        return connection
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        connection: sqlite3.Connection | None = getattr(self._local, "connection", None)
+        if connection is None:
+            connection = self._new_connection()
+            self._local.connection = connection
+            self._refresh_schema_if_changed(connection)
+        elif self._file_signature() != self._db_signature:
+            # The database may have been replaced/migrated by another process.
+            # A stat() is cheap; the schema check only runs when it actually
+            # changed, keeping the steady-state path free of PRAGMA round trips.
+            self._refresh_schema_if_changed(connection)
         try:
-            connection.execute("PRAGMA foreign_keys = ON")
-            connection.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms}")
-            connection.execute("PRAGMA journal_mode = WAL")
-            connection.execute("PRAGMA synchronous = NORMAL")
-            self._ensure_schema(connection)
             yield connection
         finally:
+            # A failed writer must not leave its thread-local connection inside
+            # a transaction and poison every later operation on that thread.
+            if connection.in_transaction:
+                connection.rollback()
+
+    def _refresh_schema_if_changed(self, connection: sqlite3.Connection) -> None:
+        with self._schema_lock:
+            signature = self._file_signature()
+            if signature == self._db_signature:
+                return
+            self._ensure_schema(connection)
+            self._db_signature = self._file_signature()
+            self._latest_event_seq = self._query_latest_event_seq(connection)
+
+    @staticmethod
+    def _query_latest_event_seq(connection: sqlite3.Connection) -> int:
+        return int(connection.execute("SELECT COALESCE(MAX(seq), 0) FROM task_events").fetchone()[0])
+
+    def close(self) -> None:
+        """Close all pooled connections; the store must not be reused afterwards."""
+        with self._connections_lock:
+            connections = self._connections
+            self._connections = []
+        self._local.connection = None
+        for connection in connections:
             connection.close()
 
     def _ensure_schema(self, connection: sqlite3.Connection) -> None:
@@ -143,11 +213,11 @@ class TaskStore:
             with self._connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 self._insert_task(connection, task, updated_at=event.created_at)
-                self._insert_event(connection, event)
+                saved_event = self._insert_event(connection, event)
                 connection.commit()
         except sqlite3.IntegrityError as e:
             raise TaskAlreadyExistsError(f"task already exists: {task.id}") from e
-        self._notify_change()
+        self._notify_change(event_seq=saved_event.seq)
         return task
 
     def get(self, task_id: str) -> TaskRecord | None:
@@ -307,7 +377,7 @@ class TaskStore:
                 raise TaskUpdateConflictError(f"task {task.id} status changed: expected {expected}")
             saved_event = self._insert_event(connection, event)
             connection.commit()
-        self._notify_change()
+        self._notify_change(event_seq=saved_event.seq)
         return task, saved_event
 
     def append_event(
@@ -329,7 +399,7 @@ class TaskStore:
                 connection.commit()
         except sqlite3.IntegrityError as e:
             raise TaskNotFoundError(f"task not found: {event.task_id}") from e
-        self._notify_change()
+        self._notify_change(event_seq=saved.seq)
         return saved
 
     def events(
@@ -371,7 +441,12 @@ class TaskStore:
             ).fetchall()
         return [self._row_to_event(row) for row in reversed(rows)]
 
-    def _notify_change(self) -> None:
+    def _notify_change(self, *, event_seq: int | None = None) -> None:
+        if event_seq is not None:
+            # Publish the seq only after the writer committed, so a woken SSE
+            # waiter always finds the event in the database.
+            with self._seq_lock:
+                self._latest_event_seq = max(self._latest_event_seq, event_seq)
         with self._change_condition:
             self._change_condition.notify_all()
 
@@ -389,18 +464,24 @@ class TaskStore:
     def wait_for_events(self, *, after_seq: int, timeout: float, limit: int = 200) -> builtins.list[TaskEvent]:
         """Return events after ``after_seq``, sleeping until one is committed.
 
-        The initial query and the wait share the condition lock so an event
-        committed between them cannot be missed.
+        Only the in-memory cursor is compared under the condition lock; the
+        SQLite query runs after releasing it so writers and other SSE streams
+        are never blocked by a waiter's read.
         """
         with self._change_condition:
             if self._waiters_stopped:
                 return []
-            events = self.events(after_seq=after_seq, limit=limit)
-            if events:
-                return events
-            if not self._change_condition.wait(timeout) or self._waiters_stopped:
+            deadline = time.monotonic() + max(0.0, timeout)
+            while self._latest_event_seq <= after_seq and not self._waiters_stopped:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._change_condition.wait(remaining)
+            if self._waiters_stopped:
                 return []
-            return self.events(after_seq=after_seq, limit=limit)
+        # A timeout still performs one query so events committed by another
+        # process (which cannot bump this instance's in-memory cursor) are seen.
+        return self.events(after_seq=after_seq, limit=limit)
 
     def wait_for_notification_revision(self, *, after_seq: int, timeout: float) -> int:
         """Return the notification revision, sleeping until it advances."""
@@ -778,21 +859,33 @@ class TaskStore:
         else:
             return None
         row = connection.execute(
-            "SELECT title, project_id, project_name FROM tasks WHERE id = ?", (event.task_id,)
+            "SELECT title, project_id, project_name, cancel_requested FROM tasks WHERE id = ?", (event.task_id,)
         ).fetchone()
         if row is None:
             return None
+        cancellation_notice = target_status == TaskStatus.CANCELLED.value and event.type in {
+            TaskEventType.STATUS,
+            TaskEventType.CANCEL_REQUESTED,
+        }
+        if row[3] and not cancellation_notice:
+            # A cancellation produces WARNING/ERROR lines while the worker
+            # unwinds. They are all the same outcome, so emit only the single
+            # terminal cancellation notice and drop the duplicates.
+            return None
+        if cancellation_notice:
+            severity, label = NotificationSeverity.WARNING, t("task.status.cancelled")
         fallback_title = t("taskcenter.notify.fallback_title")
         label_text = t("taskcenter.notify.separator") + label
         title = f"{str(row[0] or fallback_title).strip()[: 200 - len(label_text)] or fallback_title}{label_text}"
         message = str(event.message or label).strip()[:4000] or label
+        notice_key = f"task-cancel:{event.task_id}" if cancellation_notice else f"task-event:{event.seq}"
         link_params = ["entity=tasks", "task_id=" + quote(event.task_id, safe="")]
         if row[1]:
             link_params.append(f"project_dir={quote(str(row[1]), safe='')}")
         if row[2]:
             link_params.append(f"project={quote(str(row[2]), safe='')}")
         return Notification(
-            id=notification_id(f"task-event:{event.seq}"),
+            id=notification_id(notice_key),
             severity=severity,
             title=title,
             message=message,
@@ -803,7 +896,7 @@ class TaskStore:
             project_id=row[1],
             project_name=row[2],
             link="?" + "&".join(link_params),
-            dedupe_key=f"task-event:{event.seq}",
+            dedupe_key=notice_key,
             data={"event_seq": event.seq, "event_type": event.type.value},
         )
 

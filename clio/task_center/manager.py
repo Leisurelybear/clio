@@ -61,6 +61,15 @@ class _RuntimeTask:
     private_input_data: dict[str, Any]
 
 
+@dataclass(slots=True)
+class _ProgressState:
+    """Latest in-memory progress for a task whose DB write was throttled."""
+
+    task: TaskRecord
+    persisted_pct: float | None
+    persisted_at: float
+
+
 class TaskManager:
     def __init__(
         self,
@@ -78,6 +87,7 @@ class TaskManager:
         self._condition = threading.Condition(self._lock)
         self._runtime: dict[str, _RuntimeTask] = {}
         self._task_locks: dict[str, threading.Lock] = {}
+        self._progress_states: dict[str, _ProgressState] = {}
         self._semaphores: dict[str, threading.BoundedSemaphore] = {}
         self._semaphore_limits: dict[str, int] = {}
         self._closed = False
@@ -241,6 +251,7 @@ class TaskManager:
     def request_cancel(self, task_id: str) -> TaskRecord:
         lock = self._task_lock(task_id)
         with lock:
+            self._flush_pending_progress_locked(task_id)
             task = self.store.require(task_id)
             if task.is_terminal:
                 return task
@@ -275,6 +286,14 @@ class TaskManager:
                 return True
         return self.store.require(task_id).cancel_requested
 
+    def increment_progress(self, task_id: str, *, message: str | None = None) -> int:
+        """Atomically advance ``current`` under the task lock and return it."""
+        lock = self._task_lock(task_id)
+        with lock:
+            task = self._visible_task(task_id)
+            updated = self._update_progress_locked(task_id, current=task.current + 1, message=message)
+            return updated.current
+
     def update_progress(
         self,
         task_id: str,
@@ -286,38 +305,122 @@ class TaskManager:
     ) -> TaskRecord:
         lock = self._task_lock(task_id)
         with lock:
-            task = self.store.require(task_id)
-            if task.status not in {TaskStatus.RUNNING, TaskStatus.CANCELLING}:
-                raise InvalidTaskTransition(f"cannot update progress for {task.status.value} task")
-            next_current = task.current if current is None else current
-            next_total = task.total if total is None else total
-            changed_at = utc_now_iso()
-            updated = replace(
+            return self._update_progress_locked(task_id, phase=phase, current=current, total=total, message=message)
+
+    def _visible_task(self, task_id: str) -> TaskRecord:
+        """Latest task state including progress not yet persisted."""
+        task = self.store.require(task_id)
+        pending = self._progress_states.get(task_id)
+        if pending is None:
+            return task
+        return replace(
+            task,
+            phase=pending.task.phase,
+            current=pending.task.current,
+            total=pending.task.total,
+            progress_pct=pending.task.progress_pct,
+            message=pending.task.message,
+        )
+
+    def _update_progress_locked(
+        self,
+        task_id: str,
+        *,
+        phase: str | None = None,
+        current: int | None = None,
+        total: int | None = None,
+        message: str | None = None,
+    ) -> TaskRecord:
+        task = self._visible_task(task_id)
+        if task.status not in {TaskStatus.RUNNING, TaskStatus.CANCELLING}:
+            raise InvalidTaskTransition(f"cannot update progress for {task.status.value} task")
+        next_current = task.current if current is None else current
+        next_total = task.total if total is None else total
+        changed_at = utc_now_iso()
+        updated = replace(
+            task,
+            phase=task.phase if phase is None else phase,
+            current=next_current,
+            total=next_total,
+            progress_pct=normalized_progress(next_current, next_total),
+            message=task.message if message is None else message,
+            heartbeat_at=changed_at,
+            updated_at=changed_at,
+        )
+        updated = self._stamp(updated)
+        pending = self._progress_states.get(task_id)
+        last_pct = pending.persisted_pct if pending is not None else task.progress_pct
+        last_at = pending.persisted_at if pending is not None else 0.0
+        now = time.monotonic()
+        pct = updated.progress_pct
+        pct_delta = abs(pct - last_pct) if pct is not None and last_pct is not None else float("inf")
+        if pct_delta < 1.0 and now - last_at < 1.0:
+            # ffmpeg can emit dozens of lines per second; keep the newest
+            # state in memory and persist on the next meaningful step.
+            self._progress_states[task_id] = _ProgressState(updated, last_pct, last_at)
+            return updated
+        event = TaskEvent(
+            task_id=task.id,
+            type=TaskEventType.PROGRESS,
+            created_at=changed_at,
+            message=updated.message,
+            data={
+                "phase": updated.phase,
+                "current": updated.current,
+                "total": updated.total,
+                "progress_pct": updated.progress_pct,
+            },
+        )
+        self.store.save_with_event(updated, event, expected_status=task.status)
+        self._progress_states[task_id] = _ProgressState(updated, pct, now)
+        self._notify()
+        return updated
+
+    def _flush_pending_progress_locked(self, task_id: str) -> None:
+        """Persist the newest throttled progress before a terminal write."""
+        pending = self._progress_states.pop(task_id, None)
+        if pending is None:
+            return
+        task = self.store.require(task_id)
+        if task.is_terminal:
+            return
+        current_values = (task.phase, task.current, task.total, task.progress_pct, task.message)
+        pending_values = (
+            pending.task.phase,
+            pending.task.current,
+            pending.task.total,
+            pending.task.progress_pct,
+            pending.task.message,
+        )
+        if current_values == pending_values:
+            return
+        changed_at = utc_now_iso()
+        updated = self._stamp(
+            replace(
                 task,
-                phase=task.phase if phase is None else phase,
-                current=next_current,
-                total=next_total,
-                progress_pct=normalized_progress(next_current, next_total),
-                message=task.message if message is None else message,
+                phase=pending.task.phase,
+                current=pending.task.current,
+                total=pending.task.total,
+                progress_pct=pending.task.progress_pct,
+                message=pending.task.message,
                 heartbeat_at=changed_at,
                 updated_at=changed_at,
             )
-            updated = self._stamp(updated)
-            event = TaskEvent(
-                task_id=task.id,
-                type=TaskEventType.PROGRESS,
-                created_at=changed_at,
-                message=updated.message,
-                data={
-                    "phase": updated.phase,
-                    "current": updated.current,
-                    "total": updated.total,
-                    "progress_pct": updated.progress_pct,
-                },
-            )
-            self.store.save_with_event(updated, event, expected_status=task.status)
+        )
+        event = TaskEvent(
+            task_id=task.id,
+            type=TaskEventType.PROGRESS,
+            created_at=changed_at,
+            message=updated.message,
+            data={
+                "phase": updated.phase,
+                "current": updated.current,
+                "total": updated.total,
+                "progress_pct": updated.progress_pct,
+            },
+        )
+        self.store.save_with_event(updated, event, expected_status=task.status)
         self._notify()
-        return updated
 
     def append_log(
         self,
@@ -481,6 +584,7 @@ class TaskManager:
     ) -> TaskRecord:
         lock = self._task_lock(task_id)
         with lock:
+            self._flush_pending_progress_locked(task_id)
             task = self.store.require(task_id)
             changed_at = utc_now_iso()
             updated = transition_task(
@@ -509,6 +613,7 @@ class TaskManager:
     def _finish_succeeded(self, task_id: str, result: dict[str, Any]) -> TaskRecord:
         lock = self._task_lock(task_id)
         with lock:
+            self._flush_pending_progress_locked(task_id)
             task = self.store.require(task_id)
             if task.is_terminal:
                 return task
@@ -575,6 +680,7 @@ class TaskManager:
     def _interrupt_active_task(self, task_id: str, message: str) -> TaskRecord:
         lock = self._task_lock(task_id)
         with lock:
+            self._flush_pending_progress_locked(task_id)
             task = self.store.require(task_id)
             if task.is_terminal:
                 return task
@@ -606,6 +712,7 @@ class TaskManager:
         with self._lock:
             if task_id not in self._runtime:
                 self._task_locks.pop(task_id, None)
+                self._progress_states.pop(task_id, None)
 
     def _notify(self) -> None:
         with self._condition:
