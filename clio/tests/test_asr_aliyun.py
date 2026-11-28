@@ -226,6 +226,7 @@ def test_transcribe_passes_cancel_event_to_all_cloud_stages():
         progress_callback=None,
         cancel_event=cancel_event,
         api_key="test-key",
+        config=provider._config,
     )
     submit.assert_called_once_with(
         "oss://test/file.wav",

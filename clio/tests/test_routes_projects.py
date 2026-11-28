@@ -129,7 +129,7 @@ class TestHandleGetProjects:
         payload = handler._send_json.call_args[0][0]
         assert payload["projects"] == []
         assert payload["last_project"] is None
-        assert any(p.name.startswith("projects.json.corrupt.") for p in tmp_path.iterdir())
+        assert any(p.name.startswith("projects-corrupt-") for p in tmp_path.iterdir())
 
 
 class TestHandlePutProject:

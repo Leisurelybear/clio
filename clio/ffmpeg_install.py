@@ -20,10 +20,17 @@ import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
 
+from clio.ai.client import proxy_context
 from clio.utils import run_subprocess
 
-RELEASE_BASE = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest"
+# Pin to one immutable BtbN release instead of the rolling ``latest`` tag: a
+# checksums file published beside a moving release cannot protect against a
+# replaced archive.  The per-asset digests below are the authority; the
+# published checksums file is only an extra consistency check.
+RELEASE_TAG = "autobuild-2026-11-28-13-45"
+RELEASE_BASE = f"https://github.com/BtbN/FFmpeg-Builds/releases/download/{RELEASE_TAG}"
 CHECKSUMS_URL = f"{RELEASE_BASE}/checksums.sha256"
 MAX_ARCHIVE_BYTES = 350 * 1024 * 1024
 MAX_CHECKSUM_BYTES = 1024 * 1024
@@ -43,13 +50,30 @@ class InstallResult:
 class _Asset:
     name: str
     archive: str
+    sha256: str
 
 
 _ASSETS: dict[tuple[str, str], _Asset] = {
-    ("win32", "amd64"): _Asset("ffmpeg.exe", "ffmpeg-n9.0-latest-win64-gpl-9.0.zip"),
-    ("win32", "arm64"): _Asset("ffmpeg.exe", "ffmpeg-n9.0-latest-winarm64-gpl-9.0.zip"),
-    ("linux", "x86_64"): _Asset("ffmpeg", "ffmpeg-n9.0-latest-linux64-gpl-9.0.tar.xz"),
-    ("linux", "aarch64"): _Asset("ffmpeg", "ffmpeg-n9.0-latest-linuxarm64-gpl-9.0.tar.xz"),
+    ("win32", "amd64"): _Asset(
+        "ffmpeg.exe",
+        "ffmpeg-n9.1-6-gb2efecda3d-win64-gpl-9.1.zip",
+        "a65231e6b921e25e2f48a675918ae6edb2b1e5fe03815e9db6ae5a93c9c4e8aa",
+    ),
+    ("win32", "arm64"): _Asset(
+        "ffmpeg.exe",
+        "ffmpeg-n9.1-6-gb2efecda3d-winarm64-gpl-9.1.zip",
+        "7bb6d7a9fa0ce95e1163bace2e5e015e0bb9b90598c73bc6de43b0f85fc38539",
+    ),
+    ("linux", "x86_64"): _Asset(
+        "ffmpeg",
+        "ffmpeg-n9.1-6-gb2efecda3d-linux64-gpl-9.1.tar.xz",
+        "7d20703621dce99b9cf62c5594c0dac6dd7d9d026b82f56ff44182333d633ed0",
+    ),
+    ("linux", "aarch64"): _Asset(
+        "ffmpeg",
+        "ffmpeg-n9.1-6-gb2efecda3d-linuxarm64-gpl-9.1.tar.xz",
+        "abc61917184b0dbefc50962d36bbe211e60b0f3407c80bd12502c17b1544402e",
+    ),
 }
 
 _PROGRESS = Callable[[int, str], None]
@@ -449,6 +473,7 @@ def install_ffmpeg(
     root: Path | None = None,
     runner: Callable[..., object] | None = None,
     downloader: Callable[..., None] | None = None,
+    config: Any | None = None,
 ) -> InstallResult:
     """Install FFmpeg into the managed user directory; never raises for expected failures."""
     system_name = normalize_system(system)
@@ -493,26 +518,36 @@ def install_ffmpeg(
             checksum_file = temp / "checksums.sha256"
             archive_file = temp / asset.archive
             download = downloader or _download
-            download(
-                CHECKSUMS_URL,
-                checksum_file,
-                max_bytes=MAX_CHECKSUM_BYTES,
-                reporter=None,
-                cancel_event=cancel_event,
-            )
+            # Extra check only: the published file comes from the same release,
+            # so it cannot be the root of trust.  A missing/unreadable file is
+            # tolerated; a value that disagrees with the pinned digest is not.
+            try:
+                with proxy_context(config):
+                    download(
+                        CHECKSUMS_URL,
+                        checksum_file,
+                        max_bytes=MAX_CHECKSUM_BYTES,
+                        reporter=None,
+                        cancel_event=cancel_event,
+                    )
+                published = parse_checksum(checksum_file.read_text(encoding="utf-8"), asset.archive)
+            except (OSError, ValueError, UnicodeError):
+                published = None
             _check_cancel(cancel_event)
-            expected = parse_checksum(checksum_file.read_text(encoding="utf-8"), asset.archive)
+            if published is not None and published != asset.sha256:
+                return InstallResult(False, "download", message="published checksum does not match pinned FFmpeg asset")
             _emit(reporter, 15, "Downloading FFmpeg")
-            download(
-                f"{RELEASE_BASE}/{asset.archive}",
-                archive_file,
-                max_bytes=MAX_ARCHIVE_BYTES,
-                reporter=reporter,
-                cancel_event=cancel_event,
-            )
+            with proxy_context(config):
+                download(
+                    f"{RELEASE_BASE}/{asset.archive}",
+                    archive_file,
+                    max_bytes=MAX_ARCHIVE_BYTES,
+                    reporter=reporter,
+                    cancel_event=cancel_event,
+                )
             _check_cancel(cancel_event)
             actual = _sha256(archive_file, cancel_event)
-            if actual != expected:
+            if actual != asset.sha256:
                 return InstallResult(False, "download", message="FFmpeg archive checksum mismatch")
             _emit(reporter, 82, "Extracting binaries")
             staged_dir = temp / "staged"

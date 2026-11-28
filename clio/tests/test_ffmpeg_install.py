@@ -10,6 +10,7 @@ import subprocess
 import tarfile
 import threading
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Literal
 from unittest.mock import MagicMock
@@ -81,10 +82,12 @@ def _selected_asset(system: str, machine: str) -> installer._Asset:
 
 
 def test_select_asset_platform_matrix():
-    assert _selected_asset("win32", "AMD64").archive.endswith("win64-gpl-9.0.zip")
-    assert _selected_asset("win32", "arm64").archive.endswith("winarm64-gpl-9.0.zip")
-    assert _selected_asset("linux", "x86_64").archive.endswith("linux64-gpl-9.0.tar.xz")
-    assert _selected_asset("linux", "aarch64").archive.endswith("linuxarm64-gpl-9.0.tar.xz")
+    assert _selected_asset("win32", "AMD64").archive.endswith("win64-gpl-9.1.zip")
+    assert _selected_asset("win32", "arm64").archive.endswith("winarm64-gpl-9.1.zip")
+    assert _selected_asset("linux", "x86_64").archive.endswith("linux64-gpl-9.1.tar.xz")
+    assert _selected_asset("linux", "aarch64").archive.endswith("linuxarm64-gpl-9.1.tar.xz")
+    assert all(len(asset.sha256) == 64 for asset in installer._ASSETS.values())
+    assert "latest" not in installer.RELEASE_BASE
     assert installer.select_asset("darwin", "arm64") is None
     assert installer.select_asset("freebsd", "amd64") is None
     assert installer.select_asset("unsupported", "amd64") is None
@@ -559,7 +562,7 @@ def test_install_existing_managed_pair_short_circuits(tmp_path):
     assert result.method == "existing"
 
 
-def test_install_download_verifies_and_promotes(tmp_path):
+def test_install_download_verifies_and_promotes(tmp_path, monkeypatch):
     root = tmp_path / "managed"
     archive_bytes = io.BytesIO()
     with zipfile.ZipFile(archive_bytes, "w") as archive:
@@ -567,11 +570,14 @@ def test_install_download_verifies_and_promotes(tmp_path):
         archive.writestr("build/bin/ffprobe.exe", b"ffprobe")
     payload = archive_bytes.getvalue()
     digest = hashlib.sha256(payload).hexdigest()
-    asset = "ffmpeg-n9.0-latest-win64-gpl-9.0.zip"
+    asset = installer.select_asset("win32", "amd64")
+    monkeypatch.setitem(installer._ASSETS, ("win32", "amd64"), replace(asset, sha256=digest))
+    urls: list[str] = []
 
     def download(url, dest, **kwargs):
+        urls.append(url)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(f"{digest}  {asset}\n", encoding="utf-8") if url.endswith(
+        dest.write_text(f"{digest}  {asset.archive}\n", encoding="utf-8") if url.endswith(
             "checksums.sha256"
         ) else dest.write_bytes(payload)
 
@@ -586,16 +592,20 @@ def test_install_download_verifies_and_promotes(tmp_path):
     assert result.method == "download"
     assert (root / "ffmpeg.exe").read_bytes() == b"ffmpeg"
     assert (root / "ffprobe.exe").read_bytes() == b"ffprobe"
+    assert installer.RELEASE_TAG in " ".join(urls)
+    assert all(installer.RELEASE_TAG in url for url in urls)
+    assert f"{installer.RELEASE_BASE}/{asset.archive}" in urls
 
 
-def test_install_checksum_mismatch_leaves_no_binaries(tmp_path):
+def test_install_checksum_mismatch_leaves_no_binaries(tmp_path, monkeypatch):
     root = tmp_path / "managed"
     payload = b"not-a-zip"
-    asset = "ffmpeg-n9.0-latest-win64-gpl-9.0.zip"
+    asset = installer.select_asset("win32", "amd64")
+    monkeypatch.setitem(installer._ASSETS, ("win32", "amd64"), replace(asset, sha256="1" * 64))
 
     def download(url, dest, **kwargs):
         if url.endswith("checksums.sha256"):
-            dest.write_text(f"{'0' * 64}  {asset}\n", encoding="utf-8")
+            dest.write_text(f"{'0' * 64}  {asset.archive}\n", encoding="utf-8")
         else:
             dest.write_bytes(payload)
 
@@ -611,15 +621,75 @@ def test_install_checksum_mismatch_leaves_no_binaries(tmp_path):
     assert not (root / "ffmpeg.exe").exists()
 
 
-def test_install_corrupt_archive_returns_failure(tmp_path):
+def test_install_tolerates_unavailable_checksums_file(tmp_path, monkeypatch):
     root = tmp_path / "managed"
-    payload = b"not-an-archive"
-    asset = "ffmpeg-n9.0-latest-win64-gpl-9.0.zip"
+    archive_bytes = io.BytesIO()
+    with zipfile.ZipFile(archive_bytes, "w") as archive:
+        archive.writestr("build/bin/ffmpeg.exe", b"ffmpeg")
+        archive.writestr("build/bin/ffprobe.exe", b"ffprobe")
+    payload = archive_bytes.getvalue()
+    asset = installer.select_asset("win32", "amd64")
+    monkeypatch.setitem(
+        installer._ASSETS, ("win32", "amd64"), replace(asset, sha256=hashlib.sha256(payload).hexdigest())
+    )
 
     def download(url, dest, **kwargs):
         if url.endswith("checksums.sha256"):
-            digest = hashlib.sha256(payload).hexdigest()
-            dest.write_text(f"{digest}  {asset}\n", encoding="utf-8")
+            raise OSError("checksums file unavailable")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(payload)
+
+    result = installer.install_ffmpeg(
+        system="win32",
+        machine="amd64",
+        root=root,
+        runner=_fake_runner,
+        downloader=download,
+    )
+    assert result.ok is True
+    assert result.method == "download"
+
+
+def test_install_rejects_tampered_archive_against_pinned_digest(tmp_path, monkeypatch):
+    root = tmp_path / "managed"
+    payload = b"tampered-payload"
+    tampered_sha = hashlib.sha256(payload).hexdigest()
+    asset = installer.select_asset("win32", "amd64")
+    monkeypatch.setitem(installer._ASSETS, ("win32", "amd64"), replace(asset, sha256="0" * 64))
+    urls: list[str] = []
+
+    def download(url, dest, **kwargs):
+        urls.append(url)
+        if url.endswith("checksums.sha256"):
+            dest.write_text(f"{tampered_sha}  {asset.archive}\n", encoding="utf-8")
+        else:
+            dest.write_bytes(payload)
+
+    result = installer.install_ffmpeg(
+        system="win32",
+        machine="amd64",
+        root=root,
+        runner=_fake_runner,
+        downloader=download,
+    )
+    assert result.ok is False
+    assert "checksum" in result.message.lower()
+    assert not (root / "ffmpeg.exe").exists()
+    # The pinned digest is authoritative: a published file that disagrees stops
+    # before the archive is even downloaded.
+    assert not any(url.endswith(asset.archive) for url in urls)
+
+
+def test_install_corrupt_archive_returns_failure(tmp_path, monkeypatch):
+    root = tmp_path / "managed"
+    payload = b"not-an-archive"
+    asset = installer.select_asset("win32", "amd64")
+    digest = hashlib.sha256(payload).hexdigest()
+    monkeypatch.setitem(installer._ASSETS, ("win32", "amd64"), replace(asset, sha256=digest))
+
+    def download(url, dest, **kwargs):
+        if url.endswith("checksums.sha256"):
+            dest.write_text(f"{digest}  {asset.archive}\n", encoding="utf-8")
         else:
             dest.write_bytes(payload)
 

@@ -17,6 +17,8 @@ from clio.credentials.proof import issue_proof
 from clio.credentials.stores import STORE_LOCK
 from clio.ui.handler_protocol import HandlerProtocol
 from clio.utils import validate_within_root, write_text_atomic
+from clio.yaml_io import YAMLError as RoundTripYAMLError
+from clio.yaml_io import dump_yaml_document, load_yaml_document
 
 
 def _service(handler: HandlerProtocol) -> CredentialService:
@@ -24,7 +26,7 @@ def _service(handler: HandlerProtocol) -> CredentialService:
     if path is None or not path.is_file():
         raise ValueError("global config is unavailable")
     validate_within_root(path, path.parent)
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    raw = load_yaml_document(path)
     if not isinstance(raw, dict):
         raise ValueError("global config must be a mapping")
     return CredentialService(raw, path.parent)
@@ -46,7 +48,7 @@ def _save_metadata(handler: HandlerProtocol, service: CredentialService, ref: st
                 provider["credential_ref"] = ref
                 provider.pop("api_key", None)
     assert handler.config_path is not None
-    write_text_atomic(handler.config_path, yaml.safe_dump(raw, allow_unicode=True, sort_keys=False))
+    write_text_atomic(handler.config_path, dump_yaml_document(raw))
 
 
 def _error(handler: HandlerProtocol, exc: Exception) -> None:
@@ -62,7 +64,7 @@ def handle_get_credentials(handler: HandlerProtocol, qs: dict[str, Any]) -> None
         service = _service(handler)
         entries = [service.status(ref) for ref in sorted(service.registry)]
         handler._send_json({"ok": True, "credentials": entries, "backends": service.capabilities()})
-    except (OSError, UnicodeError, ValueError, yaml.YAMLError) as exc:
+    except (OSError, UnicodeError, ValueError, yaml.YAMLError, RoundTripYAMLError) as exc:
         _error(handler, exc)
 
 
@@ -106,7 +108,7 @@ def handle_put_credential(handler: HandlerProtocol, qs: dict[str, Any], obj: dic
             if value:
                 response["credential_proof"] = issue_proof(value)
             handler._send_json(response)
-    except (OSError, UnicodeError, KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
+    except (OSError, UnicodeError, KeyError, TypeError, ValueError, yaml.YAMLError, RoundTripYAMLError) as exc:
         _error(handler, exc)
 
 
@@ -117,7 +119,7 @@ def handle_post_credential_reveal(handler: HandlerProtocol, qs: dict[str, Any], 
         service = _service(handler)
         value = service.resolve(unquote(credential_id))
         handler._send_json({"ok": True, "value": value}, extra_headers={"Pragma": "no-cache"})
-    except (OSError, UnicodeError, KeyError, ValueError, yaml.YAMLError) as exc:
+    except (OSError, UnicodeError, KeyError, ValueError, yaml.YAMLError, RoundTripYAMLError) as exc:
         _error(handler, exc)
 
 
@@ -132,7 +134,7 @@ def handle_delete_credential(handler: HandlerProtocol, qs: dict[str, Any], crede
             service.write(ref, None, source)
             _invalidate(handler, service, ref)
             handler._send_json({"ok": True, "credential": service.status(ref)})
-    except (OSError, UnicodeError, KeyError, ValueError, yaml.YAMLError) as exc:
+    except (OSError, UnicodeError, KeyError, ValueError, yaml.YAMLError, RoundTripYAMLError) as exc:
         _error(handler, exc)
 
 
@@ -174,5 +176,5 @@ def handle_post_credential_migrate(handler: HandlerProtocol, qs: dict[str, Any],
             handler._send_json(
                 {"ok": True, "credential": service.status(ref), "source": target, "fallback": target != requested}
             )
-    except (OSError, UnicodeError, KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
+    except (OSError, UnicodeError, KeyError, TypeError, ValueError, yaml.YAMLError, RoundTripYAMLError) as exc:
         _error(handler, exc)

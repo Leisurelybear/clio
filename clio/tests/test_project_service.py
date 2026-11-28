@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -118,8 +119,27 @@ class TestReadRegistry:
         f.write_text("broken", encoding="utf-8")
         with pytest.raises(ValueError, match="已损坏"):
             _read_registry(f)
-        quarantines = list(tmp_path.glob("projects.json.corrupt.*"))
+        quarantines = list(tmp_path.glob("projects-corrupt-*"))
         assert len(quarantines) == 1
+
+    def test_corrupt_quarantine_is_content_addressed(self, tmp_path):
+        f = tmp_path / "projects.json"
+        first = b"{broken first"
+        second = b"{broken second"
+        f.write_bytes(first)
+        for _ in range(5):
+            with pytest.raises(ValueError):
+                _read_registry(f)
+        first_name = f"projects-corrupt-{hashlib.sha256(first).hexdigest()}"
+        assert sorted(p.name for p in tmp_path.glob("projects-corrupt-*")) == [first_name]
+        assert (tmp_path / first_name).read_bytes() == first
+
+        f.write_bytes(second)
+        for _ in range(5):
+            with pytest.raises(ValueError):
+                _read_registry(f)
+        second_name = f"projects-corrupt-{hashlib.sha256(second).hexdigest()}"
+        assert sorted(p.name for p in tmp_path.glob("projects-corrupt-*")) == sorted([first_name, second_name])
 
     def test_non_dict_rejected(self, tmp_path):
         f = tmp_path / "projects.json"
@@ -293,7 +313,7 @@ class TestAddToRegistry:
             _add_to_registry(str(tmp_path / "new"), cfg)
         assert reg.read_text(encoding="utf-8") == "{not-json"
         assert "keep" in good_bak.read_text(encoding="utf-8")
-        assert any(p.name.startswith("projects.json.corrupt.") for p in tmp_path.iterdir())
+        assert any(p.name.startswith("projects-corrupt-") for p in tmp_path.iterdir())
 
 
 class TestSaveLastProject:
@@ -473,7 +493,7 @@ class TestListProjects:
         projects = _list_projects(cfg, tmp_path / "current")
 
         assert projects == []
-        assert any(p.name.startswith("projects.json.corrupt.") for p in tmp_path.iterdir())
+        assert any(p.name.startswith("projects-corrupt-") for p in tmp_path.iterdir())
 
     def test_does_not_auto_discover_sibling(self, tmp_path: Path):
         cfg = tmp_path / "config.yaml"

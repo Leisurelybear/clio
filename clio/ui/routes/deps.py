@@ -6,6 +6,7 @@ import os
 from typing import TYPE_CHECKING, Any
 
 from clio.ai.base import TaskName
+from clio.config import load_global_config
 from clio.doctor import provider_key_missing
 from clio.ffmpeg_install import install_ffmpeg, normalize_system, select_asset
 from clio.i18n import t
@@ -37,7 +38,12 @@ def _run_ffmpeg_install_task(context) -> dict[str, Any]:
     def report(pct: int, message: str) -> None:
         context.reporter.progress(phase="ffmpeg_install", current=pct, total=100, message=message)
 
-    result = install_ffmpeg(mode="download", reporter=report, cancel_event=context.cancel_event)
+    config_path = getattr(context, "input_data", {}).get("config_path")
+    try:
+        config = load_global_config(config_path) if config_path else None
+    except Exception:  # noqa: BLE001 - installer falls back to env proxies
+        config = None
+    result = install_ffmpeg(mode="download", reporter=report, cancel_event=context.cancel_event, config=config)
     if result.method == "cancelled":
         raise TaskCancelled(t("deps.ffmpeg.cancelled"))
     if not result.ok:

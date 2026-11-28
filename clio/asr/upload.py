@@ -8,6 +8,7 @@ from typing import Any, Protocol
 
 import httpx
 
+from clio.ai.client import proxy_context
 from clio.asr.retry import request_with_retry
 from clio.i18n import t
 
@@ -38,6 +39,7 @@ def dashscope_upload(
     progress_callback: Callable[[int], None] | None = None,
     cancel_event: threading.Event | None = None,
     api_key: str | None = None,
+    config=None,
 ) -> str:
     if cancel_event is not None and cancel_event.is_set():
         raise RuntimeError(t("asr.upload.cancelled"))
@@ -45,16 +47,17 @@ def dashscope_upload(
     if not api_key:
         raise RuntimeError(t("asr.api_key_missing"))
 
-    resp = request_with_retry(
-        lambda: httpx.get(
-            f"{DASHSCOPE_BASE}/uploads",
-            params={"action": "getPolicy", "model": model},
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            timeout=30,
-        ),
-        label=t("asr.upload.label_policy"),
-        cancel_event=cancel_event,
-    )
+    with proxy_context(config):
+        resp = request_with_retry(
+            lambda: httpx.get(
+                f"{DASHSCOPE_BASE}/uploads",
+                params={"action": "getPolicy", "model": model},
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                timeout=30,
+            ),
+            label=t("asr.upload.label_policy"),
+            cancel_event=cancel_event,
+        )
     policy: dict[str, Any] = resp.json()["data"]
 
     file_name = audio_path.name
@@ -80,7 +83,8 @@ def dashscope_upload(
                 timeout=300,
             )
 
-    request_with_retry(upload_file, label=t("asr.upload.label_upload"), cancel_event=cancel_event)
+    with proxy_context(config):
+        request_with_retry(upload_file, label=t("asr.upload.label_upload"), cancel_event=cancel_event)
     if progress_callback:
         progress_callback(5)
     return f"oss://{key}"

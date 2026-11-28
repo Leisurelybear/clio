@@ -904,6 +904,45 @@ class TestHandlePutConfigGlobal:
             i18n.set_active_locale(None)
             handler.__class__._config_cache = MagicMock()
 
+    def test_put_global_preserves_comments_and_order(self, tmp_path: Path):
+        """O-04: a single-field save must not rewrite unrelated comments away."""
+        from clio.ui.services.config_cache import ConfigCache
+
+        handler = MagicMock()
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(
+            "# top note\n"
+            "proxy:\n"
+            "  enabled: false  # proxy inline\n"
+            "  url: ''\n"
+            "# naming follows\n"
+            "naming:\n"
+            "  index_width: 3  # width inline\n"
+            "# ui follows\n"
+            "ui:\n"
+            "  language: zh-CN\n",
+            encoding="utf-8",
+        )
+        handler.config_path = cfg
+        handler.__class__._config_cache = ConfigCache(cfg)
+        handler._send_json = MagicMock()
+        i18n.set_active_locale("zh-CN")
+        try:
+            handle_put_config_global(handler, {}, {"naming": {"index_width": 4}})
+
+            assert handler._send_json.call_args[0][0]["ok"] is True
+            text = cfg.read_text(encoding="utf-8")
+            for note in ("# top note", "# proxy inline", "# naming follows", "# width inline", "# ui follows"):
+                assert note in text
+            assert text.index("proxy:") < text.index("naming:") < text.index("ui:")
+            data = yaml.safe_load(text)
+            assert data["naming"]["index_width"] == 4
+            assert data["ui"]["language"] == "zh-CN"
+            assert data["proxy"]["enabled"] is False
+        finally:
+            i18n.set_active_locale(None)
+            handler.__class__._config_cache = MagicMock()
+
     def test_rejects_provider_credential_retarget_without_reentered_key(self, tmp_path: Path, monkeypatch):
         cfg = _write_provider_config(tmp_path)
         before = cfg.read_text(encoding="utf-8")
@@ -1368,7 +1407,7 @@ def test_put_global_reports_yaml_serialization_error(tmp_path: Path) -> None:
     handler.config_path = cfg
     handler._send_json = MagicMock()
 
-    with patch("clio.ui.routes.config_routes.yaml.dump", side_effect=yaml.YAMLError("cannot serialize")):
+    with patch("clio.ui.routes.config_routes.sync_yaml_document", side_effect=yaml.YAMLError("cannot serialize")):
         handle_put_config_global(handler, {}, {})
 
     args = handler._send_json.call_args
