@@ -212,7 +212,7 @@ class GeminiProvider:
                 return fn()
             except InterruptedError:
                 raise
-            except BaseException as e:
+            except Exception as e:
                 if self._is_retryable(e):
                     raise
                 raise RuntimeError(t("ai.gemini_non_retryable", {"error": e})) from e
@@ -246,7 +246,7 @@ class GeminiProvider:
 
             try:
                 return self._client.files.get(name=name)
-            except BaseException as exc:
+            except Exception as exc:
                 if not self._is_retryable(exc) or attempt + 1 >= self._retry_attempts:
                     raise
 

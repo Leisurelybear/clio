@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import logging
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -68,6 +69,26 @@ class _ProjectMapHandler(_Handler):
 class _DisconnectOnFlush(io.BytesIO):
     def flush(self):
         raise BrokenPipeError
+
+
+class _TimeoutOnFlush(io.BytesIO):
+    def flush(self):
+        raise TimeoutError("client stalled")
+
+
+def test_notification_stream_client_timeout_logs_debug_and_returns(tmp_path, monkeypatch, caplog):
+    """B-08: a stalled SSE client must not surface a TimeoutError traceback."""
+    manager = _manager(tmp_path)
+    monkeypatch.setattr(manager.store, "wait_for_notification_revision", lambda **_kw: 1)
+    handler = _Handler(manager)
+    handler.wfile = _TimeoutOnFlush()
+
+    with caplog.at_level(logging.DEBUG, logger="clio.ui.routes.notifications"):
+        handle_get_notifications_stream(_as_handler(handler), {})
+
+    assert handler.close_connection is True
+    assert "notification stream aborted by client" in caplog.text
+    assert "Traceback" not in caplog.text
 
 
 def _as_handler(handler: object) -> HandlerProtocol:

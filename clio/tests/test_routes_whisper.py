@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import json
 import threading
+import time
 import types
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -128,8 +130,6 @@ class _FakePopen:
     """Minimal stand-in for subprocess.Popen used by _pip_install_streaming."""
 
     def __init__(self, cmd, **kwargs):
-        import io
-
         self.cmd = cmd
         self.stdout = io.StringIO("Downloading package...\nInstalling...\n")
         self.returncode = 0
@@ -142,6 +142,110 @@ class _FakePopen:
 
     def kill(self) -> None:
         pass
+
+
+class _TimedStdout(io.TextIOBase):
+    """Emit lines at fixed intervals, then hold a silent stretch before EOF."""
+
+    def __init__(self, lines: list[str], interval: float, silence: float = 0.0) -> None:
+        self._lines = list(lines)
+        self._interval = interval
+        self._silence = silence
+        self._index = 0
+        self.emitted: list[tuple[str, float]] = []
+
+    def readline(self) -> str:
+        if self._index < len(self._lines):
+            time.sleep(self._interval)
+            line = self._lines[self._index]
+            self._index += 1
+            self.emitted.append((line, time.monotonic()))
+            return line
+        if self._silence > 0:
+            time.sleep(self._silence)
+            self._silence = 0.0
+        return ""
+
+
+class _StreamingPopen:
+    """Popen stand-in wrapping a :class:`_TimedStdout`."""
+
+    def __init__(self, stdout: _TimedStdout) -> None:
+        self.stdout = stdout
+        self.returncode = 0
+        self.terminated = False
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def kill(self) -> None:
+        pass
+
+
+class TestPipStreamingResponsiveness:
+    """B-11: pip output must not block heartbeats or cancellation."""
+
+    def test_lines_arriving_at_intervals_are_forwarded_promptly(self, tmp_path: Path) -> None:
+        cancel = threading.Event()
+        stdout = _TimedStdout(["line-one\n", "line-two\n", "line-three\n"], interval=1.5)
+        proc = _StreamingPopen(stdout)
+        forwarded: list[tuple[str, float]] = []
+
+        def _record(path: Path, data: dict) -> None:
+            del path
+            forwarded.append((str(data["message"]), time.monotonic()))
+
+        with (
+            patch("clio.ui.routes.whisper_download._is_frozen", return_value=False),
+            patch("clio.ui.routes.whisper_download.subprocess.Popen", return_value=proc),
+            patch("clio.ui.routes.whisper_download._write_install_progress", _record),
+        ):
+            ok, err = _pip_install_streaming(["pkg"], tmp_path / "p.json", "label", cancel)
+
+        assert ok is True, err
+        assert len(forwarded) == 3
+        for (line, emitted), (message, seen) in zip(stdout.emitted, forwarded, strict=True):
+            assert line.strip() in message
+            assert seen - emitted < 2.0
+
+    def test_silence_emits_heartbeat_and_cancel_is_prompt(self, tmp_path: Path) -> None:
+        cancel = threading.Event()
+        stdout = _TimedStdout([], interval=0.0, silence=10.0)
+        proc = _StreamingPopen(stdout)
+        forwarded: list[tuple[str, float]] = []
+        marks: dict[str, float] = {}
+
+        def _record(path: Path, data: dict) -> None:
+            del path
+            forwarded.append((str(data["message"]), time.monotonic()))
+
+        def _cancel_after_delay() -> None:
+            time.sleep(4.5)
+            marks["cancel"] = time.monotonic()
+            cancel.set()
+
+        thread = threading.Thread(target=_cancel_after_delay, daemon=True)
+        thread.start()
+        with (
+            patch("clio.ui.routes.whisper_download._is_frozen", return_value=False),
+            patch("clio.ui.routes.whisper_download.subprocess.Popen", return_value=proc),
+            patch("clio.ui.routes.whisper_download._write_install_progress", _record),
+        ):
+            started = time.monotonic()
+            ok, err = _pip_install_streaming(["pkg"], tmp_path / "p.json", "label", cancel)
+            returned = time.monotonic()
+        thread.join(timeout=1)
+
+        assert ok is False
+        assert "取消" in err
+        assert proc.terminated is True
+        # No stdout lines were produced, so every progress update is a heartbeat.
+        assert forwarded and all(message.startswith("label:") for message, _ in forwarded)
+        assert forwarded[0][1] - started < 4.0
+        assert returned - marks["cancel"] < 1.0
 
 
 def _make_handler(proj_dir: Path, proj_output: Path) -> MagicMock:

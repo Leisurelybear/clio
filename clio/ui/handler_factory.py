@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import mimetypes
 import secrets
 import shutil
@@ -52,6 +53,8 @@ from clio.ui.router import Router
 from clio.ui.services.config_cache import ConfigCache
 from clio.ui.services.project_service import ProjectResolutionError, _load_project_json
 from clio.utils import write_json_atomic
+
+logger = logging.getLogger(__name__)
 
 _STATE_CREATE_LOCK = threading.Lock()
 _TASK_MANAGER_CREATE_LOCK = threading.Lock()
@@ -436,7 +439,10 @@ class _RequestHandler(BaseHTTPRequestHandler, HandlerProtocol):
             return handler_fn(self, *args, **kwargs)
         except ProjectResolutionError as e:
             return self._send_json({"ok": False, "error": str(e)}, e.status)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        except (TimeoutError, OSError) as exc:
+            # A slow/stopped client is not a server fault: one debug line
+            # instead of a traceback on stderr, and keep the worker serving.
+            logger.debug("request aborted by client: %s: %s", type(exc).__name__, exc)
             return None
         except Exception:  # noqa: BLE001 - HTTP request boundary must return 500 instead of crashing the worker
             print(

@@ -9,9 +9,9 @@ import shutil
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from math import isfinite
@@ -67,6 +67,33 @@ def path_write_lock(path: Path) -> threading.RLock:
             lock = threading.RLock()
             _PATH_WRITE_LOCKS[key] = lock
         return lock
+
+
+# ---- loopback HTTP safety ----
+
+
+@contextmanager
+def bypass_http_proxy() -> Iterator[None]:
+    """Bypass ``HTTP_PROXY``/``HTTPS_PROXY`` for the enclosed loopback request.
+
+    Desktop launches send a per-launch token to their own local UI server.  A
+    system proxy must never see that token in its access log, so the legacy
+    ``no_proxy`` and ``NO_PROXY`` variables are overridden for the duration of
+    the block and restored afterwards.  Every call site targets a loopback
+    address only, hence the ``*`` wildcard covers all host spellings.
+    """
+    keys = ("no_proxy", "NO_PROXY")
+    previous = {key: os.environ.get(key) for key in keys}
+    for key in keys:
+        os.environ[key] = "localhost,127.0.0.1,::1,[::1],*"
+    try:
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 # ---- subprocess wrappers for cross-platform encoding safety ----

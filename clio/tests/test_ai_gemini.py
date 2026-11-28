@@ -178,6 +178,15 @@ class TestCallWithRetry:
             self._prov._call_with_retry(fn, "test", "model", cancel)
         fn.assert_not_called()
 
+    @pytest.mark.parametrize("error", [KeyboardInterrupt(), SystemExit()])
+    def test_base_exceptions_are_not_wrapped(self, error):
+        """B-10: Ctrl+C / SystemExit must reach the CLI, not become RuntimeError."""
+        fn = MagicMock(side_effect=error)
+
+        with pytest.raises(type(error)):
+            self._prov._call_with_retry(fn, "test", "model")
+        fn.assert_called_once()
+
 
 class TestWaitForFile:
     @pytest.fixture(autouse=True)
@@ -197,6 +206,19 @@ class TestWaitForFile:
         uploaded.state = types.FileState.ACTIVE
         result = self._prov._wait_for_file(uploaded, timeout=10)
         assert result is uploaded
+
+    def test_keyboard_interrupt_during_file_poll_propagates(self, fake_time):
+        """B-10: interrupting a long Gemini file poll must exit the process."""
+        from google.genai import types
+
+        uploaded = MagicMock(spec=types.File)
+        uploaded.name = "files/test123"
+        uploaded.state = types.FileState.PROCESSING
+        self._client_mock.files.get.side_effect = KeyboardInterrupt()
+        fake_time("clio.ai.gemini", 0.0)
+
+        with pytest.raises(KeyboardInterrupt):
+            self._prov._wait_for_file(uploaded, timeout=300)
 
     def test_processing_to_active(self, fake_time):
         from google.genai import types

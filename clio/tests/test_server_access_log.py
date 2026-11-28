@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import time
 from pathlib import Path
 from typing import Any, cast
@@ -283,6 +284,22 @@ def test_client_disconnect_is_not_logged_as_internal_error(handler_cls, capsys):
     handler._invoke_handler(boom, {})
 
     assert "[http-error]" not in capsys.readouterr().err
+
+
+def test_client_timeout_is_not_logged_as_internal_error(handler_cls, capsys, caplog):
+    """B-08: a stalled client must not produce a traceback on stderr."""
+    handler = _build_handler(handler_cls)
+
+    def boom(*args, **kwargs):
+        raise TimeoutError("client stalled")
+
+    with caplog.at_level(logging.DEBUG, logger="clio.ui.handler_factory"):
+        handler._invoke_handler(boom, {})
+
+    err = capsys.readouterr().err
+    assert "[http-error]" not in err
+    assert "Traceback" not in err
+    assert "request aborted by client" in caplog.text
 
 
 class TestStreamLifecycle:
