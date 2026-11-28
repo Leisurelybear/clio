@@ -18,6 +18,7 @@ from clio.plan_readiness import (
     collect_project_analysis_timelines,
     collect_project_indices,
     collect_project_media_durations,
+    collect_project_speech_intervals,
     readiness_block_payload,
 )
 from clio.schema import add_schema_version
@@ -307,6 +308,7 @@ def handle_post_plan_readiness(handler: HandlerProtocol, qs: dict[str, Any], obj
         offline_indices=offline,
         media_durations=collect_project_media_durations(cfg),
         analysis_timelines=collect_project_analysis_timelines(cfg),
+        speech_intervals=collect_project_speech_intervals(cfg),
         source=source,
         target_duration_sec=float(getattr(cfg.plan, "target_duration_sec", 0) or 0),
     )
@@ -357,6 +359,7 @@ def handle_post_cut(handler: HandlerProtocol, qs: dict[str, list[str]], obj: dic
         offline_indices=offline,
         media_durations=collect_project_media_durations(cfg),
         analysis_timelines=collect_project_analysis_timelines(cfg),
+        speech_intervals=collect_project_speech_intervals(cfg),
         source=str(source),
         target_duration_sec=float(getattr(cfg.plan, "target_duration_sec", 0) or 0),
     )

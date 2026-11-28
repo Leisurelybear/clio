@@ -121,6 +121,10 @@ class TransitionReviewItem(_StrictModel):
         "ambient_audio",
         "dissolve",
     ]
+    # Optional micro-adjustments (seconds) applied to the reviewed segment's
+    # use_timeline. The caller clamps changes to +/-0.5s.
+    start: float | None = None
+    end: float | None = None
 
 
 class TransitionReview(_StrictModel):

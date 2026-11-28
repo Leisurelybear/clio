@@ -77,7 +77,6 @@ from clio.prompts import (
     WINDOW_SUMMARY_PROMPT,
 )
 from clio.scene import align_shots_to_boundaries, format_scene_timestamp, scene_ranges
-from clio.transition_review import review_plan_transitions
 from clio.utils import extract_json
 
 _trip_context_cache: dict[str, str] = {}
@@ -2309,13 +2308,10 @@ def plan_daily_vlog(
 
     if valid_plan is None:
         raise AssertionError("plan review loop exited unexpectedly")
-    return review_plan_transitions(
-        valid_plan,
-        config,
-        selected_validation_clips,
-        cancel_event=cancel_event,
-        task_prompts=task_prompts,
-    )
+    # Visual transition review runs in tasks/plan.py after snapping/observation
+    # so its start/end tweaks reach the final cut. Running it here would only
+    # relabel transitions and lose the adjustment during snapping.
+    return valid_plan
 
 
 def refine_text(

@@ -307,7 +307,8 @@ def test_timeline_out_of_bounds_and_overlap_are_reported():
     )
 
     assert any(issue.code == "timeline_out_of_bounds" for issue in result.errors)
-    assert any(issue.code == "timeline_overlap" for issue in result.warnings)
+    # A two-second overlap of a six-second cut is 33% — now an error.
+    assert any(issue.code == "timeline_overlap" for issue in result.errors)
 
 
 def test_collect_project_media_durations_prefers_vmeta(tmp_path, monkeypatch):
@@ -755,3 +756,89 @@ def test_readiness_allows_short_broll_inserts():
 
     assert not any(issue.code == "duration_fragments" for issue in result.warnings)
     assert not any(issue.code == "duration_short" for issue in result.warnings)
+
+
+def test_fully_overlapping_and_cross_cut_plans_are_rejected() -> None:
+    full = _plan(
+        [
+            {"index": "001", "use_timeline": "00:00-00:10", "title": "a", "reason": "r"},
+            {"index": "001", "use_timeline": "00:00-00:10", "title": "b", "reason": "r"},
+        ]
+    )
+    cross_cut = _plan(
+        [
+            {"index": "001", "use_timeline": "00:00-00:10", "title": "a", "reason": "r"},
+            {"index": "001", "use_timeline": "00:09-00:20", "title": "b", "reason": "r"},
+        ]
+    )
+
+    assert any(
+        issue.code == "timeline_overlap" for issue in check_plan_export_readiness(full, known_indices={"001"}).errors
+    )
+    assert any(
+        issue.code == "timeline_overlap"
+        for issue in check_plan_export_readiness(cross_cut, known_indices={"001"}).errors
+    )
+
+
+def test_sub_half_second_segment_is_rejected() -> None:
+    plan = _plan(
+        [
+            {"index": "001", "use_timeline": "00:00-00:10", "title": "a", "reason": "r"},
+            {"index": "002", "use_timeline": "00:10-00:10.3", "title": "b", "reason": "r"},
+        ]
+    )
+
+    result = check_plan_export_readiness(plan, known_indices={"001", "002"})
+
+    assert not result.ok
+    assert any(issue.code == "segment_too_short" for issue in result.errors)
+
+
+def test_speech_interior_endpoint_is_a_warning_not_an_error() -> None:
+    plan = _plan([{"index": "001", "use_timeline": "00:04-00:12", "title": "t", "reason": "r"}])
+
+    result = check_plan_export_readiness(
+        plan,
+        known_indices={"001"},
+        speech_intervals={"001": [(2.0, 10.0)]},
+    )
+
+    assert result.ok
+    assert any(issue.code == "speech_interior_endpoint" for issue in result.warnings)
+
+
+def test_collect_project_speech_intervals_from_transcripts(tmp_path) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from clio.plan_readiness import collect_project_speech_intervals
+
+    transcripts = tmp_path / "transcripts"
+    transcripts.mkdir()
+    (transcripts / "001_A_transcript.json").write_text(
+        json.dumps(
+            {
+                "index": 1,
+                "segments": [
+                    {"start": 2.0, "end": 5.0, "text": "hello"},
+                    {"start": 5.0, "end": 10.0, "text": "world"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert collect_project_speech_intervals(SimpleNamespace(transcripts_dir=transcripts)) == {"1": [(2.0, 10.0)]}
+
+
+def test_duration_window_thresholds_are_relative_to_target() -> None:
+    plan = _plan(
+        [{"index": "001", "use_timeline": "00:00-00:10", "title": "t", "reason": "r"}], total_estimated_sec=2000
+    )
+
+    scaled = check_plan_export_readiness(plan, known_indices={"001"}, target_duration_sec=2000)
+    absolute = check_plan_export_readiness(plan, known_indices={"001"}, target_duration_sec=180)
+
+    assert not any(issue.code == "duration_long" for issue in scaled.warnings)
+    assert any(issue.code == "duration_long" for issue in absolute.warnings)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import tempfile
 import threading
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from clio.ai.factory import get_task_config, get_video_provider, provider_use
 from clio.ai.structured import TRANSITION_REVIEW_OUTPUT, TransitionReview
 from clio.config import AppConfig
 from clio.cut import parse_time_range
+from clio.plan_input import _format_time
 from clio.prompt_overrides import format_prompt_template, resolve_prompt_template
 from clio.prompts import TRANSITION_REVIEW_PROMPT
 from clio.utils import extract_json, resolve_binary, run_ffmpeg
@@ -24,6 +26,8 @@ from clio.utils import extract_json, resolve_binary, run_ffmpeg
 _MAX_REVIEW_PAIRS = 12
 _FRAME_SIZE = "640:360"
 _ALLOWED_TRANSITIONS = frozenset({"hard_cut", "match_action", "b_roll", "ambient_audio", "dissolve"})
+_MAX_TIMELINE_ADJUST_SEC = 0.5
+_MIN_ADJUSTED_SEGMENT_SEC = 0.5
 
 
 @dataclass(frozen=True)
@@ -208,6 +212,28 @@ def _pairs_payload(pairs: list[_ReviewPair]) -> str:
     )
 
 
+def _apply_timeline_adjustment(segment: dict[str, Any], item: Any) -> bool:
+    """Write bounded start/end micro-adjustments back into use_timeline."""
+    if item.start is None and item.end is None:
+        return True
+    try:
+        start, end = parse_time_range(str(segment.get("use_timeline") or ""))
+    except (TypeError, ValueError):
+        return False
+    new_start = start if item.start is None else float(item.start)
+    new_end = end if item.end is None else float(item.end)
+    if not all(math.isfinite(value) and value >= 0 for value in (new_start, new_end)):
+        return False
+    if abs(new_start - start) > _MAX_TIMELINE_ADJUST_SEC + 1e-9:
+        return False
+    if abs(new_end - end) > _MAX_TIMELINE_ADJUST_SEC + 1e-9:
+        return False
+    if new_end - new_start < _MIN_ADJUSTED_SEGMENT_SEC:
+        return False
+    segment["use_timeline"] = f"{_format_time(new_start)}-{_format_time(new_end)}"
+    return True
+
+
 def _apply_review(plan: dict[str, Any], response_text: str, expected_positions: set[int]) -> dict[str, Any]:
     original = copy.deepcopy(plan)
     try:
@@ -225,7 +251,10 @@ def _apply_review(plan: dict[str, Any], response_text: str, expected_positions: 
             return original
     reviewed = copy.deepcopy(original)
     for item in review.items:
-        reviewed["sequence"][item.position - 1]["transition"] = item.transition
+        segment = reviewed["sequence"][item.position - 1]
+        segment["transition"] = item.transition
+        if not _apply_timeline_adjustment(segment, item):
+            return original
     return reviewed
 
 

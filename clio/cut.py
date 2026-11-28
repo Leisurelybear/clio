@@ -6,7 +6,33 @@ from pathlib import Path
 
 from clio.i18n import t
 from clio.log import format_duration, timed
-from clio.utils import run_ffmpeg
+from clio.utils import probe_media_details, run_ffmpeg
+
+_HDR_COLOR_TRANSFERS = frozenset({"arib-std-b67", "smpte2084"})
+_SDR_COLOR_TAGS = ("-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709")
+_REC709_TONEMAP = (
+    "zscale=t=linear:npl=100,format=gbrpf32le,"
+    "zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
+    "zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+)
+
+
+def _tone_maps_to_rec709(video_path: Path, ffprobe: str) -> bool:
+    """Return whether an HDR-tagged source must be tone-mapped for 8-bit output.
+
+    A common capture bug writes PQ/HLG transfer tags onto 8-bit footage. Cutting
+    it with a plain re-encode keeps those tags on an 8-bit Rec.709 stream, which
+    players render washed out. Probing the color transfer lets us tone map and
+    write consistent Rec.709 tags whenever the output is forced to yuv420p.
+    """
+    if not ffprobe or not video_path.is_file():
+        return False
+    try:
+        details = probe_media_details(video_path, ffprobe)
+    except Exception:  # noqa: BLE001 - color probing must never block a cut
+        return False
+    transfer = str(details.get("color_transfer") or "").strip().lower()
+    return transfer in _HDR_COLOR_TRANSFERS
 
 
 def parse_time_range(range_str: str) -> tuple[float, float]:
@@ -56,6 +82,12 @@ def cut_one(
     ffmpeg: str,
     reencode: bool = True,
     cancel_event: threading.Event | None = None,
+    *,
+    ffprobe: str = "",
+    video_preset: str = "medium",
+    video_crf: int = 18,
+    audio_bitrate_kbps: int = 192,
+    fade_sec: float = 0.02,
 ) -> Path:
     """用 ffmpeg 从 video_path 中裁剪 [start_sec, end_sec] 区间到 output_path。
 
@@ -81,18 +113,47 @@ def cut_one(
     if reencode:
         # Force an 8-bit 4:2:0 output: 10-bit/HDR sources otherwise produce
         # High 10 H.264 that many editors and hardware decoders cannot open.
+        preset = str(video_preset or "medium")
+        try:
+            crf = max(0, min(51, int(video_crf)))
+        except (TypeError, ValueError):
+            crf = 18
         args.extend(
             [
                 "-c:v",
                 "libx264",
                 "-preset",
-                "fast",
+                preset,
                 "-crf",
-                "23",
+                str(crf),
                 "-pix_fmt",
                 "yuv420p",
             ]
         )
+        if _tone_maps_to_rec709(video_path, ffprobe):
+            args.extend(["-vf", _REC709_TONEMAP])
+            # Overwrite the HDR tags so the 8-bit stream is not played as HDR.
+            args.extend(_SDR_COLOR_TAGS)
+        # 192k AAC avoids low-bitrate artifacts; the short afade ramps remove
+        # the clicks caused by abrupt silence at the head and tail of a cut.
+        try:
+            audio_kbps = max(32, int(audio_bitrate_kbps))
+        except (TypeError, ValueError):
+            audio_kbps = 192
+        args.extend(["-c:a", "aac", "-b:a", f"{audio_kbps}k"])
+        try:
+            fade = max(0.0, float(fade_sec))
+        except (TypeError, ValueError):
+            fade = 0.02
+        if fade > 0:
+            fade = min(fade, duration_sec / 4)
+            if fade > 0:
+                args.extend(
+                    [
+                        "-af",
+                        f"afade=t=in:st=0:d={fade:.3f},afade=t=out:st={duration_sec - fade:.3f}:d={fade:.3f}",
+                    ]
+                )
     else:
         args.extend(["-c", "copy"])
     args.extend(["-y", str(output_path)])

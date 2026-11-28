@@ -559,19 +559,23 @@ TRANSITION_REVIEW_PROMPT = """你是旅行 vlog 的转场审阅员。图片是�
 - 普通场景切换优先 hard_cut，不要为了显得丰富而强行选择特效
 - 只根据图片中实际可见的画面判断，不要编造图片外的内容
 - 必须为 pairs_json 中的每个 position 输出且只输出一个结果
+- 若首尾帧显示切点还差一点点，可给出 start/end（秒，相对该片段素材）微调切点；
+  每次微调不得超过 0.5 秒，且不得让片段短于 0.5 秒。不需要微调时省略这两个字段。
 
 只输出 JSON，不要 markdown 代码块，不要添加解释。输出结构必须是：
 {{
   "items": [
     {{
       "position": 2,
-      "transition": "hard_cut"
+      "transition": "hard_cut",
+      "start": 10.2,
+      "end": 20.4
     }}
   ]
 }}
 """
 
-VISUAL_TRANSITION_REVIEW_VERSION = 1
+VISUAL_TRANSITION_REVIEW_VERSION = 2
 
 
 REFINE_TEXT_PROMPT = """请审阅下面这段 vlog 素材的 AI 分析结果。

@@ -746,6 +746,13 @@ def _process_cut_segment(
                 ffmpeg,
                 reencode=reencode,
                 cancel_event=cancel_event,
+                ffprobe=ffprobe,
+                # Optional overrides let a deployment tune cut quality without
+                # changing the analysis-compression budget in config.yaml.
+                video_preset=str(getattr(config.compress, "cut_video_preset", "medium") or "medium"),
+                video_crf=int(getattr(config.compress, "cut_video_crf", 18) or 18),
+                audio_bitrate_kbps=int(getattr(config.compress, "cut_audio_bitrate_kbps", 192) or 192),
+                fade_sec=float(getattr(config.compress, "cut_fade_sec", 0.02) or 0.02),
             )
 
         replace_file_safely(clip_path, _write_clip)

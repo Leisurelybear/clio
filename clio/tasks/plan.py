@@ -54,6 +54,7 @@ from clio.tasks._helpers import (
 )
 from clio.tasks.consistency import load_entity_consistency
 from clio.tasks.cut import _resolve_cut_media
+from clio.transition_review import review_plan_transitions
 from clio.utils import format_index, plan_day_stem, resolve_binary, write_json_atomic, write_text_atomic
 from clio.vmeta import VideoMeta
 
@@ -709,11 +710,12 @@ def _finalize_plan(
     consistency_report: dict[str, Any] | None,
     transcripts_map: dict[str, dict],
     tracker: ProgressReporter | None,
+    reviewed_count: int = 0,
 ) -> dict[str, Any]:
     from clio.plan_model import Plan
 
     plan_obj = Plan.from_dict(plan)
-    if snapped_count:
+    if snapped_count or reviewed_count:
         plan_obj.recalculate_total_estimated_sec()
     plan = plan_obj.to_dict()
     plan["source_inputs"] = _source_inputs_from_clips(clips)
@@ -891,6 +893,40 @@ def run_plan_vlog(
             snapped_count = 0
         else:
             print(t("task.plan.snap_summary", {"count": snapped_count}))
+
+    # Visual transition review runs after snapping (the observation step) so
+    # its start/end micro-adjustments survive into the written plan and cuts.
+    reviewed_count = 0
+    if bool(getattr(config.plan, "visual_transition_review", False)):
+        pre_review = [segment.get("use_timeline") for segment in plan.get("sequence", []) if isinstance(segment, dict)]
+        reviewed = review_plan_transitions(
+            plan,
+            config,
+            clips,
+            cancel_event=cancel_event,
+            task_prompts=task_prompts,
+        )
+        post_review = [
+            segment.get("use_timeline") for segment in reviewed.get("sequence", []) if isinstance(segment, dict)
+        ]
+        reviewed_count = sum(1 for before, after in zip(pre_review, post_review, strict=False) if before != after)
+        plan = reviewed
+        if reviewed_count:
+            issues = plan_validation_issues(
+                plan,
+                clips,
+                0.0,
+                min_segment_sec=float(getattr(config.plan, "min_segment_sec", 3.0) or 3.0),
+            )
+            if issues:
+                for segment, original in zip(
+                    (item for item in plan.get("sequence", []) if isinstance(item, dict)),
+                    pre_review,
+                    strict=False,
+                ):
+                    segment["use_timeline"] = original
+                print(t("task.plan.snap_postcheck_failed", {"errors": "；".join(issues)}))
+                reviewed_count = 0
     return _finalize_plan(
         config,
         plan,
@@ -905,6 +941,7 @@ def run_plan_vlog(
         consistency_report=consistency_report,
         transcripts_map=transcripts_map,
         tracker=tracker,
+        reviewed_count=reviewed_count,
     )
 
 

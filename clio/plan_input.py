@@ -9,6 +9,10 @@ from clio.config import AppConfig
 
 _CAMERAS = frozenset({"fixed", "handheld", "pan", "zoom", "follow"})
 _QUALITIES = frozenset({"ok", "shaky", "dark", "blocked"})
+_SHOT_SIZES = frozenset({"extreme_wide", "wide", "medium", "close_up", "extreme_close_up"})
+_CAMERA_DIRECTIONS = frozenset({"static", "left", "right", "forward", "backward", "up", "down", "orbit"})
+_TIMELINE_ROW_FLOOR = 8
+_TIMELINE_SECONDS_PER_ROW = 30.0
 
 
 def _positive_limit(config: AppConfig, name: str, default: int) -> int:
@@ -100,6 +104,22 @@ def _project_timeline_row(item: dict[str, Any]) -> dict[str, Any] | None:
         clean_tags = [tag.strip() for tag in tags if isinstance(tag, str) and tag.strip()]
         if clean_tags:
             row["tags"] = list(dict.fromkeys(clean_tags))
+    # Detailed visual fields are part of the analysis contract. Dropping them
+    # made the planner choose shots from descriptions alone, so keep every
+    # field the analyzer produced (sanitized) when the row is projected.
+    shot_size = item.get("shot_size")
+    if isinstance(shot_size, str) and shot_size.strip().lower() in _SHOT_SIZES:
+        row["shot_size"] = shot_size.strip().lower()
+    direction = item.get("camera_direction")
+    if isinstance(direction, str) and direction.strip().lower() in _CAMERA_DIRECTIONS:
+        row["camera_direction"] = direction.strip().lower()
+    for field in ("first_frame", "last_frame", "audio"):
+        value = item.get(field)
+        if isinstance(value, str) and value.strip():
+            row[field] = value.strip()
+    energy = _score(item.get("energy"))
+    if energy is not None:
+        row["energy"] = energy
     return row
 
 
@@ -269,6 +289,25 @@ def _clip_duration_sec(clip: dict[str, Any]) -> float:
     return round(duration, 3) if duration is not None and duration > 0 else 0.0
 
 
+def effective_timeline_row_limit(clip: dict[str, Any], config: AppConfig) -> int:
+    """Scale the planning row budget with the material duration.
+
+    A flat eight-row projection showed only ~9% of a 15-minute clip, so the
+    configured value is now a floor: allow one row per 30 seconds of material
+    (never fewer than eight) while still honoring a larger explicit budget.
+    ``0`` remains the documented "unlimited" escape hatch.
+    """
+    configured = _positive_limit(config, "max_timeline_rows_per_clip", 8)
+    if configured == 0:
+        return 0
+    duration = _clip_duration_sec(clip)
+    scaled = max(
+        _TIMELINE_ROW_FLOOR,
+        math.ceil(duration / _TIMELINE_SECONDS_PER_ROW) if duration > 0 else 0,
+    )
+    return max(configured, scaled)
+
+
 def plan_candidate_limit(config: AppConfig) -> int:
     return _positive_limit(config, "max_candidate_clips", 60)
 
@@ -355,7 +394,6 @@ def resolve_plan_candidates(clips: list[dict[str, Any]], keep: Any, limit: int) 
 
 def build_plan_clips(clips: list[dict[str, Any]], config: AppConfig) -> list[dict[str, Any]]:
     """Project full analysis clips into a deterministic, bounded plan input."""
-    row_limit = _positive_limit(config, "max_timeline_rows_per_clip", 8)
     moment_limit = _positive_limit(config, "max_key_moments_per_clip", 6)
     projected: list[dict[str, Any]] = []
 
@@ -371,7 +409,7 @@ def build_plan_clips(clips: list[dict[str, Any]], config: AppConfig) -> list[dic
         raw_timeline = clip.get("timeline")
         raw_rows = [item for item in raw_timeline if isinstance(item, dict)] if isinstance(raw_timeline, list) else []
         projected_rows = [row for item in raw_rows if (row := _project_timeline_row(item)) is not None]
-        timeline = _select_timeline_rows(projected_rows, row_limit, priority_spans)
+        timeline = _select_timeline_rows(projected_rows, effective_timeline_row_limit(clip, config), priority_spans)
 
         item: dict[str, Any] = {
             "index": clip.get("index", ""),

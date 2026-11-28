@@ -1101,7 +1101,7 @@ def test_plan_projection_uses_full_clips_for_transcripts_and_range_validation(mo
     cfg = _fake_config()
     cfg.plan.max_clips_per_day = 10
     cfg.plan.target_duration_sec = 10
-    cfg.plan.max_timeline_rows_per_clip = 1
+    cfg.plan.max_timeline_rows_per_clip = 8
     cfg.plan.max_key_moments_per_clip = 6
     object.__setattr__(cfg, "whisper", SimpleNamespace(enabled=True, max_segments_per_clip=5))
     full_clip = {
@@ -1112,13 +1112,13 @@ def test_plan_projection_uses_full_clips_for_transcripts_and_range_validation(mo
         "summary": "",
         "timeline": [
             {
-                "start": "00:00",
-                "end": "00:10",
-                "description": "visible",
-                "score": 5,
-                "transcript_segments": [{"start": 0, "end": 1, "text": "INLINE_SECRET"}],
-            },
-            {"start": "00:20", "end": "00:30", "description": "omitted", "score": 1},
+                "start": f"{index * 10 // 60:02d}:{index * 10 % 60:02d}",
+                "end": f"{(index + 1) * 10 // 60:02d}:{(index + 1) * 10 % 60:02d}",
+                "description": "visible" if index == 0 else ("omitted" if index == 3 else f"row-{index}"),
+                "score": 5 if index == 0 else 1,
+                **({"transcript_segments": [{"start": 0, "end": 1, "text": "INLINE_SECRET"}]} if index == 0 else {}),
+            }
+            for index in range(60)
         ],
         "transcript": "INLINE_SECRET",
     }
@@ -1142,7 +1142,7 @@ def test_plan_projection_uses_full_clips_for_transcripts_and_range_validation(mo
             }
         ),
     )
-    transcripts = {"a": {"segments": [{"start": 22, "end": 23, "text": "from full timeline"}]}}
+    transcripts = {"a": {"segments": [{"start": 52, "end": 53, "text": "from full timeline"}]}}
 
     result = plan_daily_vlog(
         projected,
