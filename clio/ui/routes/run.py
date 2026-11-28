@@ -173,7 +173,11 @@ def _run_pipeline_task(context) -> dict[str, Any]:
         tracker.cancelled(t("task.cancelled"))
         raise
     except Exception as e:
-        tracker.error(f"pipeline failed: {e}")
+        cancel_event = getattr(context, "cancel_event", None)
+        if cancel_event is not None and cancel_event.is_set():
+            tracker.cancelled(t("task.cancelled"))
+        else:
+            tracker.error(f"pipeline failed: {e}")
         raise
     return result
 
@@ -272,7 +276,11 @@ def _run_rerun_task(context) -> dict[str, Any]:
         tracker.cancelled(t("task.cancelled"))
         raise
     except Exception as e:
-        tracker.error(f"rerun failed: {e}")
+        cancel_event = getattr(context, "cancel_event", None)
+        if cancel_event is not None and cancel_event.is_set():
+            tracker.cancelled(t("task.cancelled"))
+        else:
+            tracker.error(f"rerun failed: {e}")
         raise
     return {"task": task_name, "video": video_basename}
 

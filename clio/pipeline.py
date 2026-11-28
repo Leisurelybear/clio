@@ -13,6 +13,7 @@ from clio.config import AppConfig
 from clio.i18n import t
 from clio.log import timed
 from clio.progress import ProgressReporter, ProgressTracker
+from clio.task_center.reporter import TaskCancelled
 
 # Re-export everything for backward compatibility (imported by main.py, ui)
 from clio.tasks._helpers import (
@@ -256,7 +257,15 @@ def run_pipeline_steps(
                 _record_step_result(summary, step, label, result, strict=strict)
         if not (cancel_event and cancel_event.is_set()):
             tracker.done(t("pipeline.done", {"output_dir": config.paths.output_dir}))
+    except TaskCancelled:
+        # A cancellation sentinel is not a pipeline failure; the manager emits
+        # the single terminal cancellation notification.
+        tracker.cancelled(t("task.cancelled"))
+        raise
     except Exception as e:
-        tracker.error(str(e))
+        if cancel_event is not None and cancel_event.is_set():
+            tracker.cancelled(t("task.cancelled"))
+        else:
+            tracker.error(str(e))
         raise
     return summary
