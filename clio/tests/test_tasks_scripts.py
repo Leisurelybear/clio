@@ -797,3 +797,71 @@ def test_plan_voiceover_artifact_overwrite_required_preserves_same_lineage_edit(
         "day1_plan_voiceover.json",
         "day1_plan_voiceover.md",
     }
+
+
+@patch("clio.tasks.scripts.generate_voiceover")
+def test_voiceover_user_save_during_ai_is_backed_up_and_preserved(mock_gen, cfg: AppConfig):
+    """R-02: a save made after the pre-check must survive the AI writeback."""
+    from clio.artifact_guard import mark_user_edited
+    from clio.tasks.scripts import run_generate_scripts
+
+    (cfg.texts_dir / "001.json").write_text(json.dumps({"title": "t"}), encoding="utf-8")
+    mock_gen.return_value = {"title": "t", "voiceover": "old", "edit_tip": ""}
+    run_generate_scripts(cfg)
+
+    out = cfg.scripts_dir / "001_voiceover.json"
+    md_out = cfg.scripts_dir / "001_voiceover.md"
+    # Invalidate the lineage so regeneration really calls the mocked AI.
+    (cfg.texts_dir / "001.json").write_text(json.dumps({"title": "t", "summary": "changed"}), encoding="utf-8")
+    mock_gen.reset_mock()
+
+    def _user_saves_during_ai(*args, **kwargs):
+        edited = json.loads(out.read_text(encoding="utf-8"))
+        edited["voiceover"] = "user saved while AI was running"
+        mark_user_edited(edited, edited_at="2026-11-28T00:00:00Z")
+        out.write_text(json.dumps(edited), encoding="utf-8")
+        return {"title": "t", "voiceover": "new from AI", "edit_tip": ""}
+
+    mock_gen.side_effect = _user_saves_during_ai
+    run_generate_scripts(cfg)
+
+    preserved = json.loads(out.read_text(encoding="utf-8"))
+    assert preserved["voiceover"] == "user saved while AI was running"
+    assert preserved["_user_edited"] is True
+    backups = sorted(cfg.scripts_dir.glob("001_voiceover.json.bak.*"))
+    assert len(backups) == 1
+    assert json.loads(backups[0].read_text(encoding="utf-8"))["voiceover"] == "user saved while AI was running"
+    assert "new from AI" not in md_out.read_text(encoding="utf-8")
+
+
+def test_plan_voiceover_user_save_during_ai_is_backed_up_and_preserved(cfg: AppConfig):
+    """R-02: daily plan voiceover follows the same late-edit protection."""
+    from clio.artifact_guard import mark_user_edited
+    from clio.tasks.scripts import run_generate_plan_voiceovers
+
+    _write_plan_voiceover_inputs(cfg)
+    out_json = cfg.scripts_dir / "day1_plan_voiceover.json"
+    out_md = cfg.scripts_dir / "day1_plan_voiceover.md"
+    out_json.write_text(json.dumps({"voiceover": "original"}), encoding="utf-8")
+    out_md.write_text("original md", encoding="utf-8")
+
+    def _user_saves_during_ai(plan, clip_data, position, template, config, **kwargs):
+        edited = json.loads(out_json.read_text(encoding="utf-8"))
+        edited["voiceover"] = "user saved during generation"
+        mark_user_edited(edited, edited_at="2026-11-28T00:00:00Z")
+        out_json.write_text(json.dumps(edited), encoding="utf-8")
+        return _fake_plan_voiceover(plan, clip_data, position, template, config, **kwargs)
+
+    with patch("clio.tasks.scripts.generate_plan_voiceover", side_effect=_user_saves_during_ai):
+        result = run_generate_plan_voiceovers(cfg, day_label="day1", overwrite=True)
+
+    assert result is None
+    preserved = json.loads(out_json.read_text(encoding="utf-8"))
+    assert preserved["voiceover"] == "user saved during generation"
+    assert preserved["_user_edited"] is True
+    json_backups = sorted(cfg.scripts_dir.glob("day1_plan_voiceover.json.bak.*"))
+    md_backups = sorted(cfg.scripts_dir.glob("day1_plan_voiceover.md.bak.*"))
+    assert len(json_backups) == 1
+    assert len(md_backups) == 1
+    assert json.loads(json_backups[0].read_text(encoding="utf-8"))["voiceover"] == "user saved during generation"
+    assert out_md.read_text(encoding="utf-8") == "original md"

@@ -266,13 +266,24 @@ def _select_compress_videos(
     return videos
 
 
+def _vmeta_records_completion(meta: VideoMeta | None, path: Path) -> bool:
+    """True when a .vmeta sidecar proves an encode finished for this output.
+
+    Short clips can legitimately compress to a few KB. The size guard is for
+    partially written files from interrupted runs, which never get a sidecar.
+    """
+    return meta is not None and bool(meta.verify) and meta.target_path == path.name
+
+
 def _scan_existing_compressed(
     config: AppConfig,
     ffprobe: str,
     *,
     quiet: bool = False,
 ) -> tuple[dict[str, list[tuple[int, Path, VideoMeta | None]]], dict[str, list[Path]]]:
-    # Only include files >= 50KB to skip partially-written files from interrupted runs.
+    # Only drop small files without a completion sidecar: those are fragments
+    # from interrupted runs. A .vmeta written after a successful encode makes
+    # even a tiny finished clip a valid existing artifact.
     min_valid_size = 50 * 1024
     existing_map: dict[str, list[tuple[int, Path, VideoMeta | None]]] = {}
     # Files ffprobe could not read during scan. A probe timeout/fork failure is
@@ -287,7 +298,8 @@ def _scan_existing_compressed(
             continue
         if is_legacy_split_path(f):
             continue
-        if f.stat().st_size < min_valid_size:
+        meta = VideoMeta.read(f)
+        if f.stat().st_size < min_valid_size and not _vmeta_records_completion(meta, f):
             continue
         candidates.append(f)
     # One ffprobe spawn per output is the scan bottleneck; batch the probes so

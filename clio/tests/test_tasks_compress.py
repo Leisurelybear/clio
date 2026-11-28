@@ -834,3 +834,31 @@ class TestCaptureTimeOrdering:
         records = run_compress_all(cfg)
 
         assert [r.stem for r in records] == ["001_20240115_090000", "002_b_unknown", "003_a_unknown"]
+
+    def test_tiny_compressed_with_completion_sidecar_is_reused(self, monkeypatch, tmp_path: Path):
+        """R-03: a completed tiny clip must survive the 50 KB fragment guard."""
+        cfg = _cfg(tmp_path)
+        _add_video(cfg, "tiny.mp4")
+        monkeypatch.setattr("clio.tasks.compress.resolve_binary", lambda *a: "ffmpeg")
+        monkeypatch.setattr("clio.tasks.compress.get_duration_sec", lambda *a, **kw: 10.0)
+        monkeypatch.setattr("clio.tasks.compress._safe_duration", lambda *a, **kw: 10.0)
+        call_count = [0]
+
+        def _mock_compress(inp, outp, c, **kw):
+            call_count[0] += 1
+            outp.write_bytes(b"\x00" * 100)  # far below the 50 KB fragment threshold
+            return outp
+
+        monkeypatch.setattr("clio.tasks.compress.compress_video", _mock_compress)
+        cfg.analyze.skip_existing = False
+        first = run_compress_all(cfg)
+        assert call_count[0] == 1
+        assert [r.stem for r in first] == ["001_tiny"]
+        assert (cfg.compressed_dir / "001_tiny.vmeta").is_file()
+
+        cfg.analyze.skip_existing = True
+        monkeypatch.setattr("clio.tasks.compress._next_index", lambda *a: 1)
+        second = run_compress_all(cfg)
+        assert call_count[0] == 1, "second run must reuse the tiny completed artifact"
+        assert [r.stem for r in second] == ["001_tiny"]
+        assert sorted(p.name for p in cfg.compressed_dir.glob("*.mp4")) == ["001_tiny.mp4"]

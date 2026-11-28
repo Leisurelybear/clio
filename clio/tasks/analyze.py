@@ -42,6 +42,7 @@ from clio.artifact_guard import (
     ArtifactOverwriteConfirmationRequired,
     artifact_requires_overwrite_confirmation,
     backup_artifacts,
+    is_user_edited,
 )
 from clio.compress import analysis_compress_advice
 from clio.config import AppConfig
@@ -1111,6 +1112,49 @@ def _guard_protected_stale(
     backup_artifacts(backup_paths)
 
 
+def _snapshot_artifacts(paths: Sequence[Path]) -> dict[Path, bytes]:
+    """Remember artifact bytes before the AI call so a later save is visible."""
+    snapshot: dict[Path, bytes] = {}
+    for path in paths:
+        try:
+            snapshot[path] = path.read_bytes()
+        except OSError:
+            continue
+    return snapshot
+
+
+def _guard_late_user_edit(paths: Sequence[Path], snapshot: dict[Path, bytes]) -> list[Path]:
+    """Re-read artifacts before the final write and preserve saves made meanwhile.
+
+    An edit already present before the AI call keeps the existing overwrite
+    contract (including confirmed replacement). A new or changed user edit is
+    backed up and returned so the caller can skip the replacement entirely.
+    """
+    edited: list[Path] = []
+    for path in paths:
+        if not path.is_file():
+            continue
+        try:
+            raw = path.read_bytes()
+            data = json.loads(raw.decode("utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        if not is_user_edited(data) or snapshot.get(path) == raw:
+            continue
+        edited.append(path)
+    if not edited:
+        return edited
+    backups: list[Path] = []
+    for path in edited:
+        backups.append(path)
+        companion = path.with_suffix(".txt")
+        if companion.is_file() and companion not in backups:
+            backups.append(companion)
+    backup_artifacts(backups)
+    print(t("task.artifact.late_user_edit_preserved", {"items": ", ".join(p.name for p in edited)}))
+    return edited
+
+
 def _finalize_analysis_artifacts(
     analysis: dict,
     *,
@@ -1249,6 +1293,7 @@ def _process_video_item(
         confirm_artifact_overwrite=confirm_artifact_overwrite,
         backup=False,
     )
+    artifact_snapshot = _snapshot_artifacts([*existing, *(candidate.with_suffix(".txt") for candidate in existing)])
 
     print(t("task.analyze.analyzing", {"name": compressed.name}))
     t0 = time.monotonic()
@@ -1301,6 +1346,34 @@ def _process_video_item(
 
     # Re-check immediately before replacing files so an edit made while the
     # provider call was running still cannot be overwritten silently.
+    late_edited = _guard_late_user_edit([json_path, final_text, *stale_candidates], artifact_snapshot)
+    if late_edited:
+        # The user's save wins: keep both the JSON and its text sibling, and
+        # do not prune stale artifacts that may hold that same edit.
+        cleanup_window_cache_dir(window_cache_dir(config.paths.output_dir, compressed.stem))
+        preserved = next(
+            (path for path in (json_path, *late_edited) if path.is_file() and path.suffix.lower() == ".json"),
+            json_path,
+        )
+        preserved_data: dict | None = None
+        try:
+            loaded = json.loads(preserved.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                preserved_data = loaded
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            pass
+        return _build_cached_record(
+            compressed=compressed,
+            original=original,
+            idx_str=idx_str,
+            idx_val=idx_val,
+            json_path=preserved,
+            analysis=preserved_data if preserved_data is not None else analysis,
+            duration_sec=duration_sec,
+            config=config,
+            tracker=tracker,
+            state=state,
+        )
     _guard_protected_stale(
         stale_candidates,
         confirm_artifact_overwrite=confirm_artifact_overwrite,
@@ -1337,26 +1410,78 @@ def _list_compressed_videos(directory: Path) -> list[Path]:
 def _collect_single_file_items(
     single_file: Path,
     config: AppConfig,
-) -> list[tuple[Path, Path, str]] | None:
-    items: list[tuple[Path, Path, str]] = []
-    # Prefer the .vindex sidecar: O(1) split discovery for multi-segment originals.
+) -> list[tuple[Path, Path, str]]:
+    """Resolve compressed artifacts that provably belong to one original.
+
+    The source path recorded in ``.vmeta`` is authoritative and compared for
+    equality, so neither IMG-1 vs IMG-12 prefix hits nor same-name sources in
+    different directories can cross-assign scripts/transcripts. A matching
+    ``.vindex`` is only a fast path for split discovery and must declare the
+    same source. Legacy artifacts without sidecars use an exact stem match.
+    Unresolved or ambiguous identities raise instead of guessing a neighbour.
+    """
+    target_keys = {_path_key(single_file), _path_key(single_file.resolve())}
+
+    def _source_matches(path: Path) -> bool:
+        return _path_key(path) in target_keys
+
+    indexed_by_source: list[Path] = []
+    legacy_matches: list[Path] = []
+
+    # .vindex is keyed by source stem, which can collide across directories;
+    # only accept an index that declares this exact source.
     vindex = VideoIndex.read(single_file.stem, config.compressed_dir)
-    if vindex is not None:
-        comp_paths = vindex.compressed_paths(config.compressed_dir)
-        if not comp_paths:
-            print(t("task.analyze.vindex_missing_compressed", {"name": single_file.name}))
-            return None
+    if vindex is not None and _source_matches(Path(vindex.source_path)):
+        for comp in vindex.compressed_paths(config.compressed_dir):
+            meta = VideoMeta.read(comp)
+            if meta is not None and meta.source_path and not _source_matches(Path(meta.source_path)):
+                continue
+            indexed_by_source.append(comp)
+
+    if not indexed_by_source:
+        for comp in _list_compressed_videos(config.compressed_dir):
+            source = _artifact_source_path(comp)
+            if source is not None:
+                if _source_matches(source):
+                    indexed_by_source.append(comp)
+                continue
+            # No metadata: an exact stem match is the only safe legacy fallback.
+            stem = comp.stem.split("_", 1)[-1]
+            if SEGMENT_SUFFIX_RE.sub("", stem).lower() == single_file.stem.lower():
+                legacy_matches.append(comp)
+
+    if indexed_by_source:
+        comp_paths = indexed_by_source
+    elif len(legacy_matches) == 1:
+        comp_paths = legacy_matches
+    elif legacy_matches:
+        raise RuntimeError(
+            t(
+                "task.analyze.single_file_compressed_ambiguous",
+                {"name": single_file.name, "items": ", ".join(p.name for p in legacy_matches)},
+            )
+        )
     else:
-        # Fall back to original-stem matching so every matching segment is analyzed.
-        comp_paths = [
-            p for p in _list_compressed_videos(config.compressed_dir) if single_file.stem.lower() in p.stem.lower()
-        ]
-        if not comp_paths:
-            print(t("task.analyze.compressed_missing", {"name": single_file.name}))
-            return None
-    for comp in comp_paths:
-        idx_str = comp.stem.split("_", 1)[0]
-        items.append((comp, single_file, idx_str))
+        raise RuntimeError(t("task.analyze.single_file_compressed_missing", {"name": single_file.name}))
+
+    items: list[tuple[Path, Path, str]] = []
+    seen: set[Path] = set()
+    for comp in sorted(comp_paths, key=lambda p: p.name):
+        resolved = comp.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        # The numeric prefix of the artifact is the resolved index; keep every
+        # downstream identity keyed to it rather than to the reusable stem.
+        prefix = comp.stem.split("_", 1)[0]
+        if not prefix.isdigit():
+            raise RuntimeError(
+                t(
+                    "task.analyze.single_file_compressed_ambiguous",
+                    {"name": single_file.name, "items": comp.name},
+                )
+            )
+        items.append((comp, single_file, prefix))
     return items
 
 
@@ -1592,8 +1717,6 @@ def run_analyze_all(
 
     if single_file:
         items = _collect_single_file_items(single_file, config)
-        if items is None:
-            return AnalyzeResult()
     else:
         items = _collect_project_items(config, stem_cache, selected_paths, warn_missing=True)
 

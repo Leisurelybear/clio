@@ -6,6 +6,7 @@ import hashlib
 import json
 import threading
 import time
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
@@ -88,6 +89,49 @@ def _voiceover_output_paths(json_file: Path, config: AppConfig) -> tuple[Path, P
         config.scripts_dir / f"{json_file.stem}_voiceover.json",
         config.scripts_dir / f"{json_file.stem}_voiceover.md",
     )
+
+
+def _artifact_snapshot(paths: Sequence[Path]) -> dict[Path, bytes]:
+    """Remember artifact bytes before the AI call so a later save is visible."""
+    snapshot: dict[Path, bytes] = {}
+    for path in paths:
+        try:
+            snapshot[path] = path.read_bytes()
+        except OSError:
+            continue
+    return snapshot
+
+
+def _guard_late_user_edit(paths: Sequence[Path], snapshot: dict[Path, bytes]) -> list[Path]:
+    """Re-read artifacts before writing and preserve saves made during generation.
+
+    An edit that predates the AI call keeps the existing overwrite contract;
+    a new or changed edit is backed up and returned so the caller skips the
+    replacement and notifies the user.
+    """
+    edited: list[Path] = []
+    for path in paths:
+        if not path.is_file():
+            continue
+        try:
+            raw = path.read_bytes()
+            data = json.loads(raw.decode("utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        if not is_user_edited(data) or snapshot.get(path) == raw:
+            continue
+        edited.append(path)
+    if not edited:
+        return edited
+    backups: list[Path] = []
+    for path in edited:
+        backups.append(path)
+        companion = path.with_suffix(".md")
+        if companion.is_file() and companion not in backups:
+            backups.append(companion)
+    backup_artifacts(backups)
+    print(t("task.artifact.late_user_edit_preserved", {"items": ", ".join(p.name for p in edited)}))
+    return edited
 
 
 def _voiceover_needs_overwrite(
@@ -210,6 +254,7 @@ def _process_one_script(
 
     if tracker:
         tracker.next(message=t("task.scripts.next", {"name": json_file.stem}))
+    artifact_snapshot = _artifact_snapshot([out, md_out])
     script = generate_voiceover(
         data,
         template,
@@ -221,6 +266,11 @@ def _process_one_script(
     )
     if cancel_event and cancel_event.is_set():
         return "cancelled"
+    if _guard_late_user_edit([out, md_out], artifact_snapshot):
+        state.mark(orig_stem, "voiceover", "skipped")
+        if tracker:
+            tracker.log(t("task.artifact.late_user_edit_preserved", {"items": out.name}))
+        return False
     add_schema_version(script)
     clear_user_edited(script)
     script["_lineage"] = _voiceover_lineage_fingerprint(config, data, template, task_prompts, context_override)
@@ -685,6 +735,7 @@ def run_generate_plan_voiceovers(
         )
 
     source_by_index = {_index_key(source.get("index")): source for source in source_inputs}
+    artifact_snapshot = _artifact_snapshot([out_json, out_md])
     result_segments = _generate_plan_voiceover_segments(
         plan,
         sequence,
@@ -700,6 +751,11 @@ def run_generate_plan_voiceovers(
         task_prompts,
     )
     if result_segments is None:
+        return None
+    if _guard_late_user_edit([out_json, out_md], artifact_snapshot):
+        state = ProcessingState(config.paths.output_dir)
+        for stem in state_stems:
+            state.mark(stem, "voiceover", "skipped")
         return None
 
     result: dict[str, Any] = {
