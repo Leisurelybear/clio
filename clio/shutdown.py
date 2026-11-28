@@ -20,6 +20,12 @@ _hooks_installed = False
 _called = False
 _called_lock = threading.Lock()
 
+# Signal handlers must never block: they only record the signal and wake a
+# dedicated cleanup thread (O-16).
+_shutdown_event = threading.Event()
+_shutdown_signum: int | None = None
+_shutdown_watcher_thread: threading.Thread | None = None
+
 
 def _sprint(msg: str) -> None:
     """Print a shutdown message without ever raising.
@@ -122,16 +128,50 @@ def reset_stop_flag() -> None:
 
 
 def _signal_handler(signum, frame) -> None:
-    before_stop()
-    signal.signal(signum, signal.SIG_DFL)
-    os.kill(os.getpid(), signum)
+    """Record the signal only — all blocking cleanup happens off-handler."""
+    global _shutdown_signum
+    del frame
+    if _shutdown_signum is None:
+        _shutdown_signum = int(signum)
+    _shutdown_event.set()
+
+
+def _exit_after_cleanup(signum: int) -> None:
+    """Terminate promptly once cleanup finished (bounded, no further waits)."""
+    run_exitfuncs = getattr(atexit, "_run_exitfuncs", None)
+    if callable(run_exitfuncs):
+        with suppress(Exception):
+            run_exitfuncs()
+    os._exit(128 + int(signum))
+
+
+def _shutdown_watcher_loop() -> None:
+    """Perform cleanup once a signal wakes the handler's event."""
+    _shutdown_event.wait()
+    try:
+        before_stop()
+    finally:
+        signum = _shutdown_signum if isinstance(_shutdown_signum, int) else 15
+        _exit_after_cleanup(signum)
 
 
 def install_hooks() -> None:
-    global _hooks_installed
+    global _hooks_installed, _shutdown_watcher_thread
     if _hooks_installed:
         return
     _hooks_installed = True
     atexit.register(before_stop)
-    with suppress(ValueError, OSError):
-        signal.signal(signal.SIGTERM, _signal_handler)
+    signals = [signal.SIGTERM, signal.SIGINT]
+    if os.name == "nt":
+        sigbreak = getattr(signal, "SIGBREAK", None)
+        if sigbreak is not None:
+            signals.append(sigbreak)
+    for signum in signals:
+        with suppress(ValueError, OSError):
+            signal.signal(signum, _signal_handler)
+    _shutdown_watcher_thread = threading.Thread(
+        target=_shutdown_watcher_loop,
+        name="clio-shutdown",
+        daemon=True,
+    )
+    _shutdown_watcher_thread.start()

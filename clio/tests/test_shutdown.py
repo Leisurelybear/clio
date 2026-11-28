@@ -15,11 +15,15 @@ def _reset_globals():
         shutdown_mod._called = False
         shutdown_mod._hooks_installed = False
         shutdown_mod._running_processes.clear()
+        shutdown_mod._shutdown_event.clear()
+        shutdown_mod._shutdown_signum = None
     yield
     with shutdown_mod._called_lock, shutdown_mod._processes_lock:
         shutdown_mod._called = False
         shutdown_mod._hooks_installed = False
         shutdown_mod._running_processes.clear()
+        shutdown_mod._shutdown_event.clear()
+        shutdown_mod._shutdown_signum = None
 
 
 def test_register_adds_process():
@@ -142,10 +146,12 @@ def test_install_hooks_idempotent():
         patch("clio.shutdown.signal") as mock_signal,
     ):
         shutdown_mod.install_hooks()
+        first_count = mock_signal.signal.call_count
         shutdown_mod.install_hooks()
 
         assert mock_atexit.register.call_count == 1
-        mock_signal.signal.assert_called_once()
+        assert mock_signal.signal.call_count == first_count
+        assert first_count >= 2
 
 
 def test_install_hooks_registers_atexit():
@@ -156,7 +162,7 @@ def test_install_hooks_registers_atexit():
         shutdown_mod.install_hooks()
 
         mock_atexit.register.assert_called_once_with(shutdown_mod.before_stop)
-        mock_signal.signal.assert_called_once()
+        assert mock_signal.signal.call_count >= 2
 
 
 def test_install_hooks_signal_sigterm():
@@ -166,7 +172,10 @@ def test_install_hooks_signal_sigterm():
     ):
         shutdown_mod.install_hooks()
 
-        mock_signal.signal.assert_called_once_with(mock_signal.SIGTERM, shutdown_mod._signal_handler)
+        registered = {call.args[0] for call in mock_signal.signal.call_args_list}
+        assert mock_signal.SIGTERM in registered
+        assert mock_signal.SIGINT in registered
+        assert all(call.args[1] is shutdown_mod._signal_handler for call in mock_signal.signal.call_args_list)
 
 
 def test_before_stop_ignores_clear_cache_error():

@@ -341,6 +341,7 @@
   "compress.duration_unreadable": "无法读取视频时长: {path}",
   "compress.output_duration_unreadable": "压缩输出无法读取时长: {name}",
   "compress.hdr_tonemap": "HDR 源检测到：压缩时执行 HDR→SDR tone mapping: {src}",
+  "compress.hdr_tonemap_unavailable": "HDR 源检测到，但当前 ffmpeg 缺少 zscale/tonemap 滤镜：压缩时不执行 tone mapping: {src}",
   "compress.upload_budget_hint": "素材约 {minutes} 分钟，CRF 模式可能超过 {limit} MB 上传上限；已切换到受上限约束的码率",
   "compress.upload_budget_overflow": "素材约 {minutes} 分钟，已超过 {limit} MB 上传上限且无法再降低码率；请缩短分析窗口或分段处理",
   "compress.size_summary": "  体积: {before} -> {after}（压缩 {ratio}%；视频目标 {bitrate} kbps，来自尽力而为的 {budget} MB 体积预算）",

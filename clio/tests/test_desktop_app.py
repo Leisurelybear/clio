@@ -28,6 +28,7 @@ def _fake_module(name: str) -> Any:
 
 
 def test_ask_yes_no_uses_tk_messagebox(monkeypatch):
+    monkeypatch.delitem(sys.modules, "webview", raising=False)
     root = MagicMock()
     fake_tk = _fake_module("tkinter")
     fake_tk.Tk = MagicMock(return_value=root)
@@ -42,13 +43,15 @@ def test_ask_yes_no_uses_tk_messagebox(monkeypatch):
     root.destroy.assert_called_once()
 
 
-def test_ask_yes_no_falls_back_to_confirm_when_dialog_fails(monkeypatch):
+def test_ask_yes_no_falls_back_to_no_exit_when_dialog_fails(monkeypatch):
+    monkeypatch.delitem(sys.modules, "webview", raising=False)
     fake_tk = _fake_module("tkinter")
     fake_tk.Tk = MagicMock(side_effect=RuntimeError("headless"))
     fake_tk.messagebox = MagicMock()
     monkeypatch.setitem(sys.modules, "tkinter", fake_tk)
 
-    assert app_mod._ask_yes_no("Clio", "Continue?") is True
+    # A dialog that cannot be shown must never default to quitting (O-15).
+    assert app_mod._ask_yes_no("Clio", "Continue?") is False
 
 
 def test_handle_closing_idle_allows_close(monkeypatch):

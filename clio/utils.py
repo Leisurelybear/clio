@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import threading
 import time
+import weakref
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
@@ -35,7 +36,8 @@ _PROBE_INFO_CACHE: dict[tuple[str, str, int, int], dict[str, float]] = {}
 _MEDIA_DETAILS_CACHE_MAX = 512
 _MEDIA_DETAILS_CACHE_LOCK = threading.Lock()
 _MEDIA_DETAILS_CACHE: dict[tuple[str, str, int, int], dict[str, Any]] = {}
-_PATH_WRITE_LOCKS: dict[str, threading.RLock] = {}
+# Weak values let per-path locks disappear once no caller holds them (O-17).
+_PATH_WRITE_LOCKS: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
 _PATH_WRITE_LOCKS_GUARD = threading.Lock()
 _BINARY_PATH_CACHE: dict[str, str] = {}
 _BINARY_PATH_CACHE_LOCK = threading.Lock()
@@ -749,7 +751,7 @@ def write_bytes_atomic(path: Path, data: bytes) -> None:
 
 def _write_bytes_atomic_unlocked(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    _cleanup_stale_atomic_tmps(path)
+    _throttled_cleanup_stale_atomic_tmps(path)
     existing_mode: int | None = None
     if path.exists():
         try:
@@ -775,6 +777,27 @@ def _write_bytes_atomic_unlocked(path: Path, data: bytes) -> None:
 
 
 _STALE_TMP_MAX_AGE_SEC = 24 * 3600
+# Scanning a directory for abandoned temps on every atomic save is expensive
+# during bulk writes. At most one scan per directory every 60 s is enough for
+# 24h-old leftovers (O-11).
+_ATOMIC_TMP_CLEANUP_INTERVAL_SEC = 60.0
+_atomic_tmp_cleanup_lock = threading.Lock()
+_last_atomic_tmp_cleanup: dict[str, float] = {}
+
+
+def _throttled_cleanup_stale_atomic_tmps(path: Path) -> None:
+    """Run the stale-temp scan at most once per directory per 60 seconds."""
+    try:
+        key = str(path.parent.resolve())
+    except OSError:
+        key = str(path.parent)
+    now = time.monotonic()
+    with _atomic_tmp_cleanup_lock:
+        last = _last_atomic_tmp_cleanup.get(key)
+        if last is not None and now - last < _ATOMIC_TMP_CLEANUP_INTERVAL_SEC:
+            return
+        _last_atomic_tmp_cleanup[key] = now
+    _cleanup_stale_atomic_tmps(path)
 
 
 def _cleanup_stale_atomic_tmps(path: Path, *, max_age_sec: float = _STALE_TMP_MAX_AGE_SEC) -> None:

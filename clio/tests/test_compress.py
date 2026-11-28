@@ -150,6 +150,9 @@ class TestCompressVideo:
 
     def test_hdr_source_gets_hdr_to_sdr_tonemap(self, monkeypatch, tmp_path: Path):
         monkeypatch.setattr("clio.compress._is_hdr_source", lambda *_args: True)
+        # The local ffmpeg build may omit zscale; the tone-map branch itself is
+        # what this test covers (fallback is covered in the review regression test).
+        monkeypatch.setattr("clio.compress.has_filter", lambda *_args: True)
 
         _result, _out, calls = self._run_compress(monkeypatch, tmp_path)
 

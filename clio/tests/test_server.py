@@ -460,7 +460,11 @@ class TestSendStatic:
         with patch.object(handler, "_send_bytes") as mock_send:
             handler._send_static("index.html")
         data = target.read_bytes()
-        mock_send.assert_called_once_with(data, "text/html; charset=utf-8")
+        mock_send.assert_called_once()
+        args, kwargs = mock_send.call_args
+        assert args == (data, "text/html; charset=utf-8")
+        assert kwargs["cache_control"].startswith("public")
+        assert kwargs["extra_headers"]["ETag"].startswith('"')
 
     def test_serves_js_with_correct_type(self, handler_cls):
         handler = _build_handler(handler_cls)
@@ -470,7 +474,11 @@ class TestSendStatic:
         with patch.object(handler, "_send_bytes") as mock_send:
             handler._send_static("app.js")
         data = target.read_bytes()
-        mock_send.assert_called_once_with(data, "application/javascript; charset=utf-8")
+        mock_send.assert_called_once()
+        args, kwargs = mock_send.call_args
+        assert args == (data, "application/javascript; charset=utf-8")
+        assert kwargs["cache_control"].startswith("public")
+        assert kwargs["extra_headers"]["ETag"].startswith('"')
 
     def test_serves_css_with_correct_type(self, handler_cls):
         handler = _build_handler(handler_cls)
@@ -480,7 +488,11 @@ class TestSendStatic:
         with patch.object(handler, "_send_bytes") as mock_send:
             handler._send_static("style.css")
         data = target.read_bytes()
-        mock_send.assert_called_once_with(data, "text/css; charset=utf-8")
+        mock_send.assert_called_once()
+        args, kwargs = mock_send.call_args
+        assert args == (data, "text/css; charset=utf-8")
+        assert kwargs["cache_control"].startswith("public")
+        assert kwargs["extra_headers"]["ETag"].startswith('"')
 
     def test_serves_json_with_correct_type(self, handler_cls):
         handler = _build_handler(handler_cls)
@@ -490,7 +502,11 @@ class TestSendStatic:
         with patch.object(handler, "_send_bytes") as mock_send:
             handler._send_static("locales/en.json")
         data = target.read_bytes()
-        mock_send.assert_called_once_with(data, "application/json; charset=utf-8")
+        mock_send.assert_called_once()
+        args, kwargs = mock_send.call_args
+        assert args == (data, "application/json; charset=utf-8")
+        assert kwargs["cache_control"].startswith("public")
+        assert kwargs["extra_headers"]["ETag"].startswith('"')
 
 
 # ===========================================================================

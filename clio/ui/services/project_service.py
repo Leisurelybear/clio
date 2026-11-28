@@ -20,6 +20,7 @@ import hashlib
 import json
 import logging
 import threading
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,28 @@ from clio.ui.services.file_service import _normalized_relative_subdir, _save_ato
 logger = logging.getLogger(__name__)
 
 _REGISTRY_LOCK = threading.RLock()
+# Parsing projects.json is redundant on every request. Cache by the file's
+# mtime+size so an external edit is visible on the next read, while unchanged
+# requests reuse the parsed mapping (O-10).
+_REGISTRY_CACHE: dict[Path, tuple[tuple[int, int], dict[str, Any]]] = {}
+
+
+def _registry_stat_key(registry_file: Path) -> tuple[int, int] | None:
+    """Cheap invalidation key for a registry file; None when unreadable."""
+    try:
+        st = registry_file.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _invalidate_registry_cache(registry_file: Path | None = None) -> None:
+    """Drop cached registry mappings after this process rewrites the file."""
+    with _REGISTRY_LOCK:
+        if registry_file is None:
+            _REGISTRY_CACHE.clear()
+        else:
+            _REGISTRY_CACHE.pop(registry_file, None)
 
 
 def _resolve_project_output_path(project_dir: Path, value: str | Path | None) -> Path | None:
@@ -170,8 +193,19 @@ def _read_registry(registry_file: Path) -> dict[str, Any]:
     copied once to ``projects-corrupt-<sha256>`` and must not be rewritten
     from defaults.  The content hash keeps repeated reads (and concurrent
     readers) from piling up duplicate quarantines.
+
+    Repeated reads of an unchanged file reuse the parsed mapping (keyed by
+    mtime+size); a modified file is parsed again on the next call.
     """
+    stat_key = _registry_stat_key(registry_file)
+    if stat_key is not None:
+        with _REGISTRY_LOCK:
+            cached = _REGISTRY_CACHE.get(registry_file)
+            if cached is not None and cached[0] == stat_key:
+                return deepcopy(cached[1])
     if not registry_file.is_file():
+        with _REGISTRY_LOCK:
+            _REGISTRY_CACHE.pop(registry_file, None)
         return {"projects": []}
 
     def quarantine(content: bytes) -> None:
@@ -193,6 +227,9 @@ def _read_registry(registry_file: Path) -> dict[str, Any]:
     if not isinstance(reg, dict):
         quarantine(raw)
         raise ValueError(t("api.projects_json_invalid"))
+    if stat_key is not None:
+        with _REGISTRY_LOCK:
+            _REGISTRY_CACHE[registry_file] = (stat_key, deepcopy(reg))
     return reg
 
 
@@ -281,6 +318,7 @@ def _remove_from_registry(dir_path: str, config_path: Path | None) -> bool:
             if keep_last:
                 data["last_project"] = last_project
         _save_atomic(registry_file, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
+        _invalidate_registry_cache(registry_file)
         return True
 
 
@@ -306,6 +344,7 @@ def _add_to_registry(dir_path: str, config_path: Path | None) -> None:
         if last_project:
             data["last_project"] = last_project
         _save_atomic(registry_file, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
+        _invalidate_registry_cache(registry_file)
 
 
 def _save_last_project(
@@ -323,6 +362,7 @@ def _save_last_project(
         last_project: str | dict[str, str] = {"name": name, "project_dir": dir_value} if dir_value else name
         data: dict[str, Any] = {"projects": paths, "last_project": last_project}
         _save_atomic(registry_file, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
+        _invalidate_registry_cache(registry_file)
 
 
 def _list_projects(

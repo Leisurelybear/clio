@@ -46,7 +46,23 @@ def _reject_real_webview_under_pytest() -> None:
 
 
 def _ask_yes_no(title: str, message: str) -> bool:
-    """Show a native confirmation dialog, failing open for headless launches."""
+    """Show a native confirmation dialog, failing closed when it cannot be shown.
+
+    pywebview's dialog is preferred: tkinter must run on the main thread and
+    crashes on macOS when invoked from the pywebview js_api worker (O-15).
+    A dialog that cannot be displayed must never default to quitting/exiting.
+    """
+    try:
+        import webview
+
+        create_dialog = getattr(webview, "create_confirmation_dialog", None)
+        if callable(create_dialog):
+            return bool(create_dialog(title, message))
+    except Exception:  # noqa: BLE001 - no pywebview window / unavailable dialog
+        pass
+    if sys.platform == "darwin":
+        # Never touch Tk from a non-main thread on macOS.
+        return False
     try:
         from tkinter import Tk, messagebox
 
@@ -58,7 +74,7 @@ def _ask_yes_no(title: str, message: str) -> bool:
         finally:
             root.destroy()
     except Exception:  # noqa: BLE001 - native dialog backends raise platform-specific failures
-        return True
+        return False
 
 
 def _confirm_web_continue() -> bool:
@@ -67,7 +83,7 @@ def _confirm_web_continue() -> bool:
 
 
 def _confirm_quit() -> bool:
-    """Native confirm dialog. Returns True (quit) when the user confirms or dialog fails."""
+    """Native confirm dialog. Returns True (quit) only when the user confirms."""
     return _ask_yes_no(t("desktop.quit_title"), t("desktop.quit_confirm"))
 
 
