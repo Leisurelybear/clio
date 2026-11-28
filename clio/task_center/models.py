@@ -134,6 +134,10 @@ class TaskRecord:
     input_data: dict[str, Any] = field(default_factory=dict)
     input_summary: dict[str, Any] = field(default_factory=dict)
     result_summary: dict[str, Any] = field(default_factory=dict)
+    # Manager instance that last wrote this task, and its latest heartbeat stamp.
+    # NULL marks rows written directly through the store or by an older schema.
+    owner: str | None = None
+    heartbeat: str | None = None
 
     def __post_init__(self) -> None:
         if not self.id.strip():

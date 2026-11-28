@@ -224,10 +224,14 @@ def test_cleanup_removes_old_and_excess_terminal_tasks_only(tmp_path):
     assert store.get("newer") is None
 
 
-def test_cleanup_keeps_task_while_notification_is_retained(tmp_path):
-    store = TaskStore(tmp_path / "tasks.sqlite3")
-    finished_at = "2026-06-01T00:00:00.000Z"
-    task = create_task(TaskKind.PIPELINE, "旧任务", task_id="linked", created_at=finished_at)
+def _finished_task_with_status_notification(store, task_id, *, finished_at, input_data=None):
+    task = create_task(
+        TaskKind.PIPELINE,
+        "旧任务",
+        task_id=task_id,
+        created_at=finished_at,
+        input_data=input_data or {},
+    )
     store.create(task)
     running = transition_task(task, TaskStatus.RUNNING, at=finished_at)
     done = transition_task(running, TaskStatus.SUCCEEDED, at=finished_at)
@@ -242,16 +246,65 @@ def test_cleanup_keeps_task_while_notification_is_retained(tmp_path):
         ),
         expected_status=TaskStatus.QUEUED,
     )
+    return task
+
+
+def test_cleanup_does_not_keep_finished_task_for_unread_notification(tmp_path):
+    store = TaskStore(tmp_path / "tasks.sqlite3")
+    task = _finished_task_with_status_notification(store, "linked", finished_at="2026-06-01T00:00:00.000Z")
 
     now = datetime.fromisoformat("2026-08-16T00:00:00+00:00")
-    assert store.cleanup(retention_days=30, max_terminal_tasks=10, now=now) == 0
-    assert store.get(task.id) is not None
-    notification = store.list_notifications()[0]
-    assert notification.task_id == task.id
-
-    store.mark_notification_read(notification.id)
     assert store.cleanup(retention_days=30, max_terminal_tasks=10, now=now) == 1
     assert store.get(task.id) is None
+    notification = store.list_notifications()[0]
+    assert notification.task_id is None
+    assert notification.read_at is None
+
+
+def test_cleanup_removes_five_finished_tasks_with_unread_notifications(tmp_path):
+    path = tmp_path / "tasks.sqlite3"
+    store = TaskStore(path)
+    finished_at = "2026-01-01T00:00:00.000Z"
+    task_ids = [f"task-{index}" for index in range(5)]
+    for index, task_id in enumerate(task_ids):
+        _finished_task_with_status_notification(store, task_id, finished_at=finished_at, input_data={"index": index})
+
+    notifications_before = store.list_notifications()
+    assert [notification.task_id for notification in notifications_before] == list(reversed(task_ids))
+
+    # 400 days later: both the task retention window and the notification cap
+    # must no longer be blocked by the still-unread messages.
+    now = datetime.fromisoformat("2027-02-05T00:00:00+00:00")
+    assert store.cleanup(retention_days=30, max_terminal_tasks=1000, now=now) == 5
+
+    for task_id in task_ids:
+        assert store.get(task_id) is None
+        assert store.events(task_id=task_id) == []
+    notifications_after = store.list_notifications()
+    assert len(notifications_after) == 5
+    for before, after in zip(notifications_before, notifications_after, strict=True):
+        assert after.id == before.id
+        assert after.task_id is None
+        assert after.read_at is None
+        assert after.created_at == before.created_at
+        assert after.data == before.data
+    with sqlite3.connect(path) as connection:
+        foreign_keys = connection.execute("PRAGMA foreign_key_list(notifications)").fetchall()
+        assert any(row[2] == "tasks" and row[3] == "task_id" and row[6] == "SET NULL" for row in foreign_keys)
+        assert connection.execute("SELECT COUNT(*) FROM task_events").fetchone()[0] == 0
+
+
+def test_cleanup_count_cap_ignores_unread_notifications(tmp_path):
+    store = TaskStore(tmp_path / "tasks.sqlite3")
+    for index in range(5):
+        _finished_task_with_status_notification(
+            store, f"task-{index}", finished_at=f"2026-08-{10 + index:02d}T00:00:00.000Z"
+        )
+
+    now = datetime.fromisoformat("2026-08-16T00:00:00+00:00")
+    assert store.cleanup(retention_days=30, max_terminal_tasks=2, now=now) == 3
+    assert len(store.list()) == 2
+    assert len(store.list_notifications()) == 2
 
 
 def test_notification_indexes_cover_inbox_order_and_task_lookup(tmp_path):
@@ -375,10 +428,46 @@ def test_store_migrates_v1_database_with_updated_at(tmp_path):
     task = store.require("legacy")
     assert task.updated_at == task.finished_at
     with sqlite3.connect(path) as connection:
-        assert connection.execute("SELECT value FROM task_meta WHERE key = 'schema_version'").fetchone()[0] == "4"
+        assert connection.execute("SELECT value FROM task_meta WHERE key = 'schema_version'").fetchone()[0] == "5"
         assert (
             connection.execute("SELECT value FROM task_meta WHERE key = 'notification_revision'").fetchone()[0] == "0"
         )
+
+
+def test_store_migrates_v4_database_with_owner_and_heartbeat(tmp_path):
+    path = tmp_path / "tasks.sqlite3"
+    with sqlite3.connect(path) as connection:
+        connection.executescript(
+            """
+            CREATE TABLE task_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO task_meta(key, value) VALUES ('schema_version', '4');
+            CREATE TABLE tasks (
+                id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL,
+                title TEXT NOT NULL, project_id TEXT, project_name TEXT, project_path TEXT,
+                parent_id TEXT, retry_of TEXT, visibility TEXT NOT NULL,
+                created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, heartbeat_at TEXT,
+                updated_at TEXT NOT NULL, phase TEXT NOT NULL DEFAULT '',
+                current INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
+                progress_pct REAL, message TEXT NOT NULL DEFAULT '',
+                cancellable INTEGER NOT NULL DEFAULT 0, cancel_requested INTEGER NOT NULL DEFAULT 0,
+                error_code TEXT, error_message TEXT, input_data_json TEXT NOT NULL DEFAULT '{}',
+                input_summary_json TEXT NOT NULL DEFAULT '{}', result_summary_json TEXT NOT NULL DEFAULT '{}'
+            );
+            INSERT INTO tasks(id, kind, status, title, visibility, created_at, updated_at)
+            VALUES ('legacy', 'pipeline', 'running', '旧任务', 'foreground',
+                    '2026-08-16T00:00:00.000Z', '2026-08-16T00:00:00.000Z');
+            """
+        )
+
+    store = TaskStore(path)
+
+    task = store.require("legacy")
+    assert task.owner is None
+    assert task.heartbeat is None
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("SELECT value FROM task_meta WHERE key = 'schema_version'").fetchone()[0] == "5"
+        assert "owner" in {row[1] for row in connection.execute("PRAGMA table_info(tasks)")}
+        assert "heartbeat" in {row[1] for row in connection.execute("PRAGMA table_info(tasks)")}
 
 
 def test_store_migrates_v2_database_with_notification_table(tmp_path):
@@ -391,7 +480,7 @@ def test_store_migrates_v2_database_with_notification_table(tmp_path):
     TaskStore(path)
 
     with sqlite3.connect(path) as connection:
-        assert connection.execute("SELECT value FROM task_meta WHERE key = 'schema_version'").fetchone()[0] == "4"
+        assert connection.execute("SELECT value FROM task_meta WHERE key = 'schema_version'").fetchone()[0] == "5"
         assert (
             connection.execute("SELECT value FROM task_meta WHERE key = 'notification_revision'").fetchone()[0] == "0"
         )
