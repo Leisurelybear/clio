@@ -245,8 +245,40 @@ def _remove_from_registry(dir_path: str, config_path: Path | None) -> bool:
         data: dict[str, Any] = {"projects": kept}
         last_project = reg.get("last_project")
         if last_project:
-            last_name = last_project.get("name") if isinstance(last_project, dict) else last_project
-            if last_name in {Path(p).name for p in kept}:
+            last_dir: str | None = None
+            last_name: str | None = None
+            if isinstance(last_project, dict):
+                raw_dir = last_project.get("project_dir") or last_project.get("input_dir")
+                last_dir = str(raw_dir) if raw_dir else None
+                raw_name = last_project.get("name")
+                last_name = raw_name if isinstance(raw_name, str) else None
+            elif isinstance(last_project, str):
+                last_name = last_project
+
+            keep_last = False
+            if last_dir:
+                # The project id is its resolved directory path, not its name
+                # or basename: display names may differ from directory names.
+                try:
+                    last_resolved = str(Path(last_dir).resolve())
+                except OSError:
+                    last_resolved = last_dir
+                for p in kept:
+                    try:
+                        kept_resolved = str(Path(p).resolve())
+                    except OSError:
+                        kept_resolved = p
+                    if kept_resolved == last_resolved:
+                        keep_last = True
+                        break
+            elif last_name:
+                # Legacy entries only carry a display name; compare it to the
+                # stored project name, falling back to the directory name.
+                for p in kept:
+                    if _read_project_name(Path(p)) == last_name or Path(p).name == last_name:
+                        keep_last = True
+                        break
+            if keep_last:
                 data["last_project"] = last_project
         _save_atomic(registry_file, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
         return True
@@ -475,14 +507,6 @@ def resolve_project_input(qs: dict, input_dir: Path, config_path: Path | None) -
     candidates: list[Path] = []
     seen: set[str] = set()
 
-    def _score(p: Path) -> int:
-        s = 0
-        if p.name == project_name:
-            s += 10
-        if p.resolve() == input_dir.resolve():
-            s += 5
-        return s
-
     # 1. Registry first (user-added order). A registered match is authoritative;
     #    sibling-only copies must not turn an explicitly registered project into
     #    an ambiguous name.
@@ -503,7 +527,6 @@ def resolve_project_input(qs: dict, input_dir: Path, config_path: Path | None) -
                 candidates.append(p)
 
     if candidates:
-        candidates.sort(key=_score, reverse=True)
         if len(candidates) == 1:
             return candidates[0]
         raise ProjectResolutionError(409, f"ambiguous project name: {project_name}")
@@ -526,7 +549,6 @@ def resolve_project_input(qs: dict, input_dir: Path, config_path: Path | None) -
         raise ProjectResolutionError(404, f"unknown project name: {project_name}")
     if len(candidates) == 1:
         return candidates[0]
-    candidates.sort(key=_score, reverse=True)
     raise ProjectResolutionError(409, f"ambiguous project name: {project_name}")
 
 

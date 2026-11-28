@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from clio._constants import DESKTOP_FOCUS_HEADER, DESKTOP_FOCUS_MARKER
 from clio.desktop.server_host import fetch_active_tasks, request_run_cancel
 from clio.desktop.single_instance import focus_first_instance
 from clio.utils import bypass_http_proxy
@@ -42,12 +43,17 @@ class _LocalUI(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         self.server.seen.append(self.path)  # type: ignore[attr-defined]
-        self._send(b"{}")
+        if self.path == "/api/desktop/focus":
+            self._send(b"{}", focus=True)
+        else:
+            self._send(b"{}")
 
-    def _send(self, body: bytes) -> None:
+    def _send(self, body: bytes, *, focus: bool = False) -> None:
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if focus:
+            self.send_header(DESKTOP_FOCUS_HEADER, DESKTOP_FOCUS_MARKER)
         self.end_headers()
         self.wfile.write(body)
 

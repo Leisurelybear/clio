@@ -372,12 +372,19 @@ def handle_get_fs_videos(handler: HandlerProtocol, qs: dict[str, Any]) -> None:
         try:
             with os.scandir(resolved) as it:
                 for entry in it:
-                    if entry.is_dir() or entry.name.startswith("."):
+                    if entry.name.startswith("."):
                         continue
-                    ext = Path(entry.name).suffix.lower()
-                    if ext not in VIDEO_EXTENSIONS:
+                    try:
+                        if entry.is_dir():
+                            continue
+                        ext = Path(entry.name).suffix.lower()
+                        if ext not in VIDEO_EXTENSIONS:
+                            continue
+                        # A dangling symlink (e.g. a not-yet-transcoded source)
+                        # must not fail the whole listing.
+                        st = entry.stat()
+                    except OSError:
                         continue
-                    st = entry.stat()
                     files.append(
                         {
                             "name": entry.name,

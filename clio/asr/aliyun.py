@@ -4,6 +4,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -78,12 +79,14 @@ class AliyunASRProvider:
         *,
         cancel_event: threading.Event | None = None,
     ) -> str:
-        lang_hints = [language] if language not in ("auto", "") else ["zh"]
-        body = {
+        body: dict[str, Any] = {
             "model": "paraformer-v2",
             "input": {"file_urls": [file_url]},
-            "parameters": {"language_hints": lang_hints},
+            "parameters": {},
         }
+        # "auto" means server-side detection; do not force a bare "zh" hint.
+        if language not in ("auto", ""):
+            body["parameters"]["language_hints"] = [language]
         resp = request_with_retry(
             lambda: httpx.post(
                 f"{DASHSCOPE_BASE}/services/audio/asr/transcription",
