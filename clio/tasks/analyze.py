@@ -524,6 +524,99 @@ def analysis_cache_status(
     )
 
 
+def transcribe_needed(
+    config: AppConfig,
+    compressed: Path,
+    *,
+    out_path: Path | None = None,
+    overwrite: bool = False,
+) -> bool:
+    """Whether the transcribe task would (re)generate this compressed video's transcript.
+
+    This mirrors the runtime cache gate in ``clio.tasks.transcribe`` (existence,
+    corrupt JSON and engine/model/language drift). Preview and execution must
+    agree on this decision: a changed transcription model invalidates both the
+    transcript and any analysis that consumes it.
+    """
+    from clio.tasks.transcribe import _transcript_cache_mismatches
+
+    if overwrite or not config.analyze.skip_existing:
+        return True
+    transcripts_dir = getattr(config, "transcripts_dir", None)
+    path = out_path or (
+        transcripts_dir / f"{compressed.stem}_transcript.json" if isinstance(transcripts_dir, Path) else None
+    )
+    if path is None or not path.is_file():
+        return True
+    try:
+        existing = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, UnicodeError):
+        return True
+    if not isinstance(existing, dict):
+        return True
+    return bool(
+        _transcript_cache_mismatches(
+            existing,
+            engine=str(getattr(config.whisper, "engine", "local")),
+            model_size=str(getattr(config.whisper, "model_size", "")),
+            language=str(getattr(config.whisper, "language", "")),
+        )
+    )
+
+
+def reanalyze_if_needed(
+    config: AppConfig,
+    compressed: Path,
+    original: Path,
+    *,
+    idx_str: str | None = None,
+    overwrite: bool = False,
+    force: bool = False,
+    context_override: str | None = None,
+    task_prompts: dict[str, str] | None = None,
+    duration_sec: float | None = None,
+    use_transcripts: bool = True,
+) -> bool:
+    """Whether the analyze task must call the AI instead of reusing an artifact.
+
+    Shared by the runtime gate and the pre-run preview so both use the same
+    lineage, source and cache rules. ``force`` short-circuits like the runtime's
+    ``overwrite`` flag; ``duration_sec`` may be supplied by callers that already
+    probed the media.
+    """
+    if force or overwrite or not config.analyze.skip_existing:
+        return True
+    if duration_sec is None:
+        duration_sec = _analysis_duration_sec(config, compressed, original)
+    status = analysis_cache_status(
+        config,
+        compressed,
+        original,
+        idx_str if idx_str is not None else compressed.stem.split("_", 1)[0],
+        overwrite=overwrite,
+        context_override=context_override,
+        task_prompts=task_prompts,
+        duration_sec=duration_sec,
+        use_transcripts=use_transcripts,
+    )
+    return not status.accepted
+
+
+def analysis_skip_reason(config: AppConfig, compressed: Path, duration_sec: float) -> str | None:
+    """Reason the runtime analyze task skips an item before making any AI call.
+
+    The preview uses this exact predicate so skipped items are not counted or
+    costed. ``legacy`` split artifacts carry segment-relative timestamps and are
+    always analyzed, even when their segment duration cannot be probed.
+    """
+    if duration_sec <= 0 and not is_legacy_split_path(compressed):
+        return "no_duration"
+    max_min = config.analyze.max_analyze_duration_min
+    if max_min > 0 and duration_sec > max_min * 60:
+        return "too_long"
+    return None
+
+
 def _uses_multiple_windows(compressed: Path, duration_sec: float, config: AppConfig) -> bool:
     if is_legacy_split_path(compressed) or duration_sec <= 0:
         return False
@@ -1324,14 +1417,20 @@ def _process_video_item(
             state=state,
         )
 
-    if duration_sec <= 0 and not is_legacy_split_path(compressed):
+    skip_reason = analysis_skip_reason(config, compressed, duration_sec)
+    if skip_reason == "no_duration":
         _skip_no_duration(compressed, original, state, tracker)
         return None
-
-    # Whole-clip quota guard applies before both single-call and windowed analysis.
-    max_min = config.analyze.max_analyze_duration_min
-    if max_min > 0 and duration_sec > max_min * 60:
-        _skip_too_long(compressed, original, duration_sec, max_min, state, tracker)
+    if skip_reason == "too_long":
+        # Whole-clip quota guard applies before both single-call and windowed analysis.
+        _skip_too_long(
+            compressed,
+            original,
+            duration_sec,
+            config.analyze.max_analyze_duration_min,
+            state,
+            tracker,
+        )
         return None
 
     if cancel_event and cancel_event.is_set():

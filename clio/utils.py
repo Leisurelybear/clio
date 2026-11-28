@@ -26,7 +26,10 @@ T = TypeVar("T")
 R = TypeVar("R")
 JsonValue = str | int | float | bool | None | list["JsonValue"] | dict[str, "JsonValue"]
 MAX_EXTRACT_JSON_SCAN_CHARS = 2_000_000
-_PROBE_INFO_CACHE_MAX = 512
+# A 600-video project issues several probes per file (compression, analysis and
+# scope discovery). Keep at least 4x a typical project's video count so a single
+# preview never thrashes the cache and re-probes the same media.
+_PROBE_INFO_CACHE_MAX = 12_000
 _PROBE_INFO_CACHE_LOCK = threading.Lock()
 _PROBE_INFO_CACHE: dict[tuple[str, str, int, int], dict[str, float]] = {}
 _MEDIA_DETAILS_CACHE_MAX = 512

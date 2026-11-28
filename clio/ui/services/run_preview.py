@@ -4,15 +4,20 @@ import copy
 import json
 import subprocess
 from collections.abc import Iterable
+from dataclasses import dataclass, field
+from math import ceil
 from pathlib import Path
 from typing import Any
 
 from clio._constants import VIDEO_EXTENSIONS
+from clio.ai.base import TaskName
+from clio.analyze_windows import build_analyze_windows
 from clio.artifact_guard import artifact_requires_overwrite_confirmation, read_reusable_artifact
+from clio.asr.readiness import check_asr_ready
 from clio.compress import _resolve_upload_max_mb, analysis_compress_warnings, estimate_analysis_upload_mb
 from clio.config.models import AppConfig
 from clio.i18n import t
-from clio.identity import SEGMENT_SUFFIX_RE, is_legacy_split_path, prefer_canonical_compressed
+from clio.identity import is_legacy_split_path
 from clio.index import ArtifactIndex
 from clio.tasks._helpers import (
     MediaSelection,
@@ -24,13 +29,18 @@ from clio.tasks._helpers import (
 )
 from clio.tasks.analyze import (
     _build_stem_to_path,
+    _collect_project_items,
+    _collect_single_file_items,
     _effective_analysis_context,
+    _filter_selected_items,
     _legacy_analysis_lineage_fingerprint,
     _load_transcript_context,
-    _resolve_original,
     _uses_multiple_windows,
     analysis_artifact_overwrite_required,
     analysis_cache_status,
+    analysis_skip_reason,
+    reanalyze_if_needed,
+    transcribe_needed,
 )
 from clio.tasks.compress import _find_reusable, _scan_existing_compressed, _select_compress_videos
 from clio.tasks.consistency import entity_consistency_paths, load_entity_consistency
@@ -50,13 +60,17 @@ from clio.tasks.scripts import (
     _plan_voiceover_lineage_fingerprint,
     _voiceover_lineage_fingerprint,
     plan_voiceover_artifact_overwrite_required,
+    voiceover_analysis_inputs,
     voiceover_artifact_overwrite_required,
 )
 from clio.ui.services.run_estimate import (
-    AnalyzeInput,
+    ANALYZE_CALL_COMPLETION_TOKENS,
+    ANALYZE_CALL_PROMPT_OVERHEAD_TOKENS,
+    ANALYZE_SUMMARY_COMPLETION_TOKENS,
+    ANALYZE_SUMMARY_PROMPT_TOKENS,
+    EstimatedCall,
     combine_usage,
     consistency_call,
-    estimate_analyze_usage,
     estimate_usage,
     not_applicable_usage,
     plan_calls,
@@ -93,12 +107,12 @@ PIPELINE_PREVIEW_ORDER = (
 )
 
 # Upstream step -> steps whose cached artifacts its rerun can invalidate.
-# ``label`` is intentionally absent: runtime reuses labeled videos by existence
-# only, so a changed analysis does not invalidate an existing labeled output.
+# A changed/new analysis feeds label as well: labeling reads every current
+# analysis JSON, so a same-run analysis invalidates its "reusable" answer.
 _PIPELINE_CASCADE_EDGES = {
     "compress": ("analyze", "transcribe"),
     "transcribe": ("analyze",),
-    "analyze": ("consistency", "voiceover", "plan"),
+    "analyze": ("consistency", "voiceover", "plan", "label"),
     "consistency": ("plan",),
     "voiceover": ("plan",),
     "plan": ("plan_voiceover",),
@@ -123,6 +137,96 @@ _DAY_SCOPED_PREVIEW_STEPS = frozenset({"consistency", "plan", "plan_voiceover"})
 # with a stale artifact on disk their reuse cannot be decided before that
 # producer finishes, so they wait instead of being reported as reusable.
 _DEFER_WHEN_PRODUCER_RUNS = frozenset({"plan_voiceover"})
+
+# Video cost estimate. Runtime samples frames at 3 fps, so the old "tokens per
+# video second" table under-counted by roughly one order of magnitude. Google's
+# video-understanding/token docs (checked 2026-11) give 66 tokens per low-
+# resolution frame, 258 per frame otherwise, plus 32 audio tokens per second.
+# Values are per model family with a conservative default; they are budgets for
+# a preview, not a provider invoice.
+ANALYZE_SAMPLING_FPS = 3
+ANALYZE_AUDIO_TOKENS_PER_SEC = 32
+_ANALYZE_FRAME_TOKENS_BY_MODEL: dict[str, dict[str, int]] = {
+    "gemini-4": {"low": 66, "medium": 258, "high": 258},
+    "gemini-3": {"low": 66, "medium": 258, "high": 258},
+    "gemini-2": {"low": 66, "medium": 258, "high": 258},
+    "gemini-1.5": {"low": 66, "medium": 258, "high": 258},
+}
+_ANALYZE_FRAME_TOKENS_DEFAULT = {"low": 66, "medium": 258, "high": 258}
+
+
+def _video_token_params(config: AppConfig) -> tuple[int, int, str]:
+    """Return ``(tokens_per_frame, audio_tokens_per_sec, model_label)``."""
+    tasks = getattr(getattr(config, "ai", None), "tasks", {}) or {}
+    task = tasks.get("video_analyze") if isinstance(tasks, dict) else None
+    model = str(getattr(task, "model", "") or "")
+    family = next(
+        (name for name in _ANALYZE_FRAME_TOKENS_BY_MODEL if model.lower().startswith(name)),
+        "",
+    )
+    table = _ANALYZE_FRAME_TOKENS_BY_MODEL.get(family, _ANALYZE_FRAME_TOKENS_DEFAULT)
+    resolution = str(getattr(config.analyze, "media_resolution", "medium") or "medium").lower()
+    return table.get(resolution, table["medium"]), ANALYZE_AUDIO_TOKENS_PER_SEC, model or "default"
+
+
+def _analyze_cost_formula(config: AppConfig) -> str:
+    per_frame, audio_per_sec, model = _video_token_params(config)
+    resolution = str(getattr(config.analyze, "media_resolution", "medium") or "medium").lower()
+    return (
+        f"video_tokens = ceil(duration_sec) x {ANALYZE_SAMPLING_FPS} fps x {per_frame} tokens/frame "
+        f"+ duration_sec x {audio_per_sec} audio tokens/sec "
+        f"({model}/{resolution}; Gemini static-mode docs, checked 2026-11)"
+    )
+
+
+def _analyze_usage(
+    config: AppConfig,
+    running: list[tuple[Path, Path, float]],
+) -> dict[str, Any]:
+    """Estimate analyze calls with the 3-fps frame/audio token formula."""
+    per_frame, audio_per_sec, _model = _video_token_params(config)
+    calls: list[EstimatedCall] = []
+    upload_bytes = 0
+    for compressed, _original, duration_sec in running:
+        duration_sec = max(0.0, duration_sec)
+        source_bytes = _file_size(compressed)
+        windows = (
+            []
+            if is_legacy_split_path(compressed) or duration_sec <= 0
+            else build_analyze_windows(
+                duration_sec,
+                int(getattr(config.analyze, "window_max_min", 15) or 15),
+                int(getattr(config.analyze, "window_overlap_sec", 20) or 0),
+            )
+        )
+        if is_legacy_split_path(compressed) or not windows:
+            calls.append(_analyze_call(config, duration_sec, per_frame, audio_per_sec))
+            upload_bytes += source_bytes
+            continue
+        calls.extend(_analyze_call(config, window.duration_sec, per_frame, audio_per_sec) for window in windows)
+        if len(windows) > 1:
+            calls.append(
+                EstimatedCall(
+                    TaskName.REFINE_TEXT,
+                    prompt_tokens=ANALYZE_SUMMARY_PROMPT_TOKENS,
+                    completion_tokens=ANALYZE_SUMMARY_COMPLETION_TOKENS,
+                )
+            )
+            upload_bytes += round(source_bytes * sum(window.duration_sec for window in windows) / duration_sec)
+        else:
+            upload_bytes += source_bytes
+    usage = estimate_usage(config, calls, upload_bytes=upload_bytes)
+    return {**usage, "estimate_formula": _analyze_cost_formula(config)}
+
+
+def _analyze_call(config: AppConfig, duration_sec: float, per_frame: int, audio_per_sec: int) -> EstimatedCall:
+    seconds = ceil(max(0.0, duration_sec))
+    video_tokens = seconds * ANALYZE_SAMPLING_FPS * per_frame + ceil(max(0.0, duration_sec) * audio_per_sec)
+    return EstimatedCall(
+        TaskName.VIDEO_ANALYZE,
+        prompt_tokens=ANALYZE_CALL_PROMPT_OVERHEAD_TOKENS + video_tokens,
+        completion_tokens=ANALYZE_CALL_COMPLETION_TOKENS,
+    )
 
 
 def _ordered_steps(steps: Iterable[str]) -> list[str]:
@@ -194,6 +298,7 @@ def _defer_same_run_inputs(
     preview_steps: list[dict[str, Any]],
     day_labels: list[str],
     media_max: int,
+    new_media_count: int = 0,
 ) -> set[str]:
     """Turn "input not produced yet" into a wait instead of a blocker.
 
@@ -252,6 +357,10 @@ def _defer_same_run_inputs(
         # The expected volume follows upstream output that does not exist yet, so
         # it stays an upper bound; the confirmed minimum remains zero.
         expected = len(day_labels) if name in _DAY_SCOPED_PREVIEW_STEPS and day_labels else media_max
+        # Upstream work in this run creates new items that downstream steps must
+        # process even though no artifact exists for them yet.
+        if name not in _DAY_SCOPED_PREVIEW_STEPS:
+            expected += new_media_count
         if expected > 0:
             row.update(
                 {
@@ -264,6 +373,67 @@ def _defer_same_run_inputs(
             )
         may_run.add(name)
     return may_run
+
+
+def _new_upstream_item_count(reuse: _PreviewReuse, selected_steps: list[str]) -> int:
+    """Count source identities that gain their first analysis in this run."""
+    known_stems = {compressed.stem.split("_", 1)[-1].lower() for compressed in reuse.compressed_videos}
+    for path in reuse.all_analysis_jsons:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        for value in (data.get("source_file"), data.get("source_path")):
+            if value:
+                known_stems.add(Path(str(value)).stem.lower())
+        identity = data.get("media_identity")
+        if isinstance(identity, dict) and identity.get("original_stem"):
+            known_stems.add(str(identity["original_stem"]).lower())
+
+    new_analyses = sum(
+        1 for _compressed, original, _idx in reuse.analysis_items if original.stem.lower() not in known_stems
+    )
+    new_compress = 0
+    if "compress" in selected_steps and "analyze" in selected_steps:
+        new_compress = sum(
+            1
+            for source in reuse.available_compress_sources
+            if source.stem.lower() not in known_stems and _path_key(source.resolve()) in reuse.pending_compressed_keys
+        )
+    return max(new_analyses, new_compress)
+
+
+def _include_new_upstream_items(
+    preview_steps: list[dict[str, Any]],
+    *,
+    new_media_count: int,
+    upstream: set[str],
+) -> None:
+    """Add items created by same-run upstream steps to downstream media rows.
+
+    New analyses are not on disk yet, so a step that normally reads analysis
+    JSONs would otherwise report a reusable/empty row while the runtime processes
+    every newly produced path. The extra items are confirmed work, not just an
+    upper bound.
+    """
+    if new_media_count <= 0 or not upstream.intersection({"compress", "analyze"}):
+        return
+    for row in preview_steps:
+        if row.get("name") not in {"voiceover", "label"} or row.get("disabled") or row.get("deferred"):
+            continue
+        total = int(row.get("total") or 0)
+        will_run = int(row.get("will_run") or 0)
+        will_run_max = int(row.get("will_run_max", will_run))
+        row.update(
+            {
+                "total": total + new_media_count,
+                "will_run": will_run + new_media_count,
+                "will_run_max": will_run_max + new_media_count,
+                "estimate_is_minimum": True,
+            }
+        )
 
 
 def _apply_run_cascade(
@@ -449,6 +619,141 @@ def _build_stage_summary(selected_steps: list[str], preview_steps: list[dict[str
     }
 
 
+@dataclass
+class _PreviewReuse:
+    """Reuse decisions computed once per preview request and shared by every step.
+
+    Without this, each step re-scans artifacts, re-builds the stem map and
+    re-probes media. A 600-video project then spends minutes on duplicated work;
+    a single build here keeps ffprobe calls proportional to the video count.
+    """
+
+    config: AppConfig
+    selected: MediaSelection | None
+    selected_paths: frozenset[str] | None
+    source_input_info: dict[str, Any]
+    compressed_input_info: dict[str, Any]
+    source_videos: list[Path]
+    compressed_videos: list[Path]
+    analysis_items: list[tuple[Path, Path, str]]
+    analysis_jsons: list[Path]
+    all_analysis_jsons: list[Path]
+    index: ArtifactIndex
+    stem_cache: dict[str, Path | None]
+    available_compress_sources: list[Path]
+    pending_compressed_keys: set[str]
+    pending_transcript_stems: set[str]
+    asr_ready: bool
+    durations: dict[tuple[Path, Path], float] = field(default_factory=dict)
+    upload_warnings: list[str] = field(default_factory=list)
+
+    @property
+    def compressed_inputs(self) -> list[Path]:
+        return [compressed for compressed, _original, _idx in self.analysis_items]
+
+
+def _reuse_duration(reuse: _PreviewReuse, compressed: Path, original: Path) -> float:
+    key = (compressed, original)
+    if key not in reuse.durations:
+        reuse.durations[key] = _analysis_duration_sec(reuse.config, compressed, original)
+    return reuse.durations[key]
+
+
+def _build_preview_reuse(
+    config: AppConfig,
+    *,
+    selected: MediaSelection | None,
+    files: list[str] | None,
+    all_source_videos: list[Path],
+    all_compressed_videos: list[Path],
+    source_input_info: dict[str, Any],
+    compressed_input_info: dict[str, Any],
+    force: bool,
+) -> _PreviewReuse:
+    """Collect artifacts and reuse verdicts once for all preview steps."""
+    project_selection = _project_selection_stems(config)
+    selected_paths = project_selection.paths if project_selection is not None else None
+    stem_cache = _build_stem_to_path(config.project_dir)
+    filtered_sources = _filter_stem_paths(all_source_videos, selected)
+    filtered_compressed = _filter_stem_paths(all_compressed_videos, selected, artifact=True)
+
+    # Runtime's own collector decides which compressed artifacts are analyzable;
+    # preview must not count stale split files left in the output directory.
+    if not config.compressed_dir.is_dir():
+        items = []
+    elif source_input_info.get("mode") == "file" and all_source_videos:
+        items = _collect_single_file_items(all_source_videos[0], config)
+    else:
+        items = _collect_project_items(config, stem_cache, selected_paths, warn_missing=False)
+    if files is not None and selected is not None:
+        items = _filter_selected_items(items, selected)
+
+    index = ArtifactIndex(
+        output_dir=config.paths.output_dir,
+        project_dir=config.project_dir or Path(),
+        compressed_dir=config.compressed_dir,
+        texts_dir=config.texts_dir,
+        scripts_dir=config.scripts_dir,
+        transcripts_dir=config.transcripts_dir,
+    )
+    index.build()
+
+    all_analysis_jsons = _analysis_jsons(config, files=files)
+    # The voiceover task only sees analyses for videos still in the project.
+    # Preview must use that identical list for counts and overwrite prompts.
+    script_inputs = voiceover_analysis_inputs(config, files=files)
+    allowed = {path.resolve() for path in script_inputs}
+    analysis_jsons = [path for path in all_analysis_jsons if path.resolve() in allowed]
+
+    available_sources = _available_compress_sources(config, filtered_sources, files)
+    upload_warnings = _upload_budget_warnings(config, available_sources)
+    ffprobe = ""
+    existing: dict[str, list[tuple[int, Path, VideoMeta | None]]] | None = None
+    try:
+        ffprobe = resolve_binary(config.paths.ffprobe, "ffprobe")
+        existing, _ = _scan_existing_compressed(config, ffprobe, quiet=True)
+    except (OSError, RuntimeError):
+        pass
+    pending_compressed_keys = _pending_compressed_originals(
+        config,
+        available_sources,
+        force=force,
+        ffprobe=ffprobe,
+        existing=existing,
+    )
+
+    compressed_inputs = [compressed for compressed, _original, _idx in items]
+    asr_ready = True
+    if config.whisper.enabled:
+        try:
+            asr_ready = bool(check_asr_ready(config).ready)
+        except (OSError, TypeError, ValueError):
+            asr_ready = False
+    pending_transcripts = {
+        compressed.stem for compressed in compressed_inputs if transcribe_needed(config, compressed, overwrite=force)
+    }
+
+    return _PreviewReuse(
+        config=config,
+        selected=selected,
+        selected_paths=selected_paths,
+        source_input_info=source_input_info,
+        compressed_input_info=compressed_input_info,
+        source_videos=filtered_sources,
+        compressed_videos=filtered_compressed,
+        analysis_items=items,
+        analysis_jsons=analysis_jsons,
+        all_analysis_jsons=all_analysis_jsons,
+        index=index,
+        stem_cache=stem_cache,
+        available_compress_sources=available_sources,
+        pending_compressed_keys=pending_compressed_keys,
+        pending_transcript_stems=pending_transcripts,
+        asr_ready=asr_ready,
+        upload_warnings=upload_warnings,
+    )
+
+
 def build_run_preview(
     config: AppConfig,
     steps: Iterable[str],
@@ -470,24 +775,20 @@ def build_run_preview(
     preview_day_labels = _preview_day_labels(config, day_label, all_days)
 
     source_input_info, all_source_videos = _source_input_info(config)
-    from clio.tasks._video_loader import source_videos as _load_source_videos
-
-    all_recursive_source_videos = list(_load_source_videos(config))
     compressed_input_info, all_compressed_videos = _compressed_input_info(config)
-    all_analysis_jsons = _analysis_jsons(config, files=files)
-    index = ArtifactIndex(
-        output_dir=config.paths.output_dir,
-        project_dir=config.project_dir or Path(),
-        compressed_dir=config.compressed_dir,
-        texts_dir=config.texts_dir,
-        scripts_dir=config.scripts_dir,
-        transcripts_dir=config.transcripts_dir,
+    # One reuse scan for the whole request; every step below reads this snapshot.
+    reuse = _build_preview_reuse(
+        config,
+        selected=selected,
+        files=files,
+        all_source_videos=all_source_videos,
+        all_compressed_videos=all_compressed_videos,
+        source_input_info=source_input_info,
+        compressed_input_info=compressed_input_info,
+        force=force,
     )
-    index.build()
-
-    filtered_source_videos = _filter_stem_paths(all_source_videos, selected)
-    compressed_videos = _filter_stem_paths(all_compressed_videos, selected, artifact=True)
-    analysis_jsons = all_analysis_jsons
+    filtered_source_videos = reuse.source_videos
+    compressed_videos = reuse.compressed_videos
 
     input_info = compressed_input_info if _starts_from_compressed(selected_steps) else source_input_info
     input_info = {
@@ -499,12 +800,8 @@ def build_run_preview(
         _step_preview(
             config,
             step,
-            source_videos=filtered_source_videos,
-            all_recursive_source_videos=all_recursive_source_videos,
-            compressed_videos=compressed_videos,
-            analysis_jsons=analysis_jsons,
-            all_analysis_jsons=all_analysis_jsons,
-            index=index,
+            reuse=reuse,
+            selected_steps=selected_steps,
             force=force,
             use_transcripts=use_transcripts,
             day_labels=preview_day_labels,
@@ -520,8 +817,13 @@ def build_run_preview(
     # the reported status does not depend on the order of the two passes.
     input_sources = _input_sources(config, use_transcripts=use_transcripts)
     cascade_sources = _cascade_sources(config, use_transcripts=use_transcripts)
-    media_max = max(len(filtered_source_videos), len(compressed_videos))
+    media_max = max(len(filtered_source_videos), len(compressed_videos), len(reuse.all_analysis_jsons))
+    # New media produced by this run must be part of downstream upper limits even
+    # though its artifact does not exist yet (R-43). Only genuinely new sources
+    # count; rerunning a stale analysis must not double-count its downstream row.
+    new_media_count = _new_upstream_item_count(reuse, selected_steps)
     may_run = _steps_that_run(preview_steps)
+    _include_new_upstream_items(preview_steps, new_media_count=new_media_count, upstream=set(selected_steps))
     for _ in range(len(PIPELINE_PREVIEW_ORDER) + 1):
         before = _preview_signature(preview_steps)
         may_run = _defer_same_run_inputs(
@@ -531,6 +833,7 @@ def build_run_preview(
             preview_steps=preview_steps,
             day_labels=preview_day_labels,
             media_max=media_max,
+            new_media_count=new_media_count,
         )
         may_run = _apply_run_cascade(
             sources=cascade_sources,
@@ -568,6 +871,8 @@ def build_run_preview(
         "totals": totals,
     }
     result.update(_build_stage_summary(selected_steps, preview_steps))
+    if "analyze" in selected_steps:
+        result["estimate_formula"] = _analyze_cost_formula(config)
     if "plan" in selected_steps and plan_overwrite_confirmation_required(config, day_label, files):
         result["plan_overwrite"] = {"required": True, "day_label": day_label}
     overwrite_paths = artifact_overwrite_paths(
@@ -580,6 +885,7 @@ def build_run_preview(
         all_days=all_days,
         context_override=context_override,
         task_prompts=task_prompts,
+        reuse=reuse,
     )
     if overwrite_paths:
         result["artifact_overwrite"] = {
@@ -594,6 +900,7 @@ def build_run_preview(
         files=files,
         context_override=context_override,
         task_prompts=task_prompts,
+        reuse=reuse,
     )
     if legacy_audio_risk is not None:
         result["legacy_audio_removal"] = legacy_audio_risk
@@ -606,17 +913,14 @@ def build_run_preview(
             files=files,
             context_override=context_override,
             task_prompts=task_prompts,
+            reuse=reuse,
         )
         if analysis_risk is not None:
             result["analysis_rerun"] = analysis_risk
     # Surface the same compression-quality warning the config APIs return, so
     # the guided run can show it before any analysis work is queued.
     advice = analysis_compress_warnings(config)
-    upload_warnings = (
-        _upload_budget_warnings(config, _available_compress_sources(config, filtered_source_videos, files))
-        if "compress" in selected_steps
-        else []
-    )
+    upload_warnings = reuse.upload_warnings if "compress" in selected_steps else []
     if advice:
         result["plan_advice"] = advice
     if advice or upload_warnings:
@@ -654,8 +958,10 @@ def _available_compress_sources(
     input_info, input_videos = _source_input_info(config)
     single_file = input_videos[0] if input_info.get("mode") == "file" and input_videos else None
     selected = _select_compress_videos(config, single_file, files)
-    available_stems = {source.stem.lower() for source in selected}
-    return [source for source in source_videos if source.stem.lower() in available_stems]
+    # Match by resolved path, not by bare stem: identical names in different
+    # directories must never inherit each other's processed state (R-42).
+    selected_keys = {_path_key(source.resolve()) for source in selected}
+    return [source for source in source_videos if _path_key(source.resolve()) in selected_keys]
 
 
 def _pending_compressed_originals(
@@ -664,19 +970,30 @@ def _pending_compressed_originals(
     *,
     force: bool,
     files: list[str] | None = None,
+    ffprobe: str = "",
+    existing: dict[str, list[tuple[int, Path, VideoMeta | None]]] | None = None,
 ) -> set[str]:
-    """Original stems whose compressed output this run will rewrite."""
+    """Resolved source paths whose compressed output this run will rewrite.
+
+    Keys are absolute paths (not stems) so two same-named videos in different
+    directories cannot share a pending/reusable verdict (R-42).
+    """
     available = _available_compress_sources(config, source_videos, files)
-    stems = {source.stem.lower() for source in available}
+    keys = {_path_key(source.resolve()) for source in available}
     if force:
-        return stems
-    try:
-        ffprobe = resolve_binary(config.paths.ffprobe, "ffprobe")
-        existing, _ = _scan_existing_compressed(config, ffprobe, quiet=True)
-    except (OSError, RuntimeError):
-        # Unverifiable output is treated as pending, matching the compress preview.
-        return stems
-    return {source.stem.lower() for source in available if _find_reusable(source, existing, config, ffprobe)[1] is None}
+        return keys
+    if not ffprobe or existing is None:
+        try:
+            ffprobe = resolve_binary(config.paths.ffprobe, "ffprobe")
+            existing, _ = _scan_existing_compressed(config, ffprobe, quiet=True)
+        except (OSError, RuntimeError):
+            # Unverifiable output is treated as pending, matching compress preview.
+            return keys
+    return {
+        _path_key(source.resolve())
+        for source in available
+        if _find_reusable(source, existing, config, ffprobe)[1] is None
+    }
 
 
 def _upload_budget_warnings(config: AppConfig, sources: list[Path]) -> list[str]:
@@ -714,23 +1031,15 @@ def _upload_budget_warnings(config: AppConfig, sources: list[Path]) -> list[str]
     return warnings
 
 
-def _pending_transcript_stems(config: AppConfig, compressed_videos: list[Path]) -> set[str]:
-    """Compressed stems whose transcript this run will regenerate."""
-    index = ArtifactIndex(
-        output_dir=config.paths.output_dir,
-        project_dir=config.project_dir or Path(),
-        compressed_dir=config.compressed_dir,
-        texts_dir=config.texts_dir,
-        scripts_dir=config.scripts_dir,
-        transcripts_dir=config.transcripts_dir,
-    )
-    index.build()
-    pending: set[str] = set()
-    for compressed in compressed_videos:
-        entry = index.lookup(compressed_stem=compressed.stem)
-        if entry is None or not entry.transcript:
-            pending.add(compressed.stem)
-    return pending
+def _pending_transcript_stems(config: AppConfig, compressed_videos: list[Path], *, force: bool = False) -> set[str]:
+    """Compressed stems whose transcript this run will regenerate.
+
+    Uses the runtime cache gate (metadata, corrupt JSON and model/language
+    changes) instead of mere transcript file existence (R-41).
+    """
+    return {
+        compressed.stem for compressed in compressed_videos if transcribe_needed(config, compressed, overwrite=force)
+    }
 
 
 def analysis_rerun_risk(
@@ -742,38 +1051,42 @@ def analysis_rerun_risk(
     files: list[str] | None,
     context_override: str | None,
     task_prompts: dict[str, str] | None,
+    reuse: _PreviewReuse | None = None,
 ) -> dict[str, Any] | None:
     """Explain cache-invalidated analysis reruns before a run starts."""
     if force or not config.analyze.skip_existing or "analyze" not in set(steps):
         return None
 
-    selected = _selection_from_files(files) if files is not None else None
-    project_selection = _project_selection_stems(config)
-    selected_paths = project_selection.paths if project_selection is not None else None
-    stem_cache = _build_stem_to_path(config.project_dir)
-    compressed_videos = _video_files(config.compressed_dir, recursive=False)
-    if selected is not None:
-        compressed_videos = [
-            compressed
-            for compressed in compressed_videos
-            if _matches_selected_stem(compressed, selected, artifact=True)
-        ]
-    source_videos = list(_source_input_info(config)[1])
-    filtered_sources = _filter_stem_paths(source_videos, selected) if selected is not None else source_videos
-    pairs = _analysis_input_pairs(config, compressed_videos, source_videos, stem_cache, selected_paths)
+    if reuse is None:
+        source_info, source_videos = _source_input_info(config)
+        compressed_info, compressed_videos = _compressed_input_info(config)
+        selection = _selection_from_files(files) if files is not None else None
+        reuse = _build_preview_reuse(
+            config,
+            selected=selection,
+            files=files,
+            all_source_videos=source_videos,
+            all_compressed_videos=compressed_videos,
+            source_input_info=source_info,
+            compressed_input_info=compressed_info,
+            force=force,
+        )
+    pairs = [(compressed, original) for compressed, original, _idx in reuse.analysis_items]
 
     # Same-run upstream work can rewrite analysis input even when the current
     # cache would otherwise be accepted; that is not a safe "reusable" answer.
     selected_names = set(steps)
     at_risk_stems: set[str] = set()
     if "compress" in selected_names:
-        pending_originals = _pending_compressed_originals(config, filtered_sources, force=force, files=files)
         at_risk_stems |= {
-            compressed.stem for compressed, original in pairs if original.stem.lower() in pending_originals
+            compressed.stem
+            for compressed, original in pairs
+            if _path_key(original.resolve()) in reuse.pending_compressed_keys
         }
-    if "transcribe" in selected_names and use_transcripts and config.whisper.enabled:
-        pending_transcripts = _pending_transcript_stems(config, compressed_videos)
-        at_risk_stems |= {compressed.stem for compressed, _original in pairs if compressed.stem in pending_transcripts}
+    if "transcribe" in selected_names and use_transcripts and config.whisper.enabled and reuse.asr_ready:
+        at_risk_stems |= {
+            compressed.stem for compressed, _original in pairs if compressed.stem in reuse.pending_transcript_stems
+        }
 
     reason_counts = {reason: 0 for reason in ANALYSIS_RERUN_REASON_ORDER}
     rerun_count = 0
@@ -786,7 +1099,7 @@ def analysis_rerun_risk(
             overwrite=False,
             context_override=context_override,
             task_prompts=task_prompts,
-            duration_sec=_analysis_duration_sec(config, compressed, original),
+            duration_sec=_reuse_duration(reuse, compressed, original),
             use_transcripts=use_transcripts,
         )
         if not status.rerun_required:
@@ -818,28 +1131,6 @@ def analysis_rerun_risk(
     }
 
 
-def _analysis_input_pairs(
-    config: AppConfig,
-    compressed_videos: list[Path],
-    source_videos: list[Path],
-    stem_cache: dict[str, Path | None],
-    selected_paths: frozenset[str] | None,
-) -> list[tuple[Path, Path]]:
-    source_names = {source.stem.lower(): source.name for source in source_videos}
-    pairs: list[tuple[Path, Path]] = []
-    for compressed in _resolvable_analysis_inputs(compressed_videos, source_names):
-        original = _resolve_original(
-            compressed.stem,
-            stem_cache,
-            config.project_dir,
-            compressed,
-            selected_paths,
-        )
-        if original is not None:
-            pairs.append((compressed, original))
-    return pairs
-
-
 def legacy_audio_removal_risk(
     config: AppConfig,
     steps: Iterable[str],
@@ -849,6 +1140,7 @@ def legacy_audio_removal_risk(
     files: list[str] | None,
     context_override: str | None,
     task_prompts: dict[str, str] | None,
+    reuse: _PreviewReuse | None = None,
 ) -> dict[str, int] | None:
     """Return counts for artifacts rerun only because audio removal changed.
 
@@ -869,6 +1161,7 @@ def legacy_audio_removal_risk(
             use_transcripts=use_transcripts,
             context_override=context_override,
             task_prompts=task_prompts,
+            reuse=reuse,
         )
         if "analyze" in selected_steps
         else []
@@ -902,39 +1195,33 @@ def _legacy_audio_analysis_paths(
     use_transcripts: bool,
     context_override: str | None,
     task_prompts: dict[str, str] | None,
+    reuse: _PreviewReuse | None = None,
 ) -> list[Path]:
     if not config.compressed_dir.is_dir():
         return []
-    selected = _selection_from_files(files) if files is not None else None
-    project_selection = _project_selection_stems(config)
-    selected_paths = project_selection.paths if project_selection is not None else None
-    stem_cache = _build_stem_to_path(config.project_dir)
-    compressed_videos = sorted(
-        path for path in config.compressed_dir.iterdir() if path.is_file() and path.suffix.lower() in VIDEO_EXTENSIONS
-    )
+    if reuse is None:
+        source_info, source_videos = _source_input_info(config)
+        compressed_info, compressed_videos = _compressed_input_info(config)
+        selection = _selection_from_files(files) if files is not None else None
+        reuse = _build_preview_reuse(
+            config,
+            selected=selection,
+            files=files,
+            all_source_videos=source_videos,
+            all_compressed_videos=compressed_videos,
+            source_input_info=source_info,
+            compressed_input_info=compressed_info,
+            force=False,
+        )
     legacy_config = copy.deepcopy(config)
     legacy_config.global_cfg.compress.remove_audio = False
     risky: list[Path] = []
 
-    for compressed in prefer_canonical_compressed(compressed_videos):
+    for compressed, original, _idx in reuse.analysis_items:
         parts = compressed.stem.split("_", 1)
         if len(parts) != 2 or not parts[0].isdigit():
             continue
-        original = _resolve_original(
-            compressed.stem,
-            stem_cache,
-            config.project_dir,
-            compressed,
-            selected_paths,
-        )
-        if original is None:
-            continue
-        if selected is not None and not (
-            _matches_selected_stem(compressed, selected, artifact=True) or _matches_selected_stem(original, selected)
-        ):
-            continue
-
-        duration_sec = _analysis_duration_sec(config, compressed, original)
+        duration_sec = _reuse_duration(reuse, compressed, original)
         effective_context = _effective_analysis_context(config, original, context_override)
         transcript_context = _load_transcript_context(config, compressed) if use_transcripts else ""
         multi_window = _uses_multiple_windows(compressed, duration_sec, config)
@@ -1075,6 +1362,7 @@ def _analysis_artifact_overwrite_paths(
     files: list[str] | None,
     context_override: str | None,
     task_prompts: dict[str, str] | None,
+    reuse: _PreviewReuse | None = None,
 ) -> list[Path]:
     """Return protected analysis JSON/TXT files this analyze run would replace."""
     if not config.compressed_dir.is_dir() or not config.texts_dir.is_dir():
@@ -1087,41 +1375,34 @@ def _analysis_artifact_overwrite_paths(
     if not protected_indices:
         return []
 
-    selected = _selection_from_files(files) if files is not None else None
-    project_selection = _project_selection_stems(config)
-    selected_paths = project_selection.paths if project_selection is not None else None
-    stem_cache = _build_stem_to_path(config.project_dir)
-    compressed_videos = sorted(
-        path for path in config.compressed_dir.iterdir() if path.is_file() and path.suffix.lower() in VIDEO_EXTENSIONS
-    )
-    risky: list[Path] = []
-    for compressed in prefer_canonical_compressed(compressed_videos):
-        parts = compressed.stem.split("_", 1)
-        if len(parts) != 2 or parts[0] not in protected_indices:
-            continue
-        original = _resolve_original(
-            compressed.stem,
-            stem_cache,
-            config.project_dir,
-            compressed,
-            selected_paths,
+    if reuse is None:
+        source_info, source_videos = _source_input_info(config)
+        compressed_info, compressed_videos = _compressed_input_info(config)
+        selection = _selection_from_files(files) if files is not None else None
+        reuse = _build_preview_reuse(
+            config,
+            selected=selection,
+            files=files,
+            all_source_videos=source_videos,
+            all_compressed_videos=compressed_videos,
+            source_input_info=source_info,
+            compressed_input_info=compressed_info,
+            force=force,
         )
-        if original is None:
-            continue
-        if selected is not None and not (
-            _matches_selected_stem(compressed, selected, artifact=True) or _matches_selected_stem(original, selected)
-        ):
+    risky: list[Path] = []
+    for compressed, original, idx_str in reuse.analysis_items:
+        if idx_str not in protected_indices:
             continue
         risky.extend(
             analysis_artifact_overwrite_required(
                 config,
                 compressed,
                 original,
-                parts[0],
+                idx_str,
                 overwrite=force,
                 context_override=context_override,
                 task_prompts=task_prompts,
-                duration_sec=_analysis_duration_sec(config, compressed, original),
+                duration_sec=_reuse_duration(reuse, compressed, original),
             )
         )
     return risky
@@ -1138,6 +1419,7 @@ def artifact_overwrite_paths(
     all_days: bool = False,
     context_override: str | None = None,
     task_prompts: dict[str, str] | None = None,
+    reuse: _PreviewReuse | None = None,
 ) -> list[Path]:
     """Return user-edited artifacts a run would replace."""
     selected_steps = set(steps)
@@ -1153,6 +1435,7 @@ def artifact_overwrite_paths(
                 files=files,
                 context_override=context_override,
                 task_prompts=task_prompts,
+                reuse=reuse,
             )
         )
     if "plan" in selected_steps:
@@ -1240,12 +1523,8 @@ def _step_preview(
     config: AppConfig,
     step: str,
     *,
-    source_videos: list[Path],
-    all_recursive_source_videos: list[Path],
-    compressed_videos: list[Path],
-    analysis_jsons: list[Path],
-    all_analysis_jsons: list[Path],
-    index: ArtifactIndex,
+    reuse: _PreviewReuse,
+    selected_steps: list[str],
     force: bool,
     use_transcripts: bool,
     day_labels: list[str],
@@ -1254,25 +1533,25 @@ def _step_preview(
     task_prompts: dict[str, str] | None,
 ) -> dict[str, Any]:
     if step == "compress":
-        return _compress_step(config, source_videos, force=force, files=files)
+        return _compress_step(config, reuse, force=force)
     if step == "analyze":
         return _analyze_step(
             config,
-            compressed_videos,
-            all_recursive_source_videos,
+            reuse,
             force=force,
             use_transcripts=use_transcripts,
             context_override=context_override,
             task_prompts=task_prompts,
+            selected_steps=selected_steps,
         )
     if step == "transcribe":
         if not use_transcripts or not config.whisper.enabled:
             return {**_warning_step(step, t("api.preview_transcribe_disabled")), "disabled": True}
-        return _transcribe_step(config, compressed_videos, all_recursive_source_videos, force=force, index=index)
+        return _transcribe_step(config, reuse, force=force)
     if step == "consistency":
         return _consistency_step(
             config,
-            all_analysis_jsons,
+            reuse.all_analysis_jsons,
             day_labels=day_labels,
             force=force,
             files=files,
@@ -1281,12 +1560,16 @@ def _step_preview(
         )
     if step == "voiceover":
         return _voiceover_step(
-            config, analysis_jsons, force=force, context_override=context_override, task_prompts=task_prompts
+            config,
+            reuse.analysis_jsons,
+            force=force,
+            context_override=context_override,
+            task_prompts=task_prompts,
         )
     if step == "plan":
         return _plan_step(
             config,
-            all_analysis_jsons,
+            reuse.all_analysis_jsons,
             day_labels=day_labels,
             files=files,
             force=force,
@@ -1296,41 +1579,41 @@ def _step_preview(
     if step == "plan_voiceover":
         return _plan_voiceover_step(
             config,
-            all_analysis_jsons,
+            reuse.all_analysis_jsons,
             day_labels=day_labels,
             force=force,
             context_override=context_override,
             task_prompts=task_prompts,
         )
     if step == "label":
-        return _label_step(config, analysis_jsons, force=force)
+        return _label_step(config, reuse.analysis_jsons, force=force)
     return _unknown_step(step)
 
 
 def _compress_step(
     config: AppConfig,
-    source_videos: list[Path],
+    reuse: _PreviewReuse,
     *,
     force: bool,
-    files: list[str] | None = None,
 ) -> dict[str, Any]:
-    available = _available_compress_sources(config, source_videos, files)
-    missing = [source for source in source_videos if source.stem.lower() not in {s.stem.lower() for s in available}]
+    available = reuse.available_compress_sources
+    available_keys = {_path_key(source.resolve()) for source in available}
+    missing = [source for source in reuse.source_videos if _path_key(source.resolve()) not in available_keys]
     warnings = [t("api.preview_compress_offline_sources", {"count": len(missing)})] if missing else []
-    warnings.extend(_upload_budget_warnings(config, available))
+    warnings.extend(reuse.upload_warnings)
     total = len(available)
 
     if force:
         step = _step("compress", total=total, will_run=total, will_skip=0, warnings=warnings)
     else:
-        try:
-            ffprobe = resolve_binary(config.paths.ffprobe, "ffprobe")
-            existing, _ = _scan_existing_compressed(config, ffprobe, quiet=True)
-            skipped = sum(_find_reusable(source, existing, config, ffprobe)[1] is not None for source in available)
-        except (OSError, RuntimeError):
-            # Unverifiable output must remain pending; the start preflight explains missing binaries.
-            skipped = 0
-        step = _step("compress", total=total, will_run=total - skipped, will_skip=skipped, warnings=warnings)
+        pending = {key for key in reuse.pending_compressed_keys if key in available_keys}
+        step = _step(
+            "compress",
+            total=total,
+            will_run=len(pending),
+            will_skip=total - len(pending),
+            warnings=warnings,
+        )
 
     # The guided UI pauses on a row without usable sources instead of treating
     # an offline baseline as uncancelled compression work.
@@ -1347,76 +1630,81 @@ def _compress_step(
 
 def _analyze_step(
     config: AppConfig,
-    compressed_videos: list[Path],
-    source_videos: list[Path],
+    reuse: _PreviewReuse,
     *,
     force: bool,
     use_transcripts: bool,
     context_override: str | None,
     task_prompts: dict[str, str] | None,
+    selected_steps: list[str],
 ) -> dict[str, Any]:
-    project_selection = _project_selection_stems(config)
-    selected_paths = project_selection.paths if project_selection is not None else None
-    pairs = _analysis_input_pairs(
-        config,
-        compressed_videos,
-        source_videos,
-        _build_stem_to_path(config.project_dir),
-        selected_paths,
-    )
-    total = len(pairs)
+    skipped_by_runtime: dict[str, list[Path]] = {"no_duration": [], "too_long": []}
     skipped = 0
     running: list[tuple[Path, Path, float]] = []
-    for compressed, original in pairs:
-        duration_sec = _analysis_duration_sec(config, compressed, original)
-        if force:
+    # A transcript regenerated in this run changes the analysis lineage even
+    # though today's cached analysis still looks reusable (R-41).
+    transcript_redos: set[str] = set()
+    if use_transcripts and config.whisper.enabled and reuse.asr_ready and "transcribe" in selected_steps:
+        transcript_redos = set(reuse.pending_transcript_stems)
+
+    for compressed, original, _idx in reuse.analysis_items:
+        duration_sec = _reuse_duration(reuse, compressed, original)
+        skip_reason = analysis_skip_reason(config, compressed, duration_sec)
+        if skip_reason is not None:
+            skipped_by_runtime[skip_reason].append(compressed)
+            continue
+        if force or compressed.stem in transcript_redos:
             running.append((compressed, original, duration_sec))
             continue
-        status = analysis_cache_status(
+        if reanalyze_if_needed(
             config,
             compressed,
             original,
-            compressed.stem.split("_", 1)[0],
-            overwrite=False,
-            context_override=context_override,
-            task_prompts=task_prompts,
             duration_sec=duration_sec,
             use_transcripts=use_transcripts,
-        )
-        if status.accepted:
-            skipped += 1
-        else:
+            context_override=context_override,
+            task_prompts=task_prompts,
+        ):
             running.append((compressed, original, duration_sec))
-    usage = estimate_analyze_usage(
-        config,
-        (
-            AnalyzeInput(
-                duration_sec=duration_sec,
-                file_bytes=_file_size(compressed),
-                legacy_split=is_legacy_split_path(compressed),
+        else:
+            skipped += 1
+
+    warnings: list[str] = []
+    if skipped_by_runtime["no_duration"]:
+        warnings.append(
+            t(
+                "api.preview_analyze_skipped_no_duration",
+                {"count": len(skipped_by_runtime["no_duration"])},
             )
-            for compressed, _original, duration_sec in running
-        ),
-    )
-    return _step("analyze", total=total, will_run=len(running), will_skip=skipped, usage=usage)
+        )
+    if skipped_by_runtime["too_long"]:
+        warnings.append(t("api.preview_analyze_skipped_too_long", {"count": len(skipped_by_runtime["too_long"])}))
+    total = len(running) + skipped
+    usage = _analyze_usage(config, running)
+    return _step("analyze", total=total, will_run=len(running), will_skip=skipped, warnings=warnings, usage=usage)
 
 
 def _transcribe_step(
     config: AppConfig,
-    compressed_videos: list[Path],
-    source_videos: list[Path],
+    reuse: _PreviewReuse,
     *,
     force: bool,
-    index: ArtifactIndex,
 ) -> dict[str, Any]:
-    source_names = {source.stem.lower(): source.name for source in source_videos}
-    inputs = _resolvable_analysis_inputs(compressed_videos, source_names)
+    inputs = reuse.compressed_inputs
     total = len(inputs)
+    if not reuse.asr_ready:
+        return _step(
+            "transcribe",
+            total=total,
+            will_run=0,
+            will_skip=total,
+            warnings=[t("api.preview_transcribe_not_ready")],
+        )
     if force:
         return _step("transcribe", total=total, will_run=total, will_skip=0)
 
-    skipped = sum(1 for compressed in inputs if (g := index.lookup(compressed_stem=compressed.stem)) and g.transcript)
-    return _step("transcribe", total=total, will_run=total - skipped, will_skip=skipped)
+    running = sum(1 for compressed in inputs if compressed.stem in reuse.pending_transcript_stems)
+    return _step("transcribe", total=total, will_run=running, will_skip=total - running)
 
 
 def _consistency_step(
@@ -1705,18 +1993,6 @@ def _video_files(path: Path, *, recursive: bool) -> list[Path]:
     return sorted(item for item in candidates if item.is_file() and _is_video(item))
 
 
-def _resolvable_analysis_inputs(compressed_videos: list[Path], source_names: dict[str, str]) -> list[Path]:
-    inputs = []
-    for compressed in compressed_videos:
-        prefix, stem_part = _indexed_stem_parts(compressed.stem)
-        if not prefix:
-            continue
-        original_stem = _original_stem_for_compressed_part(stem_part)
-        if original_stem.lower() in source_names:
-            inputs.append(compressed)
-    return inputs
-
-
 def _valid_json_file(path: Path) -> bool:
     if not path.is_file():
         return False
@@ -1742,19 +2018,6 @@ def _plan_sequence_length(path: Path) -> int:
     if not isinstance(data, dict) or not isinstance(data.get("sequence"), list):
         return 0
     return sum(1 for segment in data["sequence"] if isinstance(segment, dict))
-
-
-def _indexed_stem_parts(stem: str) -> tuple[str, str]:
-    if "_" not in stem:
-        return "", stem
-    prefix, stem_part = stem.split("_", 1)
-    if not prefix.isdigit():
-        return "", stem
-    return prefix, stem_part
-
-
-def _original_stem_for_compressed_part(stem_part: str) -> str:
-    return SEGMENT_SUFFIX_RE.sub("", stem_part)
 
 
 def _is_video(path: Path) -> bool:
