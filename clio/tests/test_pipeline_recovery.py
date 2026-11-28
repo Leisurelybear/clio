@@ -56,8 +56,8 @@ def test_partial_analysis_fails_and_preserves_counts_without_running_downstream(
     assert task.result_summary["steps"] == [{"name": "analyze", "processed": 0, "failed": 1}]
     assert "clip-B: invalid JSON" in task.error_message
     downstream.assert_not_called()
-    progress = json.loads((cfg.paths.output_dir / ".progress.json").read_text(encoding="utf-8"))
-    assert progress["status"] == "error"
+    assert task.status is TaskStatus.FAILED
+    assert not (cfg.paths.output_dir / ".progress.json").exists()
 
 
 @pytest.mark.parametrize("restart", [False, True, "interrupted"])

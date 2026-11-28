@@ -376,16 +376,17 @@ describe('needsAnalysisRerunConfirmation', () => {
 describe('needsArtifactOverwriteConfirmation', () => {
   const riskyPreview = { artifact_overwrite: { required: true, items: ['day1_plan.json'] } };
 
-  it('requires confirmation for plan, voiceover, or plan voiceover when artifacts are at risk', () => {
+  it('requires confirmation whenever the preview marks an artifact at risk', () => {
+    expect(needsArtifactOverwriteConfirmation(riskyPreview)).toBe(true);
+    expect(needsArtifactOverwriteConfirmation(riskyPreview, { steps: ['analyze'] })).toBe(true);
     expect(needsArtifactOverwriteConfirmation(riskyPreview, { steps: ['plan'] })).toBe(true);
-    expect(needsArtifactOverwriteConfirmation(riskyPreview, { steps: ['voiceover'] })).toBe(true);
-    expect(needsArtifactOverwriteConfirmation(riskyPreview, { steps: ['plan_voiceover'] })).toBe(true);
+    expect(needsArtifactOverwriteConfirmation(riskyPreview, {})).toBe(true);
   });
 
-  it('does not require confirmation for other steps or risk-free previews', () => {
-    expect(needsArtifactOverwriteConfirmation(riskyPreview, { steps: ['analyze'] })).toBe(false);
+  it('does not require confirmation for risk-free previews', () => {
     expect(needsArtifactOverwriteConfirmation({}, { steps: ['plan'] })).toBe(false);
     expect(needsArtifactOverwriteConfirmation(null, { steps: ['voiceover'] })).toBe(false);
+    expect(needsArtifactOverwriteConfirmation({ artifact_overwrite: { required: false } })).toBe(false);
   });
 });
 

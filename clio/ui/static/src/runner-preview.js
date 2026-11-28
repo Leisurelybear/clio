@@ -117,14 +117,10 @@ export function needsAnalysisRerunConfirmation(preview, options) {
   );
 }
 
-export function needsArtifactOverwriteConfirmation(preview, options) {
-  return Boolean(
-    Array.isArray(options?.steps)
-    && (options.steps.includes('plan')
-      || options.steps.includes('voiceover')
-      || options.steps.includes('plan_voiceover'))
-    && preview?.artifact_overwrite?.required,
-  );
+export function needsArtifactOverwriteConfirmation(preview) {
+  // The backend reports artifact risk for any step combination, including
+  // analyze-only runs; the step list must not hide a required confirmation.
+  return Boolean(preview?.artifact_overwrite?.required);
 }
 
 /**

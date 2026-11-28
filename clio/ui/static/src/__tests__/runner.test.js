@@ -608,6 +608,83 @@ describe('startRun', () => {
     const startCall = api.mock.calls.find(([method, url]) => method === 'POST' && url === '/api/run/start');
     expect(startCall?.[2]).not.toHaveProperty('confirm_plan_overwrite');
   });
+
+  it('asks for artifact confirmation on an analyze-only run', async () => {
+    document.body.innerHTML = `
+      <button id="btn-run-start"></button>
+      <div id="run-preview"></div>
+      <div id="run-progress"></div>
+      <input class="run-step-cb" data-step="analyze" type="checkbox" checked>
+      <input id="run-day" value="day1">
+      <input id="run-use-transcripts" type="checkbox" checked>
+      <input id="run-overwrite" type="checkbox">
+    `;
+    const { api } = await import('../api.js');
+    api.mockResolvedValueOnce({
+      preview: { artifact_overwrite: { required: true, items: ['001_A.json'] } },
+    });
+    api.mockResolvedValueOnce({ ok: true, task_id: 'task-analyze-artifact' });
+
+    await startRun();
+
+    const { confirmDialog } = await import('../confirm.js');
+    expect(confirmDialog).toHaveBeenCalledWith(expect.stringContaining('001_A.json'), expect.anything());
+    const startCall = api.mock.calls.find(([method, url]) => method === 'POST' && url === '/api/run/start');
+    expect(startCall?.[2]).toEqual(expect.objectContaining({
+      steps: ['analyze'],
+      confirm_artifact_overwrite: true,
+    }));
+  });
+
+  it('shows a confirmation for a 409 code and retries with the flag', async () => {
+    const { api } = await import('../api.js');
+    api.mockResolvedValueOnce({ preview: {} });
+    let firstStartBody = null;
+    api.mockImplementationOnce(async (method, url, body) => {
+      firstStartBody = { ...body };
+      throw Object.assign(new Error('HTTP 409: overwrite required'), {
+        status: 409,
+        body: {
+          ok: false,
+          code: 'artifact_overwrite_confirmation_required',
+          error: 'overwrite required',
+          items: ['001_A.json'],
+        },
+      });
+    });
+    api.mockResolvedValueOnce({ ok: true, task_id: 'task-after-409' });
+
+    await startRun();
+
+    const { confirmDialog } = await import('../confirm.js');
+    expect(confirmDialog).toHaveBeenCalledWith(expect.stringContaining('001_A.json'), expect.anything());
+    const startCalls = api.mock.calls.filter(([method, url]) => method === 'POST' && url === '/api/run/start');
+    expect(startCalls).toHaveLength(2);
+    expect(firstStartBody).not.toHaveProperty('confirm_artifact_overwrite');
+    expect(startCalls[1][2]).toEqual(expect.objectContaining({ confirm_artifact_overwrite: true }));
+  });
+
+  it('does not retry after declining a 409 confirmation', async () => {
+    const { api } = await import('../api.js');
+    api.mockResolvedValueOnce({ preview: {} });
+    api.mockRejectedValueOnce(Object.assign(new Error('HTTP 409: overwrite required'), {
+      status: 409,
+      body: {
+        ok: false,
+        code: 'artifact_overwrite_confirmation_required',
+        error: 'overwrite required',
+        items: ['001_A.json'],
+      },
+    }));
+    const { confirmDialog } = await import('../confirm.js');
+    vi.mocked(confirmDialog).mockResolvedValue(false);
+
+    await startRun();
+
+    const startCalls = api.mock.calls.filter(([method, url]) => method === 'POST' && url === '/api/run/start');
+    expect(startCalls).toHaveLength(1);
+    expect(document.getElementById('btn-run-start').disabled).toBe(false);
+  });
 });
 
 describe('_completionTargetForSteps', () => {

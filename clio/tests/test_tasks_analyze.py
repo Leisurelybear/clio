@@ -597,8 +597,8 @@ class TestRunAnalyzeAll:
         warning = t("task.analyze.low_compress_fps", {"fps": 1})
         assert len(records) == 2
         assert capsys.readouterr().out.count(warning) == 1
-        progress = json.loads((tmp_path / "tracker" / ".progress.json").read_text(encoding="utf-8"))
-        assert progress["logs"].count(warning) == 1
+        assert tracker._data["logs"].count(warning) == 1
+        assert not (tmp_path / "tracker" / ".progress.json").exists()
 
     def test_high_resolution_low_width_warns_once_per_batch(self, monkeypatch, tmp_path: Path, capsys):
         from clio.i18n import t
@@ -628,8 +628,8 @@ class TestRunAnalyzeAll:
         )
         assert len(records) == 2
         assert capsys.readouterr().out.count(warning) == 1
-        progress = json.loads((tmp_path / "tracker" / ".progress.json").read_text(encoding="utf-8"))
-        assert progress["logs"].count(warning) == 1
+        assert tracker._data["logs"].count(warning) == 1
+        assert not (tmp_path / "tracker" / ".progress.json").exists()
 
     def test_low_compress_fps_is_silent_for_low_media_resolution(self, monkeypatch, tmp_path: Path, capsys):
         from clio.i18n import t
