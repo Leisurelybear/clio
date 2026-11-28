@@ -324,17 +324,19 @@ def test_preview_compress_counts_existing_output_as_skip(tmp_path: Path, monkeyp
         "warnings": 0,
         **_not_applicable_usage(),
     }
-    assert preview["steps"] == [
-        {
-            "name": "compress",
-            "label": "压缩原视频",
-            "total": 2,
-            "will_run": 1,
-            "will_skip": 1,
-            "warnings": [],
-            **_not_applicable_usage(),
-        }
-    ]
+    step = dict(preview["steps"][0])
+    assert set(step.pop("source_path")) == {str(input_dir / "A.MP4"), str(input_dir / "B.mov")}
+    assert step.pop("missing_source_path") == []
+    assert step.pop("by_build_preview") is True
+    assert step == {
+        "name": "compress",
+        "label": "压缩原视频",
+        "total": 2,
+        "will_run": 1,
+        "will_skip": 1,
+        "warnings": [],
+        **_not_applicable_usage(),
+    }
 
 
 def test_preview_compress_without_ffprobe_keeps_cached_output_pending(tmp_path: Path, monkeypatch) -> None:

@@ -874,7 +874,12 @@ def run_plan_vlog(
     if snapped_count:
         # Snapping is post-processing: re-check ranges and same-source overlap
         # against the full clip set, and roll back if it broke either.
-        issues = plan_validation_issues(plan, clips, 0.0)
+        issues = plan_validation_issues(
+            plan,
+            clips,
+            0.0,
+            min_segment_sec=float(getattr(config.plan, "min_segment_sec", 3.0) or 3.0),
+        )
         if issues:
             for segment, original in zip(
                 (item for item in plan.get("sequence", []) if isinstance(item, dict)),

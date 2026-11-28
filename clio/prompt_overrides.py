@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from clio.config import AppConfig
+from clio.prompts import DEFAULT_MIN_SEGMENT_SEC
 
 PROMPT_PLACEHOLDERS: dict[str, set[str]] = {
     "video_analyze": set(),
@@ -22,9 +23,16 @@ PROMPT_PLACEHOLDERS: dict[str, set[str]] = {
         "opening_tip",
         "ending_tip",
     },
-    "vlog_plan": {"clips_json", "max_clips", "max_segments", "target_duration_sec", "example_index"},
+    "vlog_plan": {
+        "clips_json",
+        "max_clips",
+        "max_segments",
+        "target_duration_sec",
+        "example_index",
+        "min_segment_sec",
+    },
     "vlog_plan_shortlist": {"cards_json", "max_candidates"},
-    "plan_outline": {"clips_json", "max_clips", "max_segments", "target_duration_sec"},
+    "plan_outline": {"clips_json", "max_clips", "max_segments", "target_duration_sec", "min_segment_sec"},
     "plan_outline_context": {"outline_json"},
     "transition_review": {"pairs_json"},
     "plan_review": {
@@ -34,6 +42,7 @@ PROMPT_PLACEHOLDERS: dict[str, set[str]] = {
         "max_clips",
         "max_segments",
         "target_duration_sec",
+        "min_segment_sec",
     },
     "refine_text": {"existing_json"},
     "refine_text_fix": {"fix_instruction", "existing_json"},
@@ -48,9 +57,9 @@ PROMPT_PLACEHOLDERS: dict[str, set[str]] = {
 PROMPT_OPTIONAL_PLACEHOLDERS: dict[str, set[str]] = {
     # Added after custom prompt overrides already existed. Keep these
     # available to new templates without invalidating older ones.
-    "vlog_plan": {"max_segments"},
-    "plan_outline": {"max_segments"},
-    "plan_review": {"max_segments"},
+    "vlog_plan": {"max_segments", "min_segment_sec"},
+    "plan_outline": {"max_segments", "min_segment_sec"},
+    "plan_review": {"max_segments", "min_segment_sec"},
 }
 
 PROMPT_ALIASES: dict[str, tuple[str, ...]] = {
@@ -138,5 +147,9 @@ def resolve_prompt_template(
 
 
 def format_prompt_template(prompt_name: str, prompt_template: str, **values: Any) -> str:
+    # Custom overrides created before min_segment_sec existed must keep working;
+    # only templates that actually use it need (or accept) a value.
+    if "{min_segment_sec}" in prompt_template:
+        values.setdefault("min_segment_sec", DEFAULT_MIN_SEGMENT_SEC)
     validate_prompt_template(prompt_name, prompt_template, set(values))
     return prompt_template.format(**values)

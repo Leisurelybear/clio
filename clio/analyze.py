@@ -50,6 +50,7 @@ from clio.prompt_overrides import format_prompt_template, resolve_prompt_templat
 from clio.prompts import (
     ANALYSIS_VALIDATION_RETRY_PROMPT,
     ANALYZE_PROMPT,
+    DEFAULT_MIN_SEGMENT_SEC,
     ENTITY_CONSISTENCY_CONTEXT,
     PARSE_RETRY_PROMPT,
     PLAN_OUTLINE_CONTEXT,
@@ -88,6 +89,20 @@ def _task_temperature(config: AppConfig, task: TaskName) -> float | None:
         return get_task_config(config, task).temperature
     except (AttributeError, KeyError, ValueError):
         return None
+
+
+def _min_segment_sec(config: AppConfig) -> float:
+    """Configured minimum segment duration with a safe fallback for old configs."""
+    try:
+        value = float(getattr(config.plan, "min_segment_sec", DEFAULT_MIN_SEGMENT_SEC) or 0)
+    except (AttributeError, TypeError, ValueError):
+        return DEFAULT_MIN_SEGMENT_SEC
+    return value if value > 0 else DEFAULT_MIN_SEGMENT_SEC
+
+
+def _format_min_segment_time(seconds: float) -> str:
+    minutes, sec = divmod(max(0.0, seconds), 60)
+    return f"{int(minutes):02d}:{sec:05.2f}"
 
 
 def _usage_meta(config: AppConfig, task: TaskName) -> dict[str, Any]:
@@ -727,6 +742,69 @@ def _plan_index_key(value: Any) -> int | str:
         return str(value).strip()
 
 
+def extend_plan_key_moment_coverage(result: dict, clips: list[dict]) -> dict:
+    """Extend a draft segment that only partly covers a selected key moment.
+
+    The extension stays inside the clip's real timeline and never overlaps a
+    sibling cut from the same source; moments spanning a gap are left alone.
+    """
+    clips_by_index = {_plan_index_key(clip.get("index")): clip for clip in clips}
+    sequence = [segment for segment in result.get("sequence", []) if isinstance(segment, dict)]
+    occupied: dict[int | str, list[tuple[int, float, float]]] = {}
+    for position, segment in enumerate(sequence, start=1):
+        try:
+            start, end = parse_time_range(str(segment.get("use_timeline") or "").strip())
+        except (TypeError, ValueError):
+            continue
+        occupied.setdefault(_plan_index_key(segment.get("index")), []).append((position, start, end))
+
+    for position, segment in enumerate(sequence, start=1):
+        index = _plan_index_key(segment.get("index"))
+        clip = clips_by_index.get(index)
+        if clip is None:
+            continue
+        try:
+            start, end = parse_time_range(str(segment.get("use_timeline") or "").strip())
+        except (TypeError, ValueError):
+            continue
+        intervals = _timeline_intervals(clip)
+        if not intervals:
+            continue
+        moments = clip.get("key_moments")
+        if not isinstance(moments, list):
+            continue
+        lower, upper = intervals[0][0], intervals[-1][1]
+        original = (start, end)
+        for moment in moments:
+            span = _consistency_span(moment)
+            if span is None:
+                continue
+            overlap = min(end, span[1]) - max(start, span[0])
+            if overlap <= 0.05 or (span[0] >= start - 0.05 and span[1] <= end + 0.05):
+                continue
+            new_start = max(lower, min(start, span[0]))
+            new_end = min(upper, max(end, span[1]))
+            if new_end <= new_start + 0.05:
+                continue
+            if new_start > span[0] + 0.05 or new_end < span[1] - 0.05:
+                continue
+            if any(
+                other != position and max(new_start, other_start) < min(new_end, other_end) - 0.05
+                for other, other_start, other_end in occupied.get(index, [])
+            ):
+                continue
+            if not _range_is_in_timeline(new_start, new_end, intervals):
+                continue
+            start, end = new_start, new_end
+        if (start, end) != original:
+            segment["use_timeline"] = f"{_format_min_segment_time(start)}-{_format_min_segment_time(end)}"
+        occupied[index] = [
+            (pos, start, end) if pos == position else (pos, other_start, other_end)
+            for pos, other_start, other_end in occupied.get(index, [])
+        ]
+    return result
+
+
 def _plan_pacing_issues(result: dict, target_duration_sec: float) -> list[str]:
     """Report pacing problems that are advisory for the review pass.
 
@@ -800,6 +878,7 @@ def _plan_validation_issues(
     *,
     entity_consistency: dict | None = None,
     include_pacing: bool = True,
+    min_segment_sec: float = DEFAULT_MIN_SEGMENT_SEC,
 ) -> list[str]:
     sequence = [segment for segment in result.get("sequence", []) if isinstance(segment, dict)]
     if not sequence:
@@ -841,6 +920,18 @@ def _plan_validation_issues(
         ranges_by_index[index].append((position, start, end))
 
     durations = segment_durations(sequence)
+    for position, duration in enumerate(durations, start=1):
+        if 0 < duration < min_segment_sec - 0.05:
+            issues.append(
+                t(
+                    "analyze.plan_issue_below_min_segment",
+                    {
+                        "position": position,
+                        "duration": f"{duration:.1f}",
+                        "min": f"{min_segment_sec:g}",
+                    },
+                )
+            )
     if include_pacing and target_duration_sec > 0:
         total = sum(durations)
         tolerance = _plan_duration_tolerance(target_duration_sec)
@@ -920,6 +1011,7 @@ def plan_validation_issues(
     *,
     entity_consistency: dict | None = None,
     include_pacing: bool = True,
+    min_segment_sec: float = DEFAULT_MIN_SEGMENT_SEC,
 ) -> list[str]:
     """Public entry point for post-processing checks (e.g. after snapping)."""
     return _plan_validation_issues(
@@ -928,6 +1020,7 @@ def plan_validation_issues(
         target_duration_sec,
         entity_consistency=entity_consistency,
         include_pacing=include_pacing,
+        min_segment_sec=min_segment_sec,
     )
 
 
@@ -1783,6 +1876,7 @@ def _make_plan_review_prompt(
     max_clips: int,
     max_segments: int,
     target_duration_sec: float,
+    min_segment_sec: float,
     day_label: str,
     context_suffix: str,
     config: AppConfig,
@@ -1798,6 +1892,7 @@ def _make_plan_review_prompt(
         max_clips=max_clips,
         max_segments=max_segments,
         target_duration_sec=target_duration_sec,
+        min_segment_sec=min_segment_sec,
     )
     return _wrap_with_context(
         f"日 vlog 标签: {day_label}\n\n{review_body + context_suffix}",
@@ -1817,8 +1912,12 @@ def _validate_plan_candidate(
     max_clips: int,
     max_segments: int,
     entity_consistency: dict | None = None,
+    min_segment_sec: float = DEFAULT_MIN_SEGMENT_SEC,
 ) -> tuple[dict, list[str]]:
-    result = _filter_plan_indices(_validate_plan(candidate, day_label), selected_clips)
+    result = extend_plan_key_moment_coverage(
+        _filter_plan_indices(_validate_plan(candidate, day_label), selected_clips),
+        selected_validation_clips,
+    )
     issues = _plan_validation_issues(
         result,
         selected_validation_clips,
@@ -1827,6 +1926,7 @@ def _validate_plan_candidate(
         # Duration/pacing problems stay advisory here so the pacing repair
         # pass can run; plan_validation_issues() reports them when asked.
         include_pacing=False,
+        min_segment_sec=min_segment_sec,
     )
     if not issues:
         result = _validate_plan_ranges(
@@ -1836,12 +1936,14 @@ def _validate_plan_candidate(
             target_duration_sec,
             max_segments,
         )
+        result = extend_plan_key_moment_coverage(result, selected_validation_clips)
         issues = _plan_validation_issues(
             result,
             selected_validation_clips,
             target_duration_sec,
             entity_consistency=entity_consistency,
             include_pacing=False,
+            min_segment_sec=min_segment_sec,
         )
     return result, issues
 
@@ -1881,6 +1983,7 @@ def plan_daily_vlog(
     max_clips = int(getattr(config.plan, "max_clips_per_day", 0) or 0)
     raw_max_segments = int(getattr(config.plan, "max_segments", 40) or 0)
     target_duration_sec = float(getattr(config.plan, "target_duration_sec", 0) or 0)
+    min_segment_sec = _min_segment_sec(config)
     max_segments = effective_max_segments(raw_max_segments, target_duration_sec)
     system = _system_context(config)
 
@@ -1939,6 +2042,7 @@ def plan_daily_vlog(
             max_clips=max_clips,
             max_segments=max_segments,
             target_duration_sec=target_duration_sec,
+            min_segment_sec=min_segment_sec,
             day_label=day_label,
             context_suffix=context_suffix,
             config=config,
@@ -1965,6 +2069,7 @@ def plan_daily_vlog(
             day_label=day_label,
             selected_validation_clips=selected_validation_clips,
             target_duration_sec=target_duration_sec,
+            min_segment_sec=min_segment_sec,
             max_clips=max_clips,
             max_segments=max_segments,
             entity_consistency=entity_consistency,
@@ -2034,6 +2139,7 @@ def plan_daily_vlog(
             max_clips=max_clips,
             max_segments=max_segments,
             target_duration_sec=target_duration_sec,
+            min_segment_sec=min_segment_sec,
             example_index=example_index,
         )
         context_suffix = ""
@@ -2073,6 +2179,7 @@ def plan_daily_vlog(
             max_clips=max_clips,
             max_segments=max_segments,
             target_duration_sec=target_duration_sec,
+            min_segment_sec=min_segment_sec,
         )
         outline_prompt = _wrap_with_context(
             f"日 vlog 标签: {day_label}\n\n{outline_body + context_suffix}",
@@ -2112,6 +2219,7 @@ def plan_daily_vlog(
             day_label=day_label,
             selected_validation_clips=selected_validation_clips,
             target_duration_sec=target_duration_sec,
+            min_segment_sec=min_segment_sec,
             max_clips=max_clips,
             max_segments=max_segments,
             entity_consistency=entity_consistency,
@@ -2127,6 +2235,7 @@ def plan_daily_vlog(
                 max_clips=max_clips,
                 max_segments=max_segments,
                 target_duration_sec=target_duration_sec,
+                min_segment_sec=min_segment_sec,
                 day_label=day_label,
                 context_suffix=context_suffix,
                 config=config,
@@ -2141,6 +2250,7 @@ def plan_daily_vlog(
                 day_label=day_label,
                 selected_validation_clips=selected_validation_clips,
                 target_duration_sec=target_duration_sec,
+                min_segment_sec=min_segment_sec,
                 max_clips=max_clips,
                 max_segments=max_segments,
                 entity_consistency=entity_consistency,
@@ -2168,6 +2278,7 @@ def plan_daily_vlog(
                     max_clips=max_clips,
                     max_segments=max_segments,
                     target_duration_sec=target_duration_sec,
+                    min_segment_sec=min_segment_sec,
                     day_label=day_label,
                     context_suffix=context_suffix,
                     config=config,

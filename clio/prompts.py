@@ -347,6 +347,9 @@ ENTITY_CONSISTENCY_PROMPT = """你是旅行 vlog 的素材一致性编辑。下�
 """
 
 
+# Default used when a caller formats a plan prompt without an explicit config value.
+DEFAULT_MIN_SEGMENT_SEC = 3.0
+
 PLAN_PROMPT = """你是旅行 vlog 剪辑策划。用户以「一天行程 = 一条 vlog」来剪辑。
 
 以下是当天所有素材的摘要（JSON 数组），每个素材都有唯一的 index；部分素材可能包含
@@ -361,8 +364,8 @@ capture_time（拍摄时间）和 gps（经纬度）：
 2. **叙事价值**：优先保留有人物互动、风景变化、有趣事件的内容
 3. **段落完整**：每个片段要讲完一件事或一个动作单元；宁可少用素材，也不要把同一段体验切成
    一堆 5-6 秒的碎片，同一地点、同一事件的连续镜头尽量留在同一个片段里
-4. **节奏控制**：开场先用 3-5 秒钩子，中段偶尔插入 1-3 秒 B-roll 或反应镜头提速，结尾有收束感
-5. **时长适配**：叙事主镜头通常 15-40 秒；开场钩子 3-5 秒；B-roll、反应或转场镜头 1-3 秒，
+4. **节奏控制**：开场钩子与中段 B-roll/反应镜头均不短于 {min_segment_sec} 秒，结尾有收束感
+5. **时长适配**：叙事主镜头通常 15-40 秒；钩子、B-roll、反应或转场镜头不短于 {min_segment_sec} 秒，
    且这类短镜头合计不超过总时长的 20%；只有信息完整且必要时才保留更长区间
 6. **时间与地点连续性**：素材含 capture_time 时优先按拍摄时间组织行程；含 gps 时结合经纬度
    判断相邻地点和重复场景。字段缺失时不要假设或编造拍摄时间与地点
@@ -373,8 +376,8 @@ capture_time（拍摄时间）和 gps（经纬度）：
 
 **重要规则：**
 - 不同素材数量不得超过 {max_clips} 个，最终 sequence 片段数不得超过 {max_segments} 个。
-- 同一素材可以拆成多个时间不重叠的 segment，但只在需要开场 3-5 秒钩子、1-3 秒 B-roll 或反应镜头
-  时才这样拆分；不要把主叙事拆成多个短碎片。
+- 同一素材可以拆成多个时间不重叠的 segment，但只用于不短于 {min_segment_sec} 秒的钩子或
+  B-roll/反应镜头；不要把主叙事拆成多个短碎片。
 - 每个 segment 的 index 字段必须精确匹配素材列表中某个素材的 index 值，不要自行编造序号。
   index 是引用素材的键，不是输出序号。
 - 每个 segment 的 use_timeline 必须从该素材 timeline 的真实时间范围内选取（如 "00:10-00:40"），
@@ -382,7 +385,8 @@ capture_time（拍摄时间）和 gps（经纬度）：
 - 控制总时长：total_estimated_sec 应接近 {target_duration_sec} 秒，且不得低于目标的 80%。
   时长不足时优先延长已有片段的 use_timeline（选取更完整的区间），而不是新增短碎片凑数量；
   素材超过预算时，优先裁掉叙事价值最低的片段，而不是全部保留。
-- 除开场钩子和 B-roll/转场外，单个 segment 的 use_timeline 不短于 8 秒。
+- 单个 segment 的 use_timeline 不短于 {min_segment_sec} 秒，且必须完整覆盖所选 key_moment，
+  不得只覆盖关键瞬间的一部分。
 - 每个 segment 的 reason 要写清楚两件事：放在这里的**叙事作用** + 选择它的**画面依据**
   （引用该素材的亮点或具体内容）。
 - voiceover_hint 必须结合该片段实际画面内容给出口播方向，禁止空泛套话。
@@ -444,14 +448,15 @@ PLAN_OUTLINE_PROMPT = """你是旅行 vlog 剪辑策划。先不要直接排定�
 ## 大纲要求
 - beats 必须按播放顺序排列，数量不超过 {max_segments}；通常为 5-8 个，片段上限较小时按上限收敛
 - 每个 beat 承载一个完整段落：各 beat 的 target_duration_sec 之和应接近 {target_duration_sec} 秒；
-  叙事主体 beat 通常 20-45 秒，钩子 3-5 秒，B-roll/过渡 1-3 秒
+  叙事主体 beat 通常 20-45 秒；钩子、B-roll/过渡不短于 {min_segment_sec} 秒
 - 不要把同一地点、同一段体验拆成多个 5 秒左右的碎片 beat
-- 不同 candidate 素材总数不得超过 {max_clips}；同一素材可在多个 beat 中复用，以支持 3-5 秒钩子和 1-3 秒 B-roll
+- 不同 candidate 素材总数不得超过 {max_clips}；同一素材可在多个 beat 中复用，
+  以支持不短于 {min_segment_sec} 秒的钩子和 B-roll
 - 每个 beat 明确 narrative_beat、叙事作用、目标时长，以及 1-3 个 candidate_indices
 - candidate_indices 必须原样引用素材 JSON 中存在的 index，不得编造
 - 优先从 timeline[].score 为 4-5、quality 为 ok、key_moments 附近的区间选候选
 - 避免连续使用同一场景或同一角度；重复场景只保留叙事上必要的一次
-- 开场先设计 3-5 秒钩子，结尾必须形成收束；候选不足时减少 beat，不要补造内容
+- 开场先设计不短于 {min_segment_sec} 秒的钩子，结尾必须形成收束；候选不足时减少 beat，不要补造内容
 - 此处只规划叙事结构，不填写具体 use_timeline 和最终转场
 
 只输出 JSON，不要 markdown 代码块，不要添加解释。输出结构必须是：
@@ -490,10 +495,11 @@ PLAN_REVIEW_PROMPT = """你是旅行 vlog 的剪辑规划复审员。请检查�
 ## 规划约束
 - 最多使用 {max_clips} 个不同素材，最终 sequence 最多 {max_segments} 个片段，总时长尽量接近
   {target_duration_sec} 秒，且不得低于目标的 80%
-- 同一素材可拆成多个不重叠片段，但只用于 3-5 秒钩子和 1-3 秒 B-roll；不要把主叙事拆成多个短碎片
+- 同一素材可拆成多个不重叠片段，但只用于不短于 {min_segment_sec} 秒的钩子和 B-roll；
+  不要把主叙事拆成多个短碎片
 - 时长与节奏修复：优先延长已有片段的 use_timeline、合并相邻碎片、补上同场景的后继镜头；
   不要靠新增多个 5-6 秒小片段来凑结构
-- 除钩子和 B-roll 外，单个 segment 不短于 8 秒
+- 单个 segment 不短于 {min_segment_sec} 秒，且必须完整覆盖所选 key_moment
 - 每个 index 必须来自素材列表；每个 use_timeline 必须落在该素材真实 timeline 内
 - 同一素材的多个 use_timeline 不得重叠
 - 检查叙事是否完整、开场是否有钩子、结尾是否收束、节奏是否合理

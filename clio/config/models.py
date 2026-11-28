@@ -123,6 +123,7 @@ class PlanConfig:
     max_key_moments_per_clip: int = 6
     max_candidate_clips: int = 60
     visual_transition_review: bool = False
+    min_segment_sec: float = 3.0  # shortest accepted final timeline segment
 
 
 @dataclass

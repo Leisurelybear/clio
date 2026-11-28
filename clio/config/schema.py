@@ -51,6 +51,7 @@ _FIELD_OVERRIDES: dict[str, dict[str, Any]] = {
     "plan.max_key_moments_per_clip": {},
     "plan.max_candidate_clips": {},
     "plan.visual_transition_review": {},
+    "plan.min_segment_sec": {},
     "whisper.model_size": {"ui": "select", "choices": ["small", "medium", "large-v3"]},
     "whisper.device": {"ui": "select", "choices": ["auto", "cpu", "cuda"]},
     "whisper.engine": {"group": BASIC, "ui": "select"},

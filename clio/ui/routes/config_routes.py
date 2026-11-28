@@ -23,6 +23,7 @@ from clio.ai.provider_security import (
     provider_key_env_error,
     provider_rebind_error,
 )
+from clio.compress import format_analysis_compress_advice
 from clio.config import CONFIG_DESCRIPTIONS, deep_merge, load_config, load_global_config
 from clio.config.models import (
     AnalyzeConfig,
@@ -63,6 +64,56 @@ def _provider_name_error(name: str) -> str | None:
     if not name or not all(c.isalnum() or c in "_-" for c in name):
         return "provider name must contain only letters, numbers, '_' or '-'"
     return None
+
+
+def _read_yaml_mapping(path: Path | None) -> dict[str, Any]:
+    """Read a YAML file as a mapping; malformed/absent files are ignored here."""
+    if not path or not path.is_file():
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+    except _YAML_READ_ERRORS:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _strip_derived_advice(obj: dict[str, Any]) -> None:
+    """``plan.advice`` is computed, never persisted from an API payload."""
+    plan = obj.get("plan")
+    if isinstance(plan, dict):
+        plan.pop("advice", None)
+
+
+def _config_compress_advice(
+    handler: HandlerProtocol,
+    qs: dict[str, Any],
+    *,
+    overlay: dict[str, Any] | None = None,
+) -> list[str]:
+    """Warnings for the effective (global + project + pending save) config."""
+    try:
+        proj_dir = handler._resolve_project_dir(qs)
+    except Exception:  # noqa: BLE001 - advice is advisory, never a save failure
+        proj_dir = None
+    merged = deep_merge(_read_yaml_mapping(getattr(handler, "config_path", None)), {})
+    if proj_dir is not None:
+        merged = deep_merge(merged, _read_yaml_mapping(Path(proj_dir) / "project.yaml"))
+    if overlay:
+        merged = deep_merge(merged, overlay)
+    analyze = merged.get("analyze")
+    compress = merged.get("compress")
+    return format_analysis_compress_advice(
+        media_resolution=(analyze or {}).get("media_resolution", "medium") if isinstance(analyze, dict) else "medium",
+        max_width=(compress or {}).get("max_width", 0) if isinstance(compress, dict) else 0,
+        fps=(compress or {}).get("fps", 0) if isinstance(compress, dict) else 0,
+    )
+
+
+def _advice_response(handler: HandlerProtocol, payload: dict[str, Any], warnings: list[str]) -> None:
+    if warnings:
+        payload = {**payload, "warnings": warnings}
+    handler._send_json(payload)
 
 
 def handle_get_config(handler: HandlerProtocol, qs: dict[str, Any]) -> None:
@@ -123,6 +174,10 @@ def handle_get_config_raw(handler: HandlerProtocol, qs: dict[str, Any]) -> None:
     # 确保 ai.context 始终存在（前端需要该字段渲染编辑框）
     raw.setdefault("ai", {})
     raw["ai"].setdefault("context", "")
+    raw.setdefault("plan", {})
+    if not isinstance(raw["plan"], dict):
+        raw["plan"] = {}
+    raw["plan"]["advice"] = _config_compress_advice(handler, qs)
     raw["_descriptions"] = CONFIG_DESCRIPTIONS
     handler._send_json(_mask_secrets_in_raw(raw))
 
@@ -152,6 +207,8 @@ def handle_put_config_raw(handler: HandlerProtocol, qs: dict[str, Any], obj: dic
     if is_project_target:
         target_path = proj_yaml
         obj = _coerce_config_types(obj, _project_type_reference(target_path))
+        warnings = _config_compress_advice(handler, qs, overlay=obj)
+        _strip_derived_advice(obj)
         try:
             yml = yaml.dump(obj, allow_unicode=True, default_flow_style=False, sort_keys=False, indent=2)
         except _YAML_WRITE_ERRORS as e:
@@ -168,7 +225,7 @@ def handle_put_config_raw(handler: HandlerProtocol, qs: dict[str, Any], obj: dic
             return handler._send_json({"ok": False, "error": f"config validation failed: {e}"}, 400)
         handler.__class__._config_cache.invalidate_key(str(proj_dir.resolve()))
         _clear_provider_cache()
-        return handler._send_json({"ok": True, "path": str(target_path)})
+        return _advice_response(handler, {"ok": True, "path": str(target_path)}, warnings)
     # Global config.yaml write (original logic)
     try:
         with open(config_path, encoding="utf-8") as f:
@@ -176,6 +233,8 @@ def handle_put_config_raw(handler: HandlerProtocol, qs: dict[str, Any], obj: dic
     except _YAML_READ_ERRORS as e:
         return handler._send_json({"ok": False, "error": f"cannot read current config: {e}"}, 500)
     coerced = _coerce_config_types(obj, _global_type_reference(ref_raw))
+    warnings = _config_compress_advice(handler, qs, overlay=coerced)
+    _strip_derived_advice(coerced)
     _coerce_provider_entries(coerced)
     if error := _validate_provider_bindings(ref_raw, coerced, config_path.parent):
         return handler._send_json({"ok": False, "error": error}, 400)
@@ -207,7 +266,7 @@ def handle_put_config_raw(handler: HandlerProtocol, qs: dict[str, Any], obj: dic
         tmp_path.unlink()
     handler.__class__._config_cache.invalidate_all()
     _clear_provider_cache()
-    handler._send_json({"ok": True, "path": str(config_path)})
+    _advice_response(handler, {"ok": True, "path": str(config_path)}, warnings)
 
 
 def handle_post_config_init(handler: HandlerProtocol, qs: dict[str, Any], obj: dict) -> None:
@@ -507,7 +566,9 @@ def handle_get_config_project(handler: HandlerProtocol, qs: dict[str, Any]) -> N
 
     # Merge dataclass defaults so UI always shows plan/analyze/script/... even if
     # the on-disk project.yaml only has a subset of sections (common after migrate).
-    handler._send_json(_merge_project_with_defaults(raw if isinstance(raw, dict) else {}))
+    payload = _merge_project_with_defaults(raw if isinstance(raw, dict) else {})
+    payload["plan"]["advice"] = _config_compress_advice(handler, qs)
+    handler._send_json(payload)
 
 
 def _inject_asr_choices(schema: dict[str, list[dict[str, Any]]], asr_caps) -> dict[str, list[dict[str, Any]]]:
@@ -572,6 +633,8 @@ def handle_put_config_global(handler: HandlerProtocol, qs: dict[str, Any], obj: 
     except _YAML_READ_ERRORS as e:
         return handler._send_json({"ok": False, "error": f"cannot read current config: {e}"}, 500)
     coerced = _coerce_config_types(obj, _global_type_reference(ref_raw))
+    warnings = _config_compress_advice(handler, qs, overlay=coerced)
+    _strip_derived_advice(coerced)
     _coerce_provider_entries(coerced)
     if error := _validate_provider_bindings(ref_raw, coerced, config_path.parent):
         return handler._send_json({"ok": False, "error": error}, 400)
@@ -604,7 +667,7 @@ def handle_put_config_global(handler: HandlerProtocol, qs: dict[str, Any], obj: 
     set_active_locale(getattr(getattr(validated, "ui", None), "language", None))
     handler.__class__._config_cache.invalidate_all()
     _clear_provider_cache()
-    handler._send_json({"ok": True, "path": str(config_path)})
+    _advice_response(handler, {"ok": True, "path": str(config_path)}, warnings)
 
 
 def handle_put_config_project(handler: HandlerProtocol, qs: dict[str, Any], obj: dict) -> None:
@@ -620,6 +683,8 @@ def handle_put_config_project(handler: HandlerProtocol, qs: dict[str, Any], obj:
         return handler._send_json({"ok": False, "error": err}, 400)
 
     obj = _coerce_config_types(obj, _project_type_reference(proj_yaml))
+    warnings = _config_compress_advice(handler, qs, overlay=obj)
+    _strip_derived_advice(obj)
     try:
         yml = yaml.dump(obj, allow_unicode=True, default_flow_style=False, sort_keys=False, indent=2)
     except _YAML_WRITE_ERRORS as e:
@@ -636,7 +701,7 @@ def handle_put_config_project(handler: HandlerProtocol, qs: dict[str, Any], obj:
         return handler._send_json({"ok": False, "error": f"config validation failed: {e}"}, 400)
     handler.__class__._config_cache.invalidate_key(str(proj_dir.resolve()))
     _clear_provider_cache()
-    handler._send_json({"ok": True, "path": str(proj_yaml)})
+    _advice_response(handler, {"ok": True, "path": str(proj_yaml)}, warnings)
 
 
 # ---------------------------------------------------------------------------
