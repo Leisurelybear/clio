@@ -74,9 +74,9 @@ def request_with_retry(
                     t("asr.retry.http_failed", {"label": label, "status": status, "reason": reason})
                 ) from exc
             retry_after = _retry_after_seconds(exc.response)
-        except httpx.RequestError:
+        except httpx.RequestError as exc:
             if attempt == attempts - 1:
-                raise RuntimeError(t("asr.retry.network_failed", {"label": label})) from None
+                raise RuntimeError(t("asr.retry.network_failed", {"label": label})) from exc
 
         delay = min(base_delay * (2**attempt), max_delay)
         if retry_after is not None:

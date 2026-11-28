@@ -44,10 +44,15 @@ from clio.credentials import CredentialService
 from clio.credentials.stores import serialized_store_write
 from clio.i18n import set_active_locale, t
 from clio.ui.services.file_service import (
+    ArtifactConflictError,
     _coerce_config_types,
     _create_project_yaml,
     _find_texts_dirs,
     _save_atomic,
+    content_version,
+    request_version,
+    save_with_version,
+    version_headers,
 )
 from clio.ui.services.project_service import _project_output_dir, _registry_path, _registry_project_paths
 from clio.yaml_io import YAMLError as RoundTripYAMLError
@@ -112,10 +117,39 @@ def _config_compress_advice(
     )
 
 
-def _advice_response(handler: HandlerProtocol, payload: dict[str, Any], warnings: list[str]) -> None:
+def _advice_response(
+    handler: HandlerProtocol,
+    payload: dict[str, Any],
+    warnings: list[str],
+    *,
+    version: str | None = None,
+) -> None:
     if warnings:
         payload = {**payload, "warnings": warnings}
-    handler._send_json(payload)
+    handler._send_json(payload, extra_headers=version_headers(version) if version else None)
+
+
+def _file_version(path: Path | None) -> str | None:
+    """Version header value for the file a config endpoint reads/writes (O-21)."""
+    if not path or not path.is_file():
+        return None
+    try:
+        return content_version(path.read_bytes())
+    except OSError:
+        return None
+
+
+def _send_version_conflict(handler: HandlerProtocol, exc: ArtifactConflictError) -> None:
+    handler._send_json(
+        {
+            "ok": False,
+            "code": "artifact_conflict",
+            "error": t("api.artifact_conflict"),
+            "current_version": exc.current_version,
+        },
+        409,
+        extra_headers=version_headers(exc.current_version) if exc.current_version else None,
+    )
 
 
 # Config fields whose next change makes previously computed artifacts stale.
@@ -262,7 +296,11 @@ def handle_get_config_raw(handler: HandlerProtocol, qs: dict[str, Any]) -> None:
         raw["plan"] = {}
     raw["plan"]["advice"] = _config_compress_advice(handler, qs)
     raw["_descriptions"] = CONFIG_DESCRIPTIONS
-    handler._send_json(_mask_secrets_in_raw(raw))
+    version = _file_version(proj_yaml or config_path)
+    handler._send_json(
+        _mask_secrets_in_raw(raw),
+        extra_headers=version_headers(version) if version else None,
+    )
 
 
 @serialized_store_write
@@ -270,6 +308,7 @@ def handle_put_config_raw(handler: HandlerProtocol, qs: dict[str, Any], obj: dic
     """Handle PUT /api/config/raw."""
     config_path = handler.config_path
     project_dir = handler.project_dir
+    expected_version = request_version(handler)
 
     if not config_path:
         return handler._send_json({"ok": False, "error": "config_path not available"}, 500)
@@ -301,8 +340,10 @@ def handle_put_config_raw(handler: HandlerProtocol, qs: dict[str, Any], obj: dic
             return handler._send_json({"ok": False, "error": f"YAML serialization failed: {e}"}, 400)
         orig_backup = target_path.read_bytes() if target_path.is_file() else None
         try:
-            _save_atomic(target_path, yml.encode("utf-8"))
+            version = save_with_version(target_path, yml.encode("utf-8"), expected_version)
             load_config(config_path, project_dir=proj_dir)
+        except ArtifactConflictError as exc:
+            return _send_version_conflict(handler, exc)
         except Exception as e:  # noqa: BLE001 - config validation boundary restores the previous file
             if orig_backup is not None:
                 target_path.write_bytes(orig_backup)
@@ -311,7 +352,12 @@ def handle_put_config_raw(handler: HandlerProtocol, qs: dict[str, Any], obj: dic
             return handler._send_json({"ok": False, "error": f"config validation failed: {e}"}, 400)
         handler.__class__._config_cache.invalidate_key(str(proj_dir.resolve()))
         _clear_provider_cache()
-        return _advice_response(handler, {"ok": True, "path": str(target_path), "invalidate": invalidate}, warnings)
+        return _advice_response(
+            handler,
+            {"ok": True, "path": str(target_path), "version": version, "invalidate": invalidate},
+            warnings,
+            version=version,
+        )
     # Global config.yaml write (original logic)
     try:
         with open(config_path, encoding="utf-8") as f:
@@ -350,12 +396,22 @@ def handle_put_config_raw(handler: HandlerProtocol, qs: dict[str, Any], obj: dic
             {"ok": False, "error": t("api.config_global_affects_projects"), "affected": affected},
             409,
         )
-    _save_atomic(config_path, yml.encode("utf-8"))
+    try:
+        version = save_with_version(config_path, yml.encode("utf-8"), expected_version)
+    except ArtifactConflictError as exc:
+        if tmp_path and tmp_path.exists():
+            tmp_path.unlink()
+        return _send_version_conflict(handler, exc)
     if tmp_path and tmp_path.exists():
         tmp_path.unlink()
     handler.__class__._config_cache.invalidate_all()
     _clear_provider_cache()
-    _advice_response(handler, {"ok": True, "path": str(config_path), "invalidate": invalidate}, warnings)
+    _advice_response(
+        handler,
+        {"ok": True, "path": str(config_path), "version": version, "invalidate": invalidate},
+        warnings,
+        version=version,
+    )
 
 
 def handle_post_config_init(handler: HandlerProtocol, qs: dict[str, Any], obj: dict) -> None:
@@ -631,7 +687,11 @@ def handle_get_config_global(handler: HandlerProtocol, qs: dict[str, Any]) -> No
                 result[section] = kept
         elif _is_global_section(section):
             result[section] = val
-    handler._send_json(_mask_secrets_in_raw(result))
+    version = _file_version(config_path)
+    handler._send_json(
+        _mask_secrets_in_raw(result),
+        extra_headers=version_headers(version) if version else None,
+    )
 
 
 def handle_get_config_project(handler: HandlerProtocol, qs: dict[str, Any]) -> None:
@@ -657,7 +717,8 @@ def handle_get_config_project(handler: HandlerProtocol, qs: dict[str, Any]) -> N
     # the on-disk project.yaml only has a subset of sections (common after migrate).
     payload = _merge_project_with_defaults(raw if isinstance(raw, dict) else {})
     payload["plan"]["advice"] = _config_compress_advice(handler, qs)
-    handler._send_json(payload)
+    version = _file_version(proj_yaml)
+    handler._send_json(payload, extra_headers=version_headers(version) if version else None)
 
 
 def _inject_asr_choices(schema: dict[str, list[dict[str, Any]]], asr_caps) -> dict[str, list[dict[str, Any]]]:
@@ -709,6 +770,7 @@ def _validate_global_against_registry(config_path: Path, candidate: Path) -> lis
 def handle_put_config_global(handler: HandlerProtocol, qs: dict[str, Any], obj: dict) -> None:
     """Handle PUT /api/config/global."""
     config_path = handler.config_path
+    expected_version = request_version(handler)
     if not config_path:
         return handler._send_json({"ok": False, "error": "config_path not available"}, 500)
 
@@ -753,18 +815,29 @@ def handle_put_config_global(handler: HandlerProtocol, qs: dict[str, Any], obj: 
             {"ok": False, "error": t("api.config_global_affects_projects"), "affected": affected},
             409,
         )
-    _save_atomic(config_path, yml.encode("utf-8"))
+    try:
+        version = save_with_version(config_path, yml.encode("utf-8"), expected_version)
+    except ArtifactConflictError as exc:
+        if tmp_path and tmp_path.exists():
+            tmp_path.unlink()
+        return _send_version_conflict(handler, exc)
     if tmp_path and tmp_path.exists():
         tmp_path.unlink()
     set_active_locale(getattr(getattr(validated, "ui", None), "language", None))
     handler.__class__._config_cache.invalidate_all()
     _clear_provider_cache()
-    _advice_response(handler, {"ok": True, "path": str(config_path), "invalidate": invalidate}, warnings)
+    _advice_response(
+        handler,
+        {"ok": True, "path": str(config_path), "version": version, "invalidate": invalidate},
+        warnings,
+        version=version,
+    )
 
 
 def handle_put_config_project(handler: HandlerProtocol, qs: dict[str, Any], obj: dict) -> None:
     """Handle PUT /api/config/project."""
     config_path = handler.config_path
+    expected_version = request_version(handler)
     if not config_path:
         return handler._send_json({"ok": False, "error": "config_path not available"}, 500)
     proj_dir = handler._resolve_project_dir(qs)
@@ -786,8 +859,10 @@ def handle_put_config_project(handler: HandlerProtocol, qs: dict[str, Any], obj:
         return handler._send_json({"ok": False, "error": f"YAML serialization failed: {e}"}, 400)
     orig_backup = proj_yaml.read_bytes() if proj_yaml.is_file() else None
     try:
-        _save_atomic(proj_yaml, yml.encode("utf-8"))
+        version = save_with_version(proj_yaml, yml.encode("utf-8"), expected_version)
         load_config(config_path, project_dir=proj_dir)
+    except ArtifactConflictError as exc:
+        return _send_version_conflict(handler, exc)
     except Exception as e:  # noqa: BLE001 - project config validation boundary restores the previous file
         if orig_backup is not None:
             proj_yaml.write_bytes(orig_backup)
@@ -796,7 +871,12 @@ def handle_put_config_project(handler: HandlerProtocol, qs: dict[str, Any], obj:
         return handler._send_json({"ok": False, "error": f"config validation failed: {e}"}, 400)
     handler.__class__._config_cache.invalidate_key(str(proj_dir.resolve()))
     _clear_provider_cache()
-    _advice_response(handler, {"ok": True, "path": str(proj_yaml), "invalidate": invalidate}, warnings)
+    _advice_response(
+        handler,
+        {"ok": True, "path": str(proj_yaml), "version": version, "invalidate": invalidate},
+        warnings,
+        version=version,
+    )
 
 
 # ---------------------------------------------------------------------------

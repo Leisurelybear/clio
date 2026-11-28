@@ -46,6 +46,8 @@ class ProviderConfig:
     timeout_sec: float = 120.0
     # 0 = unlimited (do not send max_tokens to the API)
     max_tokens: int = 0
+    # Gemini file-processing wait budget (seconds). 0 = keep the 300s default.
+    file_wait_timeout_sec: float = 300.0
     video_upload_max_mb: int = 200
     # Exact model-id pricing. The provider-level fields below remain as a
     # backward-compatible fallback for older config files.
@@ -284,6 +286,8 @@ class ProjectWhisperConfig:
     max_segments_per_clip: int = 5
     transcripts_subdir: str = "transcripts"
     engine: str = "local"
+    # Cloud ASR polling budget (seconds); 0 keeps the provider default (30 min).
+    poll_timeout_sec: int = 30 * 60
 
     def sanitize(self) -> None:
         if self.model_size not in list(WhisperModelSize):
@@ -298,6 +302,10 @@ class ProjectWhisperConfig:
             raise ValueError(f"whisper.max_segments_per_clip must be >= 1, got: {self.max_segments_per_clip}")
         if not self.engine or "/" in self.engine:
             raise ValueError(f"whisper.engine must be a valid ASR provider id, got: {self.engine}")
+        if isinstance(self.poll_timeout_sec, bool) or not isinstance(self.poll_timeout_sec, int):
+            raise ValueError(f"whisper.poll_timeout_sec must be an integer, got: {self.poll_timeout_sec!r}")
+        if self.poll_timeout_sec < 0:
+            raise ValueError("whisper.poll_timeout_sec must be >= 0")
 
 
 @dataclass
@@ -452,6 +460,10 @@ class CombinedWhisperConfig:
     @property
     def engine(self) -> str:
         return self._project.engine if self._project else "local"
+
+    @property
+    def poll_timeout_sec(self) -> int:
+        return self._project.poll_timeout_sec if self._project else 30 * 60
 
 
 # ---------------------------------------------------------------------------

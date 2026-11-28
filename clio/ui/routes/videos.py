@@ -22,12 +22,17 @@ from clio.tasks._helpers import _path_key, _stem_variants
 from clio.tasks._video_loader import load_selected_videos, save_selected_videos
 from clio.ui.routes.fs import is_handler_path_allowed
 from clio.ui.services.file_service import (
+    ArtifactConflictError,
     _artifact_dir,
     _configured_subdir,
     _find_compressed_for_original,
     _find_original_for_compressed,
     _find_texts_dirs,
     _is_safe_basename,
+    content_version,
+    request_version,
+    save_with_version,
+    version_headers,
 )
 from clio.utils import (
     JsonValue,
@@ -1007,12 +1012,40 @@ def handle_get_video_info(handler: HandlerProtocol, qs: dict[str, Any]) -> None:
     handler._send_json(payload)
 
 
+def _selection_version(proj_dir: Path) -> str | None:
+    """Content version of videos.json, used by If-Match / ETag (O-21)."""
+    path = proj_dir / "videos.json"
+    if not path.is_file():
+        return None
+    try:
+        return content_version(path.read_bytes())
+    except OSError:
+        return None
+
+
+def _send_selection_conflict(handler: HandlerProtocol, exc: ArtifactConflictError) -> None:
+    handler._send_json(
+        {
+            "ok": False,
+            "code": "artifact_conflict",
+            "error": t("api.artifact_conflict"),
+            "current_version": exc.current_version,
+        },
+        409,
+        extra_headers=version_headers(exc.current_version) if exc.current_version else None,
+    )
+
+
 def handle_get_videos_selected(handler: HandlerProtocol, qs: dict[str, Any]) -> None:
     """Handle GET /api/videos/selected — load videos.json."""
     proj_dir = handler._resolve_project_dir(qs)
     videos = load_selected_videos(proj_dir)
     data = [str(p) for p in videos]
-    handler._send_json({"videos": data})
+    version = _selection_version(proj_dir)
+    handler._send_json(
+        {"videos": data},
+        extra_headers=version_headers(version) if version else None,
+    )
 
 
 # Case folding is only safe on case-insensitive filesystems. Probe once per
@@ -1104,6 +1137,7 @@ def handle_put_videos_selected(handler: HandlerProtocol, qs: dict[str, Any], obj
     against the previously stored list, so the UI never guesses.
     """
     proj_dir = handler._resolve_project_dir(qs)
+    expected_version = request_version(handler)
     raw = obj.get("videos", [])
     if not isinstance(raw, list):
         return handler._send_json({"ok": False, "error": "videos must be a list"}, 400)
@@ -1133,9 +1167,14 @@ def handle_put_videos_selected(handler: HandlerProtocol, qs: dict[str, Any], obj
         if key not in seen:
             seen.add(key)
             unique.append(p)
-    save_selected_videos(proj_dir, unique)
+    selection_file = proj_dir / "videos.json"
+    selection_payload = json.dumps([str(p) for p in unique], ensure_ascii=False).encode("utf-8")
+    try:
+        version = save_with_version(selection_file, selection_payload, expected_version)
+    except ArtifactConflictError as exc:
+        return _send_selection_conflict(handler, exc)
     _invalidate_videos_cache(proj_dir)
-    payload: dict[str, Any] = {"ok": True, "count": len(unique)}
+    payload: dict[str, Any] = {"ok": True, "count": len(unique), "version": version}
     if isinstance(candidates, list):
         added = 0
         already = 0
@@ -1157,7 +1196,7 @@ def handle_put_videos_selected(handler: HandlerProtocol, qs: dict[str, Any], obj
     if rejected:
         payload["rejected"] = rejected[:20]
         payload["rejected_count"] = len(rejected)
-    handler._send_json(payload)
+    handler._send_json(payload, extra_headers=version_headers(version))
 
 
 def handle_put_videos_relink(handler: HandlerProtocol, qs: dict[str, Any], obj: dict) -> None:

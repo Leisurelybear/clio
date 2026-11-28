@@ -225,6 +225,8 @@
   "asr.aliyun.task_cancelled": "Cloud ASR task was cancelled",
   "asr.aliyun.transcribe_failed": "Alibaba Cloud ASR transcription failed: {message}",
   "asr.aliyun.unknown_error": "unknown error",
+  "asr.response.invalid": "Invalid response structure from {service} (missing {field})",
+  "asr.response.missing_field": "Response from {service} is missing field: {field}",
   "asr.api_key_missing": "DASHSCOPE_API_KEY is not set; configure it in .env",
   "asr.factory.engine_not_configured": "ASR engine is not configured; set it in whisper.engine",
   "asr.factory.none": "none",

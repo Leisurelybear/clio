@@ -26,6 +26,7 @@ from clio.gpmf import load_telemetry_summary
 from clio.i18n import t
 from clio.identity import SEGMENT_SUFFIX_RE, MediaIdentity, legacy_segment_offset_sec, load_identity
 from clio.log import timed
+from clio.plan_context import PlanContext
 from clio.plan_input import build_plan_clips
 from clio.plan_readiness import collect_media_index_aliases, expand_index_keys
 from clio.processing_state import ProcessingState
@@ -736,23 +737,22 @@ def _build_plan_markdown(plan: dict[str, Any], day_label: str) -> list[str]:
 
 
 def _finalize_plan(
-    config: AppConfig,
+    ctx: PlanContext,
     plan: dict[str, Any],
     clips: list[dict[str, Any]],
     out_json: Path,
     out_md: Path,
     *,
-    day_label: str,
     snapped_count: int,
     protected_overwrite: bool,
-    task_prompts: dict[str, str] | None,
-    context_override: str | None,
-    consistency_report: dict[str, Any] | None,
     transcripts_map: dict[str, dict],
-    tracker: ProgressReporter | None,
     reviewed_count: int = 0,
 ) -> dict[str, Any]:
     from clio.plan_model import Plan
+
+    config = ctx.config
+    day_label = ctx.day_label
+    tracker = ctx.tracker
 
     plan_obj = Plan.from_dict(plan)
     if snapped_count or reviewed_count:
@@ -767,9 +767,9 @@ def _finalize_plan(
         config,
         clips,
         day_label=day_label,
-        task_prompts=task_prompts,
-        context_override=context_override,
-        consistency_report=consistency_report,
+        task_prompts=ctx.task_prompts,
+        context_override=ctx.context_override,
+        consistency_report=ctx.entity_consistency,
     )
     if protected_overwrite:
         backup_artifacts([out_json, out_md])
@@ -803,6 +803,35 @@ def run_plan_vlog(
     filter_by_day: bool | None = None,
     task_prompts: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
+    """Public entry point; the 11 run options travel in one PlanContext."""
+    ctx = PlanContext.for_task(
+        config,
+        day_label=day_label,
+        tracker=tracker,
+        cancel_event=cancel_event,
+        files=files,
+        overwrite=overwrite,
+        confirm_plan_overwrite=confirm_plan_overwrite,
+        confirm_artifact_overwrite=confirm_artifact_overwrite,
+        context_override=context_override,
+        filter_by_day=filter_by_day,
+        task_prompts=task_prompts,
+    )
+    return _run_plan_vlog(ctx)
+
+
+def _run_plan_vlog(ctx: PlanContext) -> dict[str, Any] | None:
+    config = ctx.config
+    day_label = ctx.day_label
+    tracker = ctx.tracker
+    cancel_event = ctx.cancel_event
+    files = ctx.files
+    overwrite = ctx.overwrite
+    confirm_plan_overwrite = ctx.confirm_plan_overwrite
+    confirm_artifact_overwrite = ctx.confirm_artifact_overwrite
+    context_override = ctx.context_override
+    filter_by_day = ctx.filter_by_day
+    task_prompts = ctx.task_prompts
     config.plans_dir.mkdir(parents=True, exist_ok=True)
     filter_by_day = _resolve_filter_by_day(config, files, filter_by_day)
     token_store = FileTokenUsageStore(str(config.paths.output_dir))
@@ -969,20 +998,21 @@ def run_plan_vlog(
                     segment["use_timeline"] = original
                 print(t("task.plan.snap_postcheck_failed", {"errors": "；".join(issues)}))
                 reviewed_count = 0
+    ctx_with_ai = ctx.with_ai_inputs(
+        clips=clips,
+        transcripts_map=transcripts_map,
+        full_clips=clips,
+        entity_consistency=consistency_report,
+    )
     return _finalize_plan(
-        config,
+        ctx_with_ai,
         plan,
         clips,
         out_json,
         out_md,
-        day_label=day_label,
         snapped_count=snapped_count,
         protected_overwrite=protected_overwrite,
-        task_prompts=task_prompts,
-        context_override=context_override,
-        consistency_report=consistency_report,
         transcripts_map=transcripts_map,
-        tracker=tracker,
         reviewed_count=reviewed_count,
     )
 

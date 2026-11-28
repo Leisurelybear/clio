@@ -6,7 +6,7 @@ from typing import Any
 
 import httpx
 
-from clio.ai.base import AIResponse, StructuredOutput, TokenUsage, normalize_response_reason
+from clio.ai.base import AIResponse, StructuredOutput, TokenUsage, is_reasoning_model, normalize_response_reason
 from clio.ai.client import build_client, is_loopback_url
 from clio.config import ProviderConfig, ProxyConfig
 from clio.i18n import t
@@ -76,6 +76,7 @@ class OpenAICompatProvider:
             env_name = mask_if_looks_like_key(cfg.api_key_env) or t("ai.env_not_set")
             raise ValueError(t("ai.openai_missing_key", {"provider": cfg.name, "env": env_name}))
         self._api_key = cfg.api_key
+        self._cfg = cfg
         default_base = _OLLAMA_BASE_URL if cfg.type == "ollama" else _DEFAULT_BASE_URL
         self._base_url = (cfg.base_url or default_base).rstrip("/")
         self._client = build_client(
@@ -135,11 +136,17 @@ class OpenAICompatProvider:
                 "model": model,
                 "messages": messages,
             }
-            if temperature is not None:
-                payload["temperature"] = float(temperature)
-            # 0 / negative → omit max_tokens (provider default / unlimited)
-            if self._max_tokens and self._max_tokens > 0:
-                payload["max_tokens"] = int(self._max_tokens)
+            if is_reasoning_model(self._cfg, model):
+                # Reasoning models (e.g. GPT-5 / o-series) reject both fields.
+                # Send the renamed token cap and omit temperature entirely.
+                if self._max_tokens and self._max_tokens > 0:
+                    payload["max_completion_tokens"] = int(self._max_tokens)
+            else:
+                if temperature is not None:
+                    payload["temperature"] = float(temperature)
+                # 0 / negative → omit max_tokens (provider default / unlimited)
+                if self._max_tokens and self._max_tokens > 0:
+                    payload["max_tokens"] = int(self._max_tokens)
             response_format = None
             if structured_output is not None and model not in self._structured_output_disabled:
                 response_format = self._response_format(structured_output)

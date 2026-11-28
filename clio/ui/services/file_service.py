@@ -342,6 +342,7 @@ def _inject_provider_defaults(raw: dict) -> None:
             pcfg.setdefault("retry_attempts", 2)
             pcfg.setdefault("timeout_sec", 120.0)
             pcfg.setdefault("max_tokens", 0)
+            pcfg.setdefault("file_wait_timeout_sec", 300.0)
             pcfg.setdefault("video_upload_max_mb", 200)
             pcfg.setdefault("poll_interval_sec", 5)
 
@@ -357,6 +358,7 @@ def _inject_whisper_defaults(raw: dict) -> None:
         whisper.setdefault("max_segments_per_clip", 5)
         whisper.setdefault("transcripts_subdir", "transcripts")
         whisper.setdefault("hf_endpoint", "")  # 空=官方地址；国内可设 https://hf-mirror.com
+        whisper.setdefault("poll_timeout_sec", 30 * 60)
 
 
 def _migrate_project_configs(projects_root: Path) -> tuple[int, list[str]]:

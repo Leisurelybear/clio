@@ -57,6 +57,7 @@ def _parse_providers(raw: dict, service: CredentialService | None = None) -> dic
             requests_per_minute=typed.get("requests_per_minute", 0),
             timeout_sec=typed.get("timeout_sec", 120.0),
             max_tokens=typed.get("max_tokens", 0),
+            file_wait_timeout_sec=typed.get("file_wait_timeout_sec", 300.0),
             video_upload_max_mb=typed.get("video_upload_max_mb", 200),
             model_prices=_parse_model_prices(cfg.get("model_prices", {})),
             prompt_price_per_1m_usd=typed.get("prompt_price_per_1m_usd", 0.0),

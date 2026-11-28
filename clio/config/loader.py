@@ -579,6 +579,7 @@ def load_project_config(
             max_segments_per_clip=whisper_typed.get("max_segments_per_clip", 5),
             transcripts_subdir=whisper_typed.get("transcripts_subdir", "transcripts"),
             engine=_resolve_engine(raw),
+            poll_timeout_sec=whisper_typed.get("poll_timeout_sec", 30 * 60),
         ),
         export=ExportConfig(**_filter_dc(_section(raw, "export"), ExportConfig)),
         preview=PreviewConfig(
