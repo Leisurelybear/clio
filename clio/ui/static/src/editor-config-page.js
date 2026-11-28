@@ -8,7 +8,7 @@ import { setBrowseButtonsVisible } from './desktop-pick.js';
 import { onLocaleChange, t } from './i18n.js';
 import { ensureGlobalUiDefaults } from './language-switcher.js';
 import { state } from './state.js';
-import { $, clearDirty, setStatus } from './utils.js';
+import { $, clearDirty, markDirty, setStatus } from './utils.js';
 import {
   attachProviderListHandlers,
 } from './editor-providers.js';
@@ -26,9 +26,13 @@ import {
   _renderConfigGlobal,
   _renderConfigProject,
   _setAdvancedVisible,
+  applyQualityPreset,
+  getConfigSchema,
   setSectionCollapsed,
   getSectionCollapsed,
 } from './editor-config-form.js';
+
+let _qualityPresetsRendered = false;
 
 // Labels and tooltips are rebuilt from the catalogs on every language switch.
 onLocaleChange(() => {
@@ -162,6 +166,19 @@ function _bindAdvancedToggle(pane) {
   }
 }
 
+function _bindQualityPresets(pane) {
+  pane.querySelectorAll('[data-quality-preset]').forEach(btn => {
+    btn.onclick = () => {
+      const preset = (getConfigSchema()?.presets || []).find(p => p.id === btn.dataset.qualityPreset);
+      if (!preset) return;
+      applyQualityPreset(state.configProject || {}, state.configGlobal || {}, preset);
+      markDirty();
+      renderConfig();
+      void setStatus(t('settings.quality_preset.applied', { name: t(preset.label_key) }), 'ok');
+    };
+  });
+}
+
 function _attachModelManagement(pane) {
   const wrapper = document.createElement('div');
   wrapper.className = 'config-card';
@@ -198,7 +215,14 @@ function _bindSectionCollapse(pane) {
 
 export function renderConfig() {
   const pane = $('tab-config');
-  void _loadConfigSchema();
+  void _loadConfigSchema().then(schema => {
+    // The preset card is schema-driven; the first render can happen before
+    // /api/config/schema resolves, so refresh once when it arrives.
+    if (schema && !_qualityPresetsRendered && state.currentEntity === 'config' && state.configTab === 'project') {
+      _qualityPresetsRendered = true;
+      renderConfig();
+    }
+  });
   if (state._needsConfigInit) {
     pane.innerHTML = `
       <h3>${t('settings.init.title')}</h3>
@@ -294,6 +318,7 @@ export function renderConfig() {
     attachTaskBindingHandlers(pane, state.configGlobal, { tasksField: 'default_tasks' }, renderConfig);
   } else if (active === 'project') {
     _attachConfigForm(pane, state.configProject || {}, descs);
+    _bindQualityPresets(pane);
     _attachContextTemplate(pane);
     attachTaskBindingHandlers(pane, state.configProject, {
       tasksField: 'tasks',

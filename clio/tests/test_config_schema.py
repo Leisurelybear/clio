@@ -3,7 +3,14 @@
 import pytest
 
 from clio.config.models import GlobalCompressConfig
-from clio.config.schema import ADVANCED, BASIC, HIDDEN, build_config_schema
+from clio.config.schema import (
+    ADVANCED,
+    ANALYSIS_QUALITY,
+    ANALYSIS_QUALITY_PRESETS,
+    BASIC,
+    HIDDEN,
+    build_config_schema,
+)
 
 
 def _all_fields(layer: str) -> dict[str, dict]:
@@ -59,16 +66,44 @@ class TestConfigSchema:
         assert f["ui"] == "select_or_number"
         assert 640 in f["choices"]
 
-    def test_analyze_window_is_advanced(self):
+    def test_analyze_window_is_a_basic_quality_field(self):
         fields = _all_fields("project")
-        assert fields["analyze.window_max_min"]["group"] == ADVANCED
+        assert fields["analyze.window_max_min"]["group"] == ANALYSIS_QUALITY
 
-    def test_analyze_media_resolution_is_advanced_select(self):
+    def test_analyze_media_resolution_is_a_basic_quality_select(self):
         fields = _all_fields("project")
         field = fields["analyze.media_resolution"]
-        assert field["group"] == ADVANCED
+        assert field["group"] == ANALYSIS_QUALITY
         assert field["ui"] == "select"
         assert field["choices"] == ["low", "medium", "high"]
+
+    def test_key_quality_fields_do_not_require_the_advanced_toggle(self):
+        project = _all_fields("project")
+        global_ = _all_fields("global")
+        for path in (
+            "compress.max_width",
+            "compress.min_video_kbps",
+            "compress.max_video_kbps",
+            "analyze.window_max_min",
+            "analyze.window_overlap_sec",
+            "analyze.media_resolution",
+            "plan.use_transcripts",
+        ):
+            assert project[path]["group"] in (BASIC, ANALYSIS_QUALITY), path
+        assert global_["compress.fps"]["group"] == ANALYSIS_QUALITY
+
+    def test_three_quality_presets_are_exposed_in_the_schema(self):
+        schema = build_config_schema()
+        presets = schema["presets"]
+        assert [p["id"] for p in presets] == ["fast", "balanced", "detailed"]
+        for preset in presets:
+            assert preset["label_key"].startswith("settings.quality_preset.")
+            assert set(preset["values"]) == {"project", "global"}
+            assert "compress.fps" in preset["values"]["global"]
+            for path in preset["values"]["project"]:
+                assert path in _all_fields("project")
+            assert "compress.fps" in _all_fields("global")
+        assert ANALYSIS_QUALITY_PRESETS is presets
 
     def test_preview_subtitles_hidden(self):
         fields = _all_fields("project")

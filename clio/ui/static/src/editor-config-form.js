@@ -40,6 +40,49 @@ export async function _loadConfigSchema() {
   return _configSchema;
 }
 
+export function getConfigSchema() {
+  return _configSchema;
+}
+
+/**
+ * Apply one schema preset to the in-memory config objects.
+ * Values are grouped by layer so the global FPS never leaks into project.yaml.
+ * Returns the list of dot paths that were written.
+ */
+export function applyQualityPreset(projectCfg, globalCfg, preset) {
+  const applied = [];
+  const targets = { project: projectCfg, global: globalCfg };
+  for (const layer of ['project', 'global']) {
+    const values = preset?.values?.[layer] || {};
+    const target = targets[layer];
+    if (!target) continue;
+    for (const [path, value] of Object.entries(values)) {
+      setDeep(target, path, value);
+      applied.push(path);
+    }
+  }
+  return applied;
+}
+
+function _renderQualityPresets() {
+  const presets = _configSchema?.presets;
+  if (!Array.isArray(presets) || presets.length === 0) return '';
+  const buttons = presets.map((preset) => {
+    const label = hasKey(preset.label_key) ? t(preset.label_key) : preset.id;
+    return `<button type="button" class="btn-secondary" data-quality-preset="${escapeHtml(preset.id)}" title="${escapeHtml(label)}">${escapeHtml(label)}</button>`;
+  }).join('');
+  return `<div class="config-card" data-section-key="project.analysis_quality">
+    <div class="config-card-header" tabindex="0" role="button">
+      <span class="config-card-arrow">▶</span>
+      <span class="config-card-title">${t('settings.group.analysis_quality')}</span>
+    </div>
+    <div class="config-card-body">
+      <p class="hint">${t('settings.group.analysis_quality_hint')}</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">${buttons}</div>
+    </div>
+  </div>`;
+}
+
 export const FIELD_LABELS = {
   // plan
   'plan.plans_subdir': '规划子目录',
@@ -324,7 +367,7 @@ export function _renderConfigGlobal(globalData, descs) {
 
 export function _renderConfigProject(projectData, globalData, descs) {
   const order = ['paths', 'compress', 'analyze', 'script', 'plan', 'whisper', 'export'];
-  let html = '';
+  let html = _renderQualityPresets();
   for (const key of order) {
     if (key in projectData) {
       html += _renderSectionCard(key, projectData[key], descs, false);

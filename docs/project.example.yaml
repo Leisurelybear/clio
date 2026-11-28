@@ -73,7 +73,8 @@ plan:
   min_segment_sec: 3.0             # shortest final segment; must fully cover its key moment
 
 export:
-  canvas_ratio: 16:9
+  # Quote ratios: unquoted 16:9 is parsed by YAML as the integer 969.
+  canvas_ratio: '16:9'
   output_subdir: export
 
 # plan 预览字幕显示外观 (project-scoped)

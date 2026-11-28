@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Protocol
 
-import requests as _req
+import httpx as _http
 
 from clio.config import AppConfig, load_config
 from clio.i18n import t
@@ -41,6 +41,11 @@ from clio.whisper_cache import (
 )
 
 _INSTALL_LOCK = threading.Lock()
+
+# httpx equivalents of the former (connect, read) timeout tuples used for
+# Hugging Face HEAD probes and streamed model downloads.
+_HEAD_TIMEOUT = _http.Timeout(15.0, read=60.0)
+_DOWNLOAD_TIMEOUT = _http.Timeout(30.0, read=180.0)
 
 
 @dataclasses.dataclass
@@ -414,19 +419,17 @@ _KNOWN_MODEL_SIZES: dict[str, int] = {
 
 
 def _get_remote_file_size(repo_id: str, filename: str, cfg: Any) -> int:
-    import requests as _req
     from huggingface_hub import hf_hub_url
 
     proxy_url = cfg.proxy.url if (cfg.proxy.enabled and cfg.proxy.url) else None
-    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
     try:
         url = hf_hub_url(repo_id, filename=filename)
-        r = _req.head(url, proxies=proxies, timeout=(15, 60), allow_redirects=True)
+        r = _http.head(url, proxy=proxy_url, timeout=_HEAD_TIMEOUT, follow_redirects=True)
         r.raise_for_status()
         size = int(r.headers.get("Content-Length", 0))
         if size:
             return size
-    except (OSError, TypeError, ValueError, _req.RequestException):
+    except (OSError, TypeError, ValueError, _http.HTTPError):
         pass
     return 0
 
@@ -645,7 +648,7 @@ def _stream_model_file(
     """Stream a response body to disk; return True when cancellation was requested."""
     cancelled = False
     with open(tmp_path, "wb") as f:
-        for chunk in response.iter_content(chunk_size=8192):
+        for chunk in response.iter_bytes(chunk_size=8192):
             if cancel.is_set():
                 cancelled = True
                 break
@@ -714,7 +717,7 @@ def _download_one_model_file(
     snapshots: Path,
     filename: str,
     state: _ModelDownloadState,
-    proxies: dict[str, str] | None,
+    proxy_url: str | None,
     cancel: threading.Event,
 ) -> bool:
     """Download one model file. Returns False when the download was cancelled."""
@@ -725,16 +728,22 @@ def _download_one_model_file(
         return True
     url = hf_hub_url(repo_id, filename=filename)
     tmp_path = target.with_name(target.name + f".{os.urandom(4).hex()}.tmp")
+    response: Any | None = None
     try:
-        response = _req.get(url, stream=True, proxies=proxies, timeout=(30, 180), allow_redirects=True)
+        response = _http.get(url, stream=True, proxy=proxy_url, timeout=_DOWNLOAD_TIMEOUT, follow_redirects=True)
         response.raise_for_status()
-    except _req.exceptions.RequestException as e:
+        if not state.total_size:
+            state.total_size += int(response.headers.get("Content-Length", 0))
+
+        cancelled = _stream_model_file(response, tmp_path, filename, model_name, progress_path, state, cancel)
+    except _http.HTTPError as e:
         raise RuntimeError(_download_error_detail(e, cfg)) from e
+    finally:
+        close = getattr(response, "close", None)
+        if callable(close):
+            close()
 
-    if not state.total_size:
-        state.total_size += int(response.headers.get("Content-Length", 0))
-
-    if _stream_model_file(response, tmp_path, filename, model_name, progress_path, state, cancel):
+    if cancelled:
         tmp_path.unlink(missing_ok=True)
         _write_install_progress(
             progress_path,
@@ -756,14 +765,14 @@ def _download_model_files(
     repo_id: str,
     snapshots: Path,
     total_size: int,
-    proxies: dict[str, str] | None,
+    proxy_url: str | None,
     cancel: threading.Event,
 ) -> bool:
     """Download every required model file. Returns False when cancelled."""
     state = _ModelDownloadState(total_size=total_size)
     for filename in REQUIRED_MODEL_FILES:
         if not _download_one_model_file(
-            cfg, progress_path, model_name, repo_id, snapshots, filename, state, proxies, cancel
+            cfg, progress_path, model_name, repo_id, snapshots, filename, state, proxy_url, cancel
         ):
             return False
     return True
@@ -828,12 +837,11 @@ def _run_install(
     )
 
     proxy_url = cfg.proxy.url if (cfg.proxy.enabled and cfg.proxy.url) else None
-    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
 
     snapshots = model_snapshot_dir(cache_dir, model_name)
     snapshots.mkdir(parents=True, exist_ok=True)
 
-    if not _download_model_files(cfg, progress_path, model_name, repo_id, snapshots, total_size, proxies, cancel):
+    if not _download_model_files(cfg, progress_path, model_name, repo_id, snapshots, total_size, proxy_url, cancel):
         return
 
     ensure_model_cache_refs(cache_dir, model_name)

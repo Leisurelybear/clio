@@ -403,6 +403,7 @@ Page after startup: left project/video sidebar, center video player (Range reque
 ### Desktop Window
 
 ```bash
+python -m pip install '.[desktop]'   # pywebview is optional; CLI/serve need no GUI stack
 python main.py desktop
 ```
 

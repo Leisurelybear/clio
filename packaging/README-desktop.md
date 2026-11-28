@@ -19,8 +19,8 @@ Microsoft's guidance for Win32 apps.
 
 - Python 3.11+ (macOS universal2 builds need a **universal2** CPython, e.g. the
   python.org installer — a single-arch Homebrew python cannot emit universal2)
-- Windows: `pip install pyinstaller pywebview pythonnet`
-- macOS: `pip install pyinstaller pywebview pyobjc-core pyobjc-framework-Cocoa
+- Windows: `python -m pip install -e '.[desktop]' pyinstaller pythonnet`
+- macOS: `python -m pip install -e '.[desktop]' pyinstaller pyobjc-core pyobjc-framework-Cocoa
   pyobjc-framework-WebKit pyobjc-framework-Quartz pyobjc-framework-Security`
 - ffmpeg / ffprobe discoverable by the target machine (see below)
 
@@ -54,7 +54,7 @@ Launch:
 bash packaging/build-desktop-macos.sh
 
 # or manual (universal2 requires a universal2 CPython)
-python3 -m pip install pyinstaller "pywebview" "pyobjc-core" \
+python3 -m pip install -e '.[desktop]' pyinstaller "pyobjc-core" \
   "pyobjc-framework-Cocoa" "pyobjc-framework-WebKit" \
   "pyobjc-framework-Quartz" "pyobjc-framework-Security"
 python3 -m PyInstaller packaging/clio.spec --target-architecture universal2 --noconfirm --clean

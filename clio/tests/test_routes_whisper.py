@@ -37,7 +37,7 @@ class TestWhisperDownloadHelpers:
         fake_hub = types.SimpleNamespace(hf_hub_url=lambda repo_id, filename: f"https://example.test/{filename}")
         with (
             patch.dict("sys.modules", {"huggingface_hub": fake_hub}),
-            patch.object(download._req, "head", side_effect=download._req.RequestException("network down")),
+            patch.object(download._http, "head", side_effect=download._http.HTTPError("network down")),
         ):
             assert _get_remote_file_size("repo", "model.bin", MagicMock(proxy=MagicMock(enabled=False, url=""))) == 0
 
@@ -47,7 +47,7 @@ class TestWhisperDownloadHelpers:
         fake_hub = types.SimpleNamespace(hf_hub_url=lambda repo_id, filename: f"https://example.test/{filename}")
         with (
             patch.dict("sys.modules", {"huggingface_hub": fake_hub}),
-            patch.object(download._req, "head", side_effect=RuntimeError("boom")),
+            patch.object(download._http, "head", side_effect=RuntimeError("boom")),
             pytest.raises(RuntimeError, match="boom"),
         ):
             _get_remote_file_size("repo", "model.bin", MagicMock(proxy=MagicMock(enabled=False, url="")))
@@ -411,13 +411,13 @@ class TestRunWhisperInstall:
             def raise_for_status(self) -> None:
                 return None
 
-            def iter_content(self, chunk_size: int):
+            def iter_bytes(self, chunk_size: int):
                 yield b"data"
 
         with (
             patch.dict("sys.modules", {"huggingface_hub": fake_hub}),
             patch("clio.ui.routes.whisper_download._get_model_download_size", return_value=16),
-            patch("clio.ui.routes.whisper_download._req.get", return_value=Response()) as mock_get,
+            patch("clio.ui.routes.whisper_download._http.get", return_value=Response()) as mock_get,
             patch("clio.ui.routes.whisper_download.subprocess.Popen", _FakePopen),
             patch("clio.ui.routes.whisper_download.check_cublas", return_value=True),
             patch("clio.ui.routes.whisper_download._get_model"),
@@ -459,7 +459,7 @@ class TestRunWhisperInstall:
             def raise_for_status(self) -> None:
                 return None
 
-            def iter_content(self, chunk_size: int):
+            def iter_bytes(self, chunk_size: int):
                 yield b"data"
                 cancel.set()
                 yield b"more"
@@ -467,7 +467,7 @@ class TestRunWhisperInstall:
         with (
             patch.dict("sys.modules", {"huggingface_hub": fake_hub}),
             patch("clio.ui.routes.whisper_download._get_model_download_size", return_value=8),
-            patch("clio.ui.routes.whisper_download._req.get", return_value=Response()),
+            patch("clio.ui.routes.whisper_download._http.get", return_value=Response()),
             patch("clio.ui.routes.whisper_download.subprocess.Popen", _FakePopen),
         ):
             _run_install(handler, qs, progress_file, cancel)
@@ -639,7 +639,7 @@ class TestLegacyWhisperCancellation:
             def raise_for_status(self) -> None:
                 return None
 
-            def iter_content(self, chunk_size: int):
+            def iter_bytes(self, chunk_size: int):
                 yield b"data"
                 self._cancel.set()
                 yield b"more"
@@ -650,7 +650,7 @@ class TestLegacyWhisperCancellation:
             def raise_for_status(self) -> None:
                 return None
 
-            def iter_content(self, chunk_size: int):
+            def iter_bytes(self, chunk_size: int):
                 yield b"data"
 
         call_count = [0]
@@ -664,7 +664,7 @@ class TestLegacyWhisperCancellation:
         with (
             patch.dict("sys.modules", {"huggingface_hub": fake_hub}),
             patch("clio.ui.routes.whisper_download._get_model_download_size", return_value=16),
-            patch("clio.ui.routes.whisper_download._req.get", side_effect=_mock_get),
+            patch("clio.ui.routes.whisper_download._http.get", side_effect=_mock_get),
             patch("clio.ui.routes.whisper_download.subprocess.Popen", _FakePopen),
             patch("clio.ui.routes.whisper_download.check_cublas", return_value=True),
             patch("clio.ui.routes.whisper_download._get_model"),

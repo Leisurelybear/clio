@@ -136,6 +136,8 @@ graph LR
 
 Auto-creates venv → installs deps → installs ffmpeg → creates `.env`.
 
+> 💡 CLI and `serve` need no GUI stack. Install the optional desktop extra only for `python main.py desktop`: `python -m pip install '.[desktop]'` (adds pywebview). `requirements-locked.txt` is the full build lock including desktop dependencies; CLI-only users can stick to `requirements.txt`.
+
 ### 🔑 Configure API Keys
 
 ```bash
