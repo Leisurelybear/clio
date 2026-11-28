@@ -1799,7 +1799,7 @@ class TestPlanDailyVlog:
 
         def fake_call(label, pid, model, prompt, fn, **kwargs):
             captured.append(prompt)
-            return '{"sequence": [{"index": "007", "use_timeline": "00:00-00:01"}]}'
+            return '{"sequence": [{"index": "007", "use_timeline": "00:00-00:05"}]}'
 
         monkeypatch.setattr("clio.analyze._call_ai", fake_call)
 

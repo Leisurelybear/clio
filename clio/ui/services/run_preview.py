@@ -9,6 +9,7 @@ from typing import Any
 
 from clio._constants import VIDEO_EXTENSIONS
 from clio.artifact_guard import artifact_requires_overwrite_confirmation, read_reusable_artifact
+from clio.compress import analysis_compress_warnings
 from clio.config.models import AppConfig
 from clio.i18n import t
 from clio.identity import SEGMENT_SUFFIX_RE, is_legacy_split_path, prefer_canonical_compressed
@@ -31,7 +32,7 @@ from clio.tasks.analyze import (
     analysis_artifact_overwrite_required,
     analysis_cache_status,
 )
-from clio.tasks.compress import _find_reusable, _scan_existing_compressed
+from clio.tasks.compress import _find_reusable, _scan_existing_compressed, _select_compress_videos
 from clio.tasks.consistency import entity_consistency_paths, load_entity_consistency
 from clio.tasks.label import _find_compressed_video, _label_index
 from clio.tasks.plan import (
@@ -608,6 +609,12 @@ def build_run_preview(
         )
         if analysis_risk is not None:
             result["analysis_rerun"] = analysis_risk
+    # Surface the same compression-quality warning the config APIs return, so
+    # the guided run can show it before any analysis work is queued.
+    advice = analysis_compress_warnings(config)
+    if advice:
+        result["plan_advice"] = advice
+        result["warnings"] = advice
     return result
 
 
@@ -626,9 +633,35 @@ ANALYSIS_RERUN_REASON_ORDER = (
 )
 
 
-def _pending_compressed_originals(config: AppConfig, source_videos: list[Path], *, force: bool) -> set[str]:
+def _available_compress_sources(
+    config: AppConfig,
+    source_videos: list[Path],
+    files: list[str] | None,
+) -> list[Path]:
+    """Sources the compress task would actually see for this run.
+
+    videos.json is an allowlist, not a live scan: a baseline recorded from an
+    unplugged drive stays in the file but must not create phantom pending work.
+    Reuse the runtime selector so preview and compression agree on offline
+    sources and on the ``files`` selection.
+    """
+    input_info, input_videos = _source_input_info(config)
+    single_file = input_videos[0] if input_info.get("mode") == "file" and input_videos else None
+    selected = _select_compress_videos(config, single_file, files)
+    available_stems = {source.stem.lower() for source in selected}
+    return [source for source in source_videos if source.stem.lower() in available_stems]
+
+
+def _pending_compressed_originals(
+    config: AppConfig,
+    source_videos: list[Path],
+    *,
+    force: bool,
+    files: list[str] | None = None,
+) -> set[str]:
     """Original stems whose compressed output this run will rewrite."""
-    stems = {source.stem.lower() for source in source_videos}
+    available = _available_compress_sources(config, source_videos, files)
+    stems = {source.stem.lower() for source in available}
     if force:
         return stems
     try:
@@ -637,9 +670,7 @@ def _pending_compressed_originals(config: AppConfig, source_videos: list[Path], 
     except (OSError, RuntimeError):
         # Unverifiable output is treated as pending, matching the compress preview.
         return stems
-    return {
-        source.stem.lower() for source in source_videos if _find_reusable(source, existing, config, ffprobe)[1] is None
-    }
+    return {source.stem.lower() for source in available if _find_reusable(source, existing, config, ffprobe)[1] is None}
 
 
 def _pending_transcript_stems(config: AppConfig, compressed_videos: list[Path]) -> set[str]:
@@ -695,7 +726,7 @@ def analysis_rerun_risk(
     selected_names = set(steps)
     at_risk_stems: set[str] = set()
     if "compress" in selected_names:
-        pending_originals = _pending_compressed_originals(config, filtered_sources, force=force)
+        pending_originals = _pending_compressed_originals(config, filtered_sources, force=force, files=files)
         at_risk_stems |= {
             compressed.stem for compressed, original in pairs if original.stem.lower() in pending_originals
         }
@@ -1182,7 +1213,7 @@ def _step_preview(
     task_prompts: dict[str, str] | None,
 ) -> dict[str, Any]:
     if step == "compress":
-        return _compress_step(config, source_videos, force=force)
+        return _compress_step(config, source_videos, force=force, files=files)
     if step == "analyze":
         return _analyze_step(
             config,
@@ -1235,19 +1266,41 @@ def _step_preview(
     return _unknown_step(step)
 
 
-def _compress_step(config: AppConfig, source_videos: list[Path], *, force: bool) -> dict[str, Any]:
-    total = len(source_videos)
-    if force:
-        return _step("compress", total=total, will_run=total, will_skip=0)
+def _compress_step(
+    config: AppConfig,
+    source_videos: list[Path],
+    *,
+    force: bool,
+    files: list[str] | None = None,
+) -> dict[str, Any]:
+    available = _available_compress_sources(config, source_videos, files)
+    missing = [source for source in source_videos if source.stem.lower() not in {s.stem.lower() for s in available}]
+    warnings = [t("api.preview_compress_offline_sources", {"count": len(missing)})] if missing else []
+    total = len(available)
 
-    try:
-        ffprobe = resolve_binary(config.paths.ffprobe, "ffprobe")
-        existing, _ = _scan_existing_compressed(config, ffprobe, quiet=True)
-        skipped = sum(_find_reusable(source, existing, config, ffprobe)[1] is not None for source in source_videos)
-    except (OSError, RuntimeError):
-        # Unverifiable output must remain pending; the start preflight explains missing binaries.
-        skipped = 0
-    return _step("compress", total=total, will_run=total - skipped, will_skip=skipped)
+    if force:
+        step = _step("compress", total=total, will_run=total, will_skip=0, warnings=warnings)
+    else:
+        try:
+            ffprobe = resolve_binary(config.paths.ffprobe, "ffprobe")
+            existing, _ = _scan_existing_compressed(config, ffprobe, quiet=True)
+            skipped = sum(_find_reusable(source, existing, config, ffprobe)[1] is not None for source in available)
+        except (OSError, RuntimeError):
+            # Unverifiable output must remain pending; the start preflight explains missing binaries.
+            skipped = 0
+        step = _step("compress", total=total, will_run=total - skipped, will_skip=skipped, warnings=warnings)
+
+    # The guided UI pauses on a row without usable sources instead of treating
+    # an offline baseline as uncancelled compression work.
+    step.update(
+        {
+            "source_path": [str(source) for source in available],
+            "missing_source_path": [str(source) for source in missing],
+            "by_build_preview": True,
+            **({"paused": True} if not available else {}),
+        }
+    )
+    return step
 
 
 def _analyze_step(

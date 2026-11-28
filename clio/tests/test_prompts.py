@@ -145,7 +145,7 @@ def test_plan_prompt_requires_precise_timeline_and_budget():
     assert "target_duration_sec" in PLAN_PROMPT
     assert "15-40 秒" in PLAN_PROMPT
     assert "80%" in PLAN_PROMPT
-    assert "不短于 8 秒" in PLAN_PROMPT
+    assert "{min_segment_sec}" in PLAN_PROMPT
     assert "预算" in PLAN_PROMPT
 
 
@@ -159,9 +159,11 @@ def test_plan_prompt_voiceover_hint_specific():
     assert "voiceover_hint" in PLAN_PROMPT
 
 
-def test_plan_prompt_enforces_short_hook_broll_and_narrative_beats():
-    assert "3-5 秒钩子" in PLAN_PROMPT
-    assert "1-3 秒 B-roll" in PLAN_PROMPT
+def test_plan_prompt_enforces_configurable_minimum_and_key_moment_coverage():
+    assert "3-5 秒钩子" not in PLAN_PROMPT
+    assert "1-3 秒 B-roll" not in PLAN_PROMPT
+    assert "{min_segment_sec}" in PLAN_PROMPT
+    assert "完整覆盖所选 key_moment" in PLAN_PROMPT
     assert "narrative_beat" in PLAN_PROMPT
     assert "transition" in PLAN_PROMPT
 
@@ -317,7 +319,8 @@ def test_plan_review_prompt_checks_transitions_and_preserves_valid_fields():
     assert "use_timeline" in PLAN_REVIEW_PROMPT
     assert "不要为了改写而重写" in PLAN_REVIEW_PROMPT
     assert "不得低于目标的 80%" in PLAN_REVIEW_PROMPT
-    assert "不短于 8 秒" in PLAN_REVIEW_PROMPT
+    assert "{min_segment_sec}" in PLAN_REVIEW_PROMPT
+    assert "完整覆盖所选 key_moment" in PLAN_REVIEW_PROMPT
     assert "5-6 秒小片段" in PLAN_REVIEW_PROMPT
 
 

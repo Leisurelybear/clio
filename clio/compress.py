@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import math
 import os
 import tempfile
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from clio.config import AppConfig
 from clio.i18n import t
@@ -66,6 +67,62 @@ def analysis_compress_advice(
     if resolution != "low" and fps < ANALYSIS_FPS_MIN:
         advice.append(AnalysisCompressAdvice("fps", fps, ANALYSIS_FPS_MIN, ANALYSIS_FPS_MAX))
     return tuple(advice)
+
+
+def _advice_number(value: Any, default: float = 0.0) -> float:
+    """Coerce hand-edited YAML numbers before comparing them to thresholds."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
+
+
+def format_analysis_compress_advice(
+    *,
+    media_resolution: str,
+    max_width: Any,
+    fps: Any,
+) -> list[str]:
+    """Turn compression advice into the same warnings used at save and preview.
+
+    The advice rules live in :func:`analysis_compress_advice` and are never
+    changed here; this only renders them for surfaces outside the analyze task.
+    """
+    coerced_fps = _advice_number(fps)
+    items = analysis_compress_advice(
+        media_resolution=str(media_resolution or "medium"),
+        max_width=int(_advice_number(max_width)),
+        fps=coerced_fps,
+    )
+    # Keep the caller's numeric shape in messages (config.fps is an int); only
+    # the comparison above needs the coerced float.
+    display_fps = fps if isinstance(fps, (int, float)) and not isinstance(fps, bool) else coerced_fps
+    warnings: list[str] = []
+    for advice in items:
+        if advice.field == "max_width":
+            warnings.append(
+                t(
+                    "task.analyze.high_resolution_low_compress_width",
+                    {
+                        "width": advice.current,
+                        "recommended_min": advice.recommended_min,
+                        "recommended_max": advice.recommended_max,
+                    },
+                )
+            )
+        else:
+            warnings.append(t("task.analyze.low_compress_fps", {"fps": display_fps}))
+    return warnings
+
+
+def analysis_compress_warnings(config: AppConfig) -> list[str]:
+    """Compression quality warnings for the currently effective config."""
+    return format_analysis_compress_advice(
+        media_resolution=str(getattr(config.analyze, "media_resolution", "medium") or "medium"),
+        max_width=getattr(config.compress, "max_width", 0),
+        fps=getattr(config.compress, "fps", 0),
+    )
 
 
 def _is_hdr_source(input_path: Path, ffprobe: str) -> bool:

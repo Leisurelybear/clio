@@ -44,7 +44,7 @@ from clio.artifact_guard import (
     backup_artifacts,
     is_user_edited,
 )
-from clio.compress import analysis_compress_advice
+from clio.compress import analysis_compress_warnings
 from clio.config import AppConfig
 from clio.i18n import t
 from clio.identity import (
@@ -1569,22 +1569,9 @@ def _check_analysis_overwrite_gate(
 
 
 def _warn_compress_advice(config: AppConfig, tracker: ProgressReporter | None) -> None:
-    for advice in analysis_compress_advice(
-        media_resolution=str(getattr(config.analyze, "media_resolution", "medium") or "medium"),
-        max_width=getattr(config.compress, "max_width", 0),
-        fps=getattr(config.compress, "fps", 0),
-    ):
-        if advice.field == "max_width":
-            warning = t(
-                "task.analyze.high_resolution_low_compress_width",
-                {
-                    "width": advice.current,
-                    "recommended_min": advice.recommended_min,
-                    "recommended_max": advice.recommended_max,
-                },
-            )
-        else:
-            warning = t("task.analyze.low_compress_fps", {"fps": advice.current})
+    # Save/preview surfaces use the same rendered warnings; only the analyze
+    # task additionally prints and logs them at batch start.
+    for warning in analysis_compress_warnings(config):
         print(warning)
         if tracker:
             tracker.log(warning)

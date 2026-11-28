@@ -657,6 +657,7 @@
   "settings.desc.plan.plans_subdir": "剪辑规划存放的子目录名",
   "settings.desc.plan.target_duration_sec": "每日 vlog 目标时长（秒）",
   "settings.desc.plan.use_transcripts": "规划时是否注入语音转录内容作为参考",
+  "settings.desc.plan.min_segment_sec": "最终时间轴单个片段的最短时长（秒）；片段必须完整覆盖所选关键瞬间",
   "settings.desc.preview.subtitles.background": "字幕背景 (rgba)",
   "settings.desc.preview.subtitles.enabled": "plan 预览是否显示字幕",
   "settings.desc.preview.subtitles.font_color": "字幕文字颜色",
