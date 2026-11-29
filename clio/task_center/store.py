@@ -316,6 +316,17 @@ class TaskStore:
             ).fetchall()
         return [self._row_to_task(row) for row in rows]
 
+    def heartbeat_owned_active_tasks(self, *, owner: str, heartbeat: str) -> int:
+        """Refresh liveness for active tasks owned by one manager instance."""
+        statuses = (TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.CANCELLING)
+        placeholders = ", ".join("?" for _ in statuses)
+        with self._connect() as connection:
+            cursor = connection.execute(
+                f"UPDATE tasks SET heartbeat = ? WHERE owner = ? AND status IN ({placeholders})",  # noqa: S608
+                (heartbeat, owner, *[status.value for status in statuses]),
+            )
+            return cursor.rowcount
+
     def snapshot(self, query: TaskQuery | None = None) -> tuple[builtins.list[TaskRecord], int, int]:
         """Return list, count and event cursor from one SQLite read snapshot."""
         query = query or TaskQuery()
