@@ -980,7 +980,7 @@ def test_preview_detects_legacy_audio_compression_rerun(tmp_path: Path) -> None:
     }
 
 
-def test_preview_transcribe_uses_compressed_inputs_and_transcript_json_outputs(tmp_path: Path) -> None:
+def test_preview_transcribe_uses_compressed_inputs_and_transcript_json_outputs(tmp_path: Path, monkeypatch) -> None:
     input_dir = tmp_path / "videos"
     output_dir = tmp_path / "output"
     compressed_dir = output_dir / "compressed"
@@ -999,6 +999,9 @@ def test_preview_transcribe_uses_compressed_inputs_and_transcript_json_outputs(t
         p for p in input_dir.rglob("*") if p.is_file() and p.suffix.lower() in {".mp4", ".mov", ".webm", ".mkv", ".avi"}
     ]
     save_selected_videos(input_dir, vids)
+    # ASR readiness depends on optional local runtime deps (faster-whisper /
+    # cuBLAS) that are absent on CI; pin the readiness verdict in the test.
+    monkeypatch.setattr("clio.ui.services.run_preview.check_asr_ready", _asr_ready)
     _write_cached_transcript(_config(input_dir, output_dir), compressed_dir / "001_A.mp4")
     preview = build_run_preview(
         _config(input_dir, output_dir),
@@ -1013,7 +1016,7 @@ def test_preview_transcribe_uses_compressed_inputs_and_transcript_json_outputs(t
     assert preview["steps"][0]["will_skip"] == 1
 
 
-def test_preview_transcribe_invalid_transcript_json_does_not_skip(tmp_path: Path) -> None:
+def test_preview_transcribe_invalid_transcript_json_does_not_skip(tmp_path: Path, monkeypatch) -> None:
     input_dir = tmp_path / "videos"
     output_dir = tmp_path / "output"
     compressed_dir = output_dir / "compressed"
@@ -1031,6 +1034,7 @@ def test_preview_transcribe_invalid_transcript_json_does_not_skip(tmp_path: Path
         p for p in input_dir.rglob("*") if p.is_file() and p.suffix.lower() in {".mp4", ".mov", ".webm", ".mkv", ".avi"}
     ]
     save_selected_videos(input_dir, vids)
+    monkeypatch.setattr("clio.ui.services.run_preview.check_asr_ready", _asr_ready)
     preview = build_run_preview(
         _config(input_dir, output_dir),
         steps=["transcribe"],
@@ -2466,6 +2470,7 @@ def test_preview_transcribe_rerun_cascades_to_reusable_analyze(tmp_path: Path, m
         raise FileNotFoundError("ffprobe unavailable")
 
     monkeypatch.setattr("clio.ui.services.run_preview.resolve_binary", missing_probe)
+    monkeypatch.setattr("clio.ui.services.run_preview.check_asr_ready", _asr_ready)
     preview = build_run_preview(config, ["transcribe", "analyze"], force=False, use_transcripts=True)
 
     assert _row(preview, "transcribe")["will_run"] == 1
@@ -2579,16 +2584,18 @@ def test_preview_copies_per_step_counts_without_mixing_day_and_media_units(tmp_p
     config, _analysis, _compressed = _prepare_reusable_downstream(tmp_path)
     from clio.tasks._video_loader import save_selected_videos
 
-    sources: list[Path] = [config.project_dir / "A.mp4"]
+    project_dir = config.project_dir
+    assert project_dir is not None
+    sources: list[Path] = [project_dir / "A.mp4"]
     for index in range(2, 182):
-        source = config.project_dir / f"clip_{index:03d}.mp4"
+        source = project_dir / f"clip_{index:03d}.mp4"
         compressed = config.compressed_dir / f"{index:03d}_clip_{index}.mp4"
         source.write_bytes(b"source")
         compressed.write_bytes(b"compressed")
         analysis = _write_current_analysis(config, source, compressed)
         _write_current_voiceover(config, analysis)
         sources.append(source)
-    save_selected_videos(config.project_dir, sources)
+    save_selected_videos(project_dir, sources)
 
     preview = build_run_preview(
         config,
