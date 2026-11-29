@@ -12,7 +12,7 @@ import httpx
 import pytest
 import yaml
 
-from clio.config import ProviderConfig, ProxyConfig
+from clio.config import AppConfig, GlobalConfig, ProviderConfig, ProxyConfig
 from clio.ui.services.file_service import content_version, version_headers
 
 # --- O-13 ------------------------------------------------------------------
@@ -21,7 +21,7 @@ from clio.ui.services.file_service import content_version, version_headers
 def test_plan_context_bundles_task_and_ai_inputs():
     from clio.plan_context import PlanContext
 
-    config = SimpleNamespace()
+    config = AppConfig(global_cfg=GlobalConfig())
     ctx = PlanContext.for_task(config, day_label="day2", overwrite=True, task_prompts={"vlog_plan": "x"})
     assert ctx.config is config
     assert ctx.day_label == "day2"
@@ -139,14 +139,14 @@ def test_gemini_wait_uses_configured_timeout():
 
     from clio.ai.gemini import GeminiProvider
 
-    with patch("clio.ai.gemini.genai.Client"):
+    with patch("clio.ai.gemini.genai.Client") as client_cls:
         provider = GeminiProvider(
             ProviderConfig(name="gemini", type="gemini", api_key="k", file_wait_timeout_sec=0.02),
             ProxyConfig(enabled=False, url=""),
         )
     provider._poll_interval = 0.005
     uploaded = SimpleNamespace(state=types.FileState.PROCESSING, name="files/abc")
-    provider._client.files.get.return_value = uploaded
+    client_cls.return_value.files.get.return_value = uploaded
 
     with pytest.raises(TimeoutError):
         provider._wait_for_file(uploaded)

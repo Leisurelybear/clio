@@ -105,7 +105,9 @@ def _allowed_request_hosts(host: str, port: int) -> tuple[str, ...]:
     if not loopback_bound:
         try:
             for info in socket.getaddrinfo(socket.gethostname(), None, family=socket.AF_INET):
-                base.add(info[4][0])
+                address = info[4][0]
+                if isinstance(address, str):
+                    base.add(address)
         except OSError:
             pass
     return tuple(sorted(base))

@@ -296,6 +296,7 @@ class TestRunCompressAll:
 
         assert [rec.index for rec in second] == [2]
         assert not (cfg.compressed_dir / "001_trip.mp4").exists()
+        assert second[0].compressed_path is not None
         new_meta = VideoMeta.read(second[0].compressed_path)
         assert new_meta is not None
         assert new_meta.archived_indices == [1]

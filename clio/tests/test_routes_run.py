@@ -8,6 +8,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -18,6 +19,7 @@ from clio.ui.routes.run import (
     _resolve_run_project_dir,
     _run_pipeline_task,
     _run_rerun_task,
+    _RunStartOptions,
     handle_post_rerun,
     handle_post_run_preview,
     handle_post_run_start,
@@ -823,7 +825,7 @@ class TestHandlePostRunPreview:
         preview = dict(captured)
         captured.clear()
         handle_post_run_start(handler, {}, payload)
-        options = captured["options"]
+        options = cast(_RunStartOptions, captured["options"])
 
         assert preview == {
             "steps": ["analyze"],
