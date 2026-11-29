@@ -17,6 +17,9 @@ from clio.config import AppConfig, ProviderConfig, ProxyConfig, load_config
 from clio.tasks._helpers import clear_capture_time_cache
 from clio.utils import clear_binary_cache
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_REPO_TASK_DB = _REPO_ROOT / "task-center.sqlite3"
+
 
 class FakeTime:
     """Scripted stand-in for a module-local ``time`` reference.
@@ -75,6 +78,29 @@ def _mock_ctranslate2() -> None:
 def _clear_ai_cache() -> None:
     """Clear the AI provider cache between tests to avoid cross-test pollution."""
     _clear_provider_cache()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_repo_root_task_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep handler-created task stores out of the checkout.
+
+    ``make_handler()`` falls back to ``output_dir/task-center.sqlite3`` when no
+    config path is supplied. A test passing ``None`` can therefore open a DB in
+    the repository root and leave untracked WAL/SHM sidecars behind, breaking
+    CI's clean-tree check. Redirect only that exact path into the per-test temp
+    directory; every other store path stays untouched.
+    """
+    from clio.task_center.store import TaskStore
+
+    original_init = TaskStore.__init__
+
+    def init_in_tmp(self, path: Path, *args, **kwargs) -> None:
+        candidate = Path(path)
+        if candidate.resolve() == _REPO_TASK_DB.resolve():
+            candidate = tmp_path / candidate.name
+        original_init(self, candidate, *args, **kwargs)
+
+    monkeypatch.setattr(TaskStore, "__init__", init_in_tmp)
 
 
 @pytest.fixture(autouse=True)
