@@ -902,6 +902,7 @@ class TestHandlePostRerun:
 
     def test_transcribe_valid_task(self, tmp_path: Path, _handler, monkeypatch):
         """transcribe 应作为有效 task 被接受"""
+        _allow_media_preflight(monkeypatch)
         handler = _handler
         handler._get_task_manager = lambda: _rerun_manager(tmp_path, monkeypatch)
         proj_dir = tmp_path / "input"
@@ -916,6 +917,7 @@ class TestHandlePostRerun:
 
     def test_nested_original_relative_path_is_accepted(self, tmp_path: Path, _handler, monkeypatch):
         """Original videos under a project subdirectory must be rerunnable."""
+        _allow_media_preflight(monkeypatch)
         handler = _handler
         handler._get_task_manager = lambda: _rerun_manager(tmp_path, monkeypatch)
         proj_dir = tmp_path / "input"
@@ -947,6 +949,7 @@ class TestHandlePostRerun:
         assert handler._send_json.call_args[0][1] == 400
 
     def test_starts_rerun(self, tmp_path: Path, _handler, monkeypatch):
+        _allow_media_preflight(monkeypatch)
         handler = _handler
         handler._get_task_manager = lambda: _rerun_manager(tmp_path, monkeypatch)
         proj_dir = tmp_path / "input"
@@ -964,6 +967,7 @@ class TestHandlePostRerun:
         thread closure is the correct external path (from .vmeta.source_path)."""
         import json as _json
 
+        _allow_media_preflight(monkeypatch)
         handler = _handler
         handler._get_task_manager = lambda: _rerun_manager(tmp_path, monkeypatch)
         proj_dir = tmp_path / "input"
@@ -1040,6 +1044,7 @@ class TestHandlePostRerun:
         assert "selected original" in payload["error"]
 
     def test_abspath_of_selected_original_is_accepted(self, tmp_path: Path, _handler, monkeypatch):
+        _allow_media_preflight(monkeypatch)
         handler = _handler
         handler._get_task_manager = lambda: _rerun_manager(tmp_path, monkeypatch)
         proj_dir = tmp_path / "input"
@@ -1083,6 +1088,7 @@ class TestHandlePostRerun:
 
     def test_all_rerun_does_not_require_existing_analysis(self, tmp_path: Path, _handler, monkeypatch):
         """新视频可以先分析，再由 all rerun 使用本次生成的分析结果。"""
+        _allow_media_preflight(monkeypatch)
         handler = _handler
         handler._get_task_manager = lambda: _rerun_manager(tmp_path, monkeypatch)
         proj_dir = tmp_path / "input"

@@ -27,8 +27,30 @@ def _fake_module(name: str) -> Any:
     return types.ModuleType(name)
 
 
+def test_ask_yes_no_prefers_webview_confirmation_dialog(monkeypatch):
+    """O-15: pywebview's native dialog wins so Tk never runs on its worker thread."""
+    fake_webview = _fake_module("webview")
+    fake_webview.create_confirmation_dialog = MagicMock(return_value=True)
+    monkeypatch.setitem(sys.modules, "webview", fake_webview)
+
+    fake_tk = _fake_module("tkinter")
+    fake_tk.Tk = MagicMock(side_effect=AssertionError("tkinter must not be used"))
+    monkeypatch.setitem(sys.modules, "tkinter", fake_tk)
+
+    assert app_mod._ask_yes_no("Clio", "Continue?") is True
+    fake_webview.create_confirmation_dialog.assert_called_once_with("Clio", "Continue?")
+    fake_tk.Tk.assert_not_called()
+
+
 def test_ask_yes_no_uses_tk_messagebox(monkeypatch):
-    monkeypatch.delitem(sys.modules, "webview", raising=False)
+    """Tk remains the fallback when webview has no confirmation dialog (O-15).
+
+    Both branches are injected explicitly: deleting ``webview`` from sys.modules
+    is not enough on hosts where pywebview is installed, and the Tk fallback is
+    intentionally skipped on macOS.
+    """
+    monkeypatch.setitem(sys.modules, "webview", _fake_module("webview"))
+    monkeypatch.setattr(app_mod, "sys", types.SimpleNamespace(platform="win32"))
     root = MagicMock()
     fake_tk = _fake_module("tkinter")
     fake_tk.Tk = MagicMock(return_value=root)
@@ -40,11 +62,13 @@ def test_ask_yes_no_uses_tk_messagebox(monkeypatch):
 
     fake_tk.messagebox.askyesno.assert_called_once_with("Clio", "Continue?", parent=root)
     root.withdraw.assert_called_once()
+    root.attributes.assert_called_once_with("-topmost", True)
     root.destroy.assert_called_once()
 
 
 def test_ask_yes_no_falls_back_to_no_exit_when_dialog_fails(monkeypatch):
-    monkeypatch.delitem(sys.modules, "webview", raising=False)
+    monkeypatch.setitem(sys.modules, "webview", _fake_module("webview"))
+    monkeypatch.setattr(app_mod, "sys", types.SimpleNamespace(platform="win32"))
     fake_tk = _fake_module("tkinter")
     fake_tk.Tk = MagicMock(side_effect=RuntimeError("headless"))
     fake_tk.messagebox = MagicMock()
@@ -52,6 +76,19 @@ def test_ask_yes_no_falls_back_to_no_exit_when_dialog_fails(monkeypatch):
 
     # A dialog that cannot be shown must never default to quitting (O-15).
     assert app_mod._ask_yes_no("Clio", "Continue?") is False
+    fake_tk.messagebox.askyesno.assert_not_called()
+
+
+def test_ask_yes_no_never_uses_tk_on_macos(monkeypatch):
+    """O-15: Tk must not run from a webview worker thread on macOS."""
+    monkeypatch.setitem(sys.modules, "webview", _fake_module("webview"))
+    monkeypatch.setattr(app_mod, "sys", types.SimpleNamespace(platform="darwin"))
+    fake_tk = _fake_module("tkinter")
+    fake_tk.Tk = MagicMock(side_effect=AssertionError("Tk must not run on macOS"))
+    monkeypatch.setitem(sys.modules, "tkinter", fake_tk)
+
+    assert app_mod._ask_yes_no("Clio", "Continue?") is False
+    fake_tk.Tk.assert_not_called()
 
 
 def test_handle_closing_idle_allows_close(monkeypatch):
