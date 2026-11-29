@@ -446,9 +446,12 @@ def test_raw_env_mask_roundtrip_preserves_quoted_managed_values(handler):
 
 def test_reveal_http_auth_origin_and_no_store(handler, backend):
     import threading
+    import time
+    import urllib.error
+    import urllib.request
     from http.server import ThreadingHTTPServer
     from urllib.error import HTTPError
-    from urllib.request import Request, urlopen
+    from urllib.request import Request
 
     from clio.config import AppConfig
     from clio.ui.server import make_handler
@@ -460,6 +463,9 @@ def test_reveal_http_auth_origin_and_no_store(handler, backend):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     endpoint = f"http://127.0.0.1:{server.server_port}/api/credentials/gemini_api_key/reveal"
+    # Proxy-free opener: macOS urllib otherwise consults _scproxy system
+    # settings, which can route loopback traffic to a proxy that refuses it.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
 
         def request(token=True, origin=None):
@@ -468,7 +474,19 @@ def test_reveal_http_auth_origin_and_no_store(handler, backend):
                 headers["Authorization"] = "Bearer test-token"
             if origin:
                 headers["Origin"] = origin
-            return urlopen(Request(endpoint, data=b'{"confirmed":true}', headers=headers, method="POST"), timeout=5)
+            deadline = time.monotonic() + 3.0
+            while True:
+                try:
+                    return opener.open(
+                        Request(endpoint, data=b'{"confirmed":true}', headers=headers, method="POST"),
+                        timeout=5,
+                    )
+                except HTTPError:
+                    raise  # 401/403/500 are expected statuses, not readiness failures.
+                except urllib.error.URLError as error:
+                    if not isinstance(error.reason, ConnectionRefusedError) or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.1)
 
         with pytest.raises(HTTPError) as error:
             request(token=False)
