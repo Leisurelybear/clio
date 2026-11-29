@@ -67,6 +67,7 @@ def _write_analysis_identity(
     segment_offset_sec: float = 0.0,
     title: str | None = None,
 ) -> None:
+    assert cfg.project_dir is not None
     identity = {
         "original_stem": original_stem,
         "original_path": str(cfg.project_dir / f"{original_stem}.mp4"),

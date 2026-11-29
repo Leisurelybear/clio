@@ -40,7 +40,7 @@ def _infer_provider_capabilities(provider_type: str) -> list[str]:
     return ["text"]
 
 
-def _parse_providers(raw: dict, service: CredentialService | None = None) -> dict[str, ProviderConfig]:
+def _parse_providers(raw: dict | None, service: CredentialService | None = None) -> dict[str, ProviderConfig]:
     providers: dict[str, ProviderConfig] = {}
     for name, cfg in (raw or {}).items():
         typed = _filter_dc(cfg, ProviderConfig)
@@ -68,7 +68,7 @@ def _parse_providers(raw: dict, service: CredentialService | None = None) -> dic
     return providers
 
 
-def _parse_tasks(raw: dict) -> dict[str, TaskConfig]:
+def _parse_tasks(raw: dict | None) -> dict[str, TaskConfig]:
     tasks: dict[str, TaskConfig] = {}
     for name, cfg in (raw or {}).items():
         typed = _filter_dc(cfg, TaskConfig)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import threading
@@ -30,6 +31,12 @@ from clio.ui.routes.whisper_routes import (
     handle_get_whisper_models,
     handle_put_whisper_model,
 )
+
+
+@contextlib.contextmanager
+def _fake_stream(response: object):
+    """Stand in for httpx.stream()'s context manager in download tests."""
+    yield response
 
 
 class TestWhisperDownloadHelpers:
@@ -154,7 +161,10 @@ class _TimedStdout(io.TextIOBase):
         self._index = 0
         self.emitted: list[tuple[str, float]] = []
 
-    def readline(self) -> str:
+    # typeshed gives TextIOBase.readline a str return but IOBase.readline bytes;
+    # the text subclass cannot satisfy both declarations at once.
+    def readline(self, size: int = -1) -> str:  # type: ignore[override]
+        del size  # the fake always returns a whole line
         if self._index < len(self._lines):
             time.sleep(self._interval)
             line = self._lines[self._index]
@@ -521,7 +531,10 @@ class TestRunWhisperInstall:
         with (
             patch.dict("sys.modules", {"huggingface_hub": fake_hub}),
             patch("clio.ui.routes.whisper_download._get_model_download_size", return_value=16),
-            patch("clio.ui.routes.whisper_download._http.get", return_value=Response()) as mock_get,
+            patch(
+                "clio.ui.routes.whisper_download._http.stream",
+                side_effect=lambda *args, **kwargs: _fake_stream(Response()),
+            ) as mock_get,
             patch("clio.ui.routes.whisper_download.subprocess.Popen", _FakePopen),
             patch("clio.ui.routes.whisper_download.check_cublas", return_value=True),
             patch("clio.ui.routes.whisper_download._get_model"),
@@ -571,7 +584,10 @@ class TestRunWhisperInstall:
         with (
             patch.dict("sys.modules", {"huggingface_hub": fake_hub}),
             patch("clio.ui.routes.whisper_download._get_model_download_size", return_value=8),
-            patch("clio.ui.routes.whisper_download._http.get", return_value=Response()),
+            patch(
+                "clio.ui.routes.whisper_download._http.stream",
+                side_effect=lambda *args, **kwargs: _fake_stream(Response()),
+            ),
             patch("clio.ui.routes.whisper_download.subprocess.Popen", _FakePopen),
         ):
             _run_install(handler, qs, progress_file, cancel)
@@ -759,16 +775,17 @@ class TestLegacyWhisperCancellation:
 
         call_count = [0]
 
-        def _mock_get(url, **kwargs):
+        def _mock_stream(method, url, **kwargs):
+            del method, url, kwargs
             call_count[0] += 1
             if call_count[0] <= 4:
-                return _CancellableResponse(cancel_a)
-            return _OKResponse()
+                return _fake_stream(_CancellableResponse(cancel_a))
+            return _fake_stream(_OKResponse())
 
         with (
             patch.dict("sys.modules", {"huggingface_hub": fake_hub}),
             patch("clio.ui.routes.whisper_download._get_model_download_size", return_value=16),
-            patch("clio.ui.routes.whisper_download._http.get", side_effect=_mock_get),
+            patch("clio.ui.routes.whisper_download._http.stream", side_effect=_mock_stream),
             patch("clio.ui.routes.whisper_download.subprocess.Popen", _FakePopen),
             patch("clio.ui.routes.whisper_download.check_cublas", return_value=True),
             patch("clio.ui.routes.whisper_download._get_model"),

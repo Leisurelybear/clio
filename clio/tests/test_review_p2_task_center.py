@@ -295,6 +295,7 @@ def test_concurrent_event_waiters_receive_each_event_once(tmp_path: Path) -> Non
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline and len(seen[index]) < 20:
             for event in store.wait_for_events(after_seq=after_seq, timeout=0.2):
+                assert event.seq is not None
                 seen[index].append(event.seq)
                 after_seq = max(after_seq, event.seq)
 

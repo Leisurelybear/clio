@@ -86,7 +86,7 @@ def test_notification_stream_client_timeout_logs_debug_and_returns(tmp_path, mon
     with caplog.at_level(logging.DEBUG, logger="clio.ui.routes.notifications"):
         handle_get_notifications_stream(_as_handler(handler), {})
 
-    assert handler.close_connection is True
+    assert cast(HandlerProtocol, handler).close_connection is True
     assert "notification stream aborted by client" in caplog.text
     assert "Traceback" not in caplog.text
 

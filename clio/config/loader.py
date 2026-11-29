@@ -536,7 +536,7 @@ def load_global_config(config_path: str | Path = "config.yaml") -> GlobalConfig:
             crf=compress_typed.get("crf", 32),
         ),
         whisper=GlobalWhisperConfig(
-            cache_dir=whisper_raw.get("cache_dir"),
+            cache_dir=whisper_raw.get("cache_dir") or "",
             hf_endpoint=whisper_raw.get("hf_endpoint", ""),
         ),
     )

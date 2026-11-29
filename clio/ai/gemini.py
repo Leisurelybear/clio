@@ -132,7 +132,7 @@ class GeminiProvider:
         http_options = types.HttpOptions(**http_options_kwargs)
         self._client = genai.Client(api_key=cfg.api_key, http_options=http_options)
         self._rl = make_rate_limiter(cfg.requests_per_minute)
-        self._poll_interval = cfg.poll_interval_sec
+        self._poll_interval: float = float(cfg.poll_interval_sec)
         self._file_wait_timeout_sec = float(getattr(cfg, "file_wait_timeout_sec", 0) or 300.0)
         self._retry_attempts = max(1, cfg.retry_attempts + 1)
         self._max_tokens = int(cfg.max_tokens)

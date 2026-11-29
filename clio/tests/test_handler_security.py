@@ -42,7 +42,8 @@ def test_wrong_cookie_token_is_rejected():
 
 
 def test_malformed_cookie_header_is_ignored():
-    assert has_valid_api_token({"Cookie": "not-a-cookie"}, "/api/env", "secret") is False
+    headers: dict[str, str] = {"Cookie": "not-a-cookie"}
+    assert has_valid_api_token(headers, "/api/env", "secret") is False
 
 
 @pytest.mark.parametrize(
@@ -82,14 +83,14 @@ def test_validate_request_origin_for_lan(headers, expected):
 
 def test_non_loopback_host_must_be_in_allowlist():
     allowed = ("127.0.0.1", "localhost", "::1", "lan.local")
-    assert validate_request_origin({"Host": "lan.local:8765", "Origin": "http://lan.local:8765"}, allowed) is None
-    assert (
-        validate_request_origin({"Host": "evil.example:8765", "Origin": "http://evil.example:8765"}, allowed)
-        == "api.invalid_host"
-    )
+    lan_headers: dict[str, str] = {"Host": "lan.local:8765", "Origin": "http://lan.local:8765"}
+    evil_headers: dict[str, str] = {"Host": "evil.example:8765", "Origin": "http://evil.example:8765"}
+    assert validate_request_origin(lan_headers, allowed) is None
+    assert validate_request_origin(evil_headers, allowed) == "api.invalid_host"
 
 
 def test_sse_request_authenticates_with_cookie_and_no_query_token():
     path = "/api/tasks/stream?after=12"
     assert "token=" not in path
-    assert api_token_source({"Cookie": f"{API_TOKEN_COOKIE}=secret"}, path, "secret") == "cookie"
+    headers: dict[str, str] = {"Cookie": f"{API_TOKEN_COOKIE}=secret"}
+    assert api_token_source(headers, path, "secret") == "cookie"

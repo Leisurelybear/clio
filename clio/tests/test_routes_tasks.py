@@ -203,7 +203,7 @@ def test_stream_client_timeout_logs_debug_and_returns(tmp_path, caplog):
     with caplog.at_level(logging.DEBUG, logger="clio.ui.routes.tasks"):
         handle_get_tasks_stream(_as_handler(handler), {"after": ["0"]})
 
-    assert handler.close_connection is True
+    assert cast(HandlerProtocol, handler).close_connection is True
     assert "task event stream aborted by client" in caplog.text
     assert "Traceback" not in caplog.text
 

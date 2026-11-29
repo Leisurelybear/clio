@@ -155,13 +155,14 @@ def _pip_install_streaming(
         )
     except OSError as e:
         return False, str(e)
-    assert proc.stdout is not None
+    stdout = proc.stdout
+    assert stdout is not None
     lines: queue.Queue[str | None] = queue.Queue()
     finished = threading.Event()
 
     def _drain_stdout() -> None:
         try:
-            for line in proc.stdout:
+            for line in stdout:
                 lines.put(line)
         except (OSError, ValueError):
             pass  # stream closed during shutdown
@@ -780,20 +781,18 @@ def _download_one_model_file(
         return True
     url = hf_hub_url(repo_id, filename=filename)
     tmp_path = target.with_name(target.name + f".{os.urandom(4).hex()}.tmp")
-    response: Any | None = None
+    cancelled = False
     try:
-        response = _http.get(url, stream=True, proxy=proxy_url, timeout=_DOWNLOAD_TIMEOUT, follow_redirects=True)
-        response.raise_for_status()
-        if not state.total_size:
-            state.total_size += int(response.headers.get("Content-Length", 0))
+        # httpx.get() has no ``stream`` argument; httpx.stream() is the API that
+        # keeps large model files out of memory while they are written to disk.
+        with _http.stream("GET", url, proxy=proxy_url, timeout=_DOWNLOAD_TIMEOUT, follow_redirects=True) as response:
+            response.raise_for_status()
+            if not state.total_size:
+                state.total_size += int(response.headers.get("Content-Length", 0))
 
-        cancelled = _stream_model_file(response, tmp_path, filename, model_name, progress_path, state, cancel)
+            cancelled = _stream_model_file(response, tmp_path, filename, model_name, progress_path, state, cancel)
     except _http.HTTPError as e:
         raise RuntimeError(_download_error_detail(e, cfg)) from e
-    finally:
-        close = getattr(response, "close", None)
-        if callable(close):
-            close()
 
     if cancelled:
         tmp_path.unlink(missing_ok=True)

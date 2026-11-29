@@ -571,6 +571,7 @@ def test_install_download_verifies_and_promotes(tmp_path, monkeypatch):
     payload = archive_bytes.getvalue()
     digest = hashlib.sha256(payload).hexdigest()
     asset = installer.select_asset("win32", "amd64")
+    assert asset is not None
     monkeypatch.setitem(installer._ASSETS, ("win32", "amd64"), replace(asset, sha256=digest))
     urls: list[str] = []
 
@@ -601,6 +602,7 @@ def test_install_checksum_mismatch_leaves_no_binaries(tmp_path, monkeypatch):
     root = tmp_path / "managed"
     payload = b"not-a-zip"
     asset = installer.select_asset("win32", "amd64")
+    assert asset is not None
     monkeypatch.setitem(installer._ASSETS, ("win32", "amd64"), replace(asset, sha256="1" * 64))
 
     def download(url, dest, **kwargs):
@@ -629,6 +631,7 @@ def test_install_tolerates_unavailable_checksums_file(tmp_path, monkeypatch):
         archive.writestr("build/bin/ffprobe.exe", b"ffprobe")
     payload = archive_bytes.getvalue()
     asset = installer.select_asset("win32", "amd64")
+    assert asset is not None
     monkeypatch.setitem(
         installer._ASSETS, ("win32", "amd64"), replace(asset, sha256=hashlib.sha256(payload).hexdigest())
     )
@@ -655,6 +658,7 @@ def test_install_rejects_tampered_archive_against_pinned_digest(tmp_path, monkey
     payload = b"tampered-payload"
     tampered_sha = hashlib.sha256(payload).hexdigest()
     asset = installer.select_asset("win32", "amd64")
+    assert asset is not None
     monkeypatch.setitem(installer._ASSETS, ("win32", "amd64"), replace(asset, sha256="0" * 64))
     urls: list[str] = []
 
@@ -684,6 +688,7 @@ def test_install_corrupt_archive_returns_failure(tmp_path, monkeypatch):
     root = tmp_path / "managed"
     payload = b"not-an-archive"
     asset = installer.select_asset("win32", "amd64")
+    assert asset is not None
     digest = hashlib.sha256(payload).hexdigest()
     monkeypatch.setitem(installer._ASSETS, ("win32", "amd64"), replace(asset, sha256=digest))
 

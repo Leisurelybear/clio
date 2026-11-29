@@ -6,6 +6,7 @@ import json
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -175,7 +176,7 @@ def test_r13_cached_run_does_not_reprobe_capture_dates(tmp_path: Path, monkeypat
 def test_r14_file_scoped_plan_run_is_not_retryable(tmp_path: Path) -> None:
     from clio.ui.routes.run import _RunStartOptions
 
-    common = {
+    common: dict[str, Any] = {
         "proj_dir": tmp_path,
         "config_path": None,
         "cfg": None,
