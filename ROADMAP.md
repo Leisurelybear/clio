@@ -10,6 +10,12 @@ Feature tracking. Each feature is broken down into minimal executable sub-tasks 
 
 ## Active backlog (2026-11-13)
 
+### Full review follow-up (2026-11-30)
+
+- `[x]` Close the B-03 liveness gap: periodically refresh heartbeats for owned active tasks so a
+  second manager does not interrupt a quiet task after the 120-second stale threshold. See the
+  [2026-11-28 full review tracker](docs/analysis/2026-11-28-full-review-status.md).
+
 ### Full review (2026-11-21)
 
 - `[x]` Review the working tree end-to-end and publish the

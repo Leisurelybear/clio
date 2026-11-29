@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import threading
 import time
 import uuid
@@ -35,6 +36,8 @@ from clio.task_center.reporter import TaskCancelled, TaskReporter
 from clio.task_center.state_machine import InvalidTaskTransition, transition_task
 from clio.task_center.store import TaskStore, TaskStoreError, TaskUpdateConflictError
 
+logger = logging.getLogger(__name__)
+
 
 class TaskNotCancellableError(ValueError):
     pass
@@ -54,6 +57,7 @@ class TaskAlreadyRunningError(TaskConcurrencyPolicyError):
 
 # A task owned by another manager is left alone while its heartbeat is fresh.
 _HEARTBEAT_STALE_SEC = 120.0
+_HEARTBEAT_INTERVAL_SEC = 30.0
 
 
 @dataclass(slots=True)
@@ -106,6 +110,8 @@ class TaskManager:
         # task, and the heartbeat stamp says when it was still alive.
         self._owner = uuid.uuid4().hex
         self._heartbeat = utc_now_iso()
+        self._heartbeat_stop = threading.Event()
+        self._heartbeat_thread: threading.Thread | None = None
         self._cleanup_interval_sec = max(0.0, cleanup_interval_sec)
         self._retention_days = retention_days
         self._max_terminal_tasks = max_terminal_tasks
@@ -237,6 +243,7 @@ class TaskManager:
                 private_input_data=dict(private_input_data or {}),
                 lock=self._task_lock(task.id),
             )
+            self._ensure_heartbeat_thread_locked()
             thread.start()
             self._condition.notify_all()
         return task
@@ -562,6 +569,37 @@ class TaskManager:
             runtime.thread.join(timeout=max(0.0, deadline - time.monotonic()))
             if runtime.thread.is_alive():
                 self._interrupt_active_task(task_id, t("task.shutdown_interrupted"))
+        self._heartbeat_stop.set()
+        heartbeat_thread = self._heartbeat_thread
+        if heartbeat_thread is not None and heartbeat_thread is not threading.current_thread():
+            heartbeat_thread.join(timeout=min(max(0.0, timeout), 1.0))
+
+    def _ensure_heartbeat_thread_locked(self) -> None:
+        if self._heartbeat_thread is not None and self._heartbeat_thread.is_alive():
+            self._heartbeat_stop.clear()
+            return
+        self._heartbeat_stop.clear()
+        self._heartbeat_thread = threading.Thread(
+            target=self._heartbeat_loop,
+            name="clio-task-heartbeat",
+            daemon=True,
+        )
+        self._heartbeat_thread.start()
+
+    def _heartbeat_loop(self) -> None:
+        while not self._heartbeat_stop.wait(_HEARTBEAT_INTERVAL_SEC):
+            with self._lock:
+                if not self._runtime:
+                    self._heartbeat_thread = None
+                    return
+            heartbeat = utc_now_iso()
+            try:
+                self.store.heartbeat_owned_active_tasks(owner=self._owner, heartbeat=heartbeat)
+            except Exception:  # Heartbeat failure must not terminate task execution.
+                logger.exception("task heartbeat update failed")
+        with self._lock:
+            if self._heartbeat_thread is threading.current_thread():
+                self._heartbeat_thread = None
 
     def runtime_task_ids(self) -> tuple[str, ...]:
         with self._lock:
@@ -607,6 +645,8 @@ class TaskManager:
             self._maybe_cleanup()
             with self._condition:
                 self._runtime.pop(task_id, None)
+                if not self._runtime:
+                    self._heartbeat_stop.set()
                 self._condition.notify_all()
             self._release_task_lock_if_terminal(task_id)
 
