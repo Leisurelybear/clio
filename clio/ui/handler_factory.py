@@ -177,6 +177,17 @@ class _RequestHandler(BaseHTTPRequestHandler, HandlerProtocol):
         try:
             super().handle_one_request()
         finally:
+            # HTTP/1.1 keeps the socket open, so a parsed request that wrote no
+            # response leaves the client waiting for EOF until its timeout.
+            # Guarantee a framed reply for every request we actually handled.
+            if (
+                not self._http_response_started
+                and not getattr(self, "close_connection", True)
+                and isinstance(getattr(self, "command", None), str)
+            ):
+                self.close_connection = True
+                with contextlib.suppress(OSError):
+                    self._send_json({"ok": False, "error": "internal server error"}, 500)
             self._release_request_budget()
 
     def parse_request(self) -> bool:
@@ -485,6 +496,14 @@ class _RequestHandler(BaseHTTPRequestHandler, HandlerProtocol):
             # A slow/stopped client is not a server fault: one debug line
             # instead of a traceback on stderr, and keep the worker serving.
             logger.debug("request aborted by client: %s: %s", type(exc).__name__, exc)
+            if not self._http_response_started:
+                # The failure happened before any headers were written (for
+                # example a missing optional tool during config load). Silence
+                # under HTTP/1.1 looks like a hung server to the client, so
+                # answer with a framed JSON error and close the connection.
+                self.close_connection = True
+                with contextlib.suppress(OSError):
+                    self._send_json({"ok": False, "error": "internal server error"}, 500)
             return None
         except Exception:  # noqa: BLE001 - HTTP request boundary must return 500 instead of crashing the worker
             print(
@@ -495,7 +514,9 @@ class _RequestHandler(BaseHTTPRequestHandler, HandlerProtocol):
             )
             traceback.print_exc()
             if not self._http_response_started:
-                return self._send_json({"ok": False, "error": "internal server error"}, 500)
+                self.close_connection = True
+                with contextlib.suppress(OSError):
+                    self._send_json({"ok": False, "error": "internal server error"}, 500)
             return None
 
     def _resolve_project_dir(self, qs: dict) -> Path:
@@ -709,7 +730,19 @@ def build_handler_class(
 
     handler_cls = Handler
     handler_cls._project_states = {}
-    handler_cls._config_cache = config_cache_factory(config_path, on_load=auto_reindex)
+
+    def _safe_auto_reindex(cfg: AppConfig) -> bool:
+        # ConfigCache runs this on the first request of a process. Optional
+        # maintenance such as ffprobe-based reindexing must not fail every HTTP
+        # request on a machine where that tool is not installed yet; a later
+        # config reload retries it once the tool is available.
+        try:
+            return auto_reindex(cfg)
+        except Exception as exc:  # noqa: BLE001 - best-effort startup maintenance, never fatal to HTTP
+            logger.debug("auto reindex skipped: %s: %s", type(exc).__name__, exc)
+            return False
+
+    handler_cls._config_cache = config_cache_factory(config_path, on_load=_safe_auto_reindex)
     if task_manager is not None:
         task_handler_registrar(task_manager)
     handler_cls._task_manager = task_manager

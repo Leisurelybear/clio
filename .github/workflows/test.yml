@@ -114,10 +114,20 @@ jobs:
     - name: Annotate pytest failures
       if: failure()
       shell: bash
+      env:
+        # Windows runners default to cp1252 for stdout; pytest messages include
+        # Chinese UI text, which would raise UnicodeEncodeError while printing.
+        PYTHONIOENCODING: utf-8
       run: |
         python - <<'PY'
+        import sys
         import xml.etree.ElementTree as ET
         from pathlib import Path
+
+        # Belt and braces if a runner ignores PYTHONIOENCODING: never crash the
+        # annotator on an unencodable character, keep the annotation behavior.
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(errors="backslashreplace")
 
         def escape(value: str) -> str:
             return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")

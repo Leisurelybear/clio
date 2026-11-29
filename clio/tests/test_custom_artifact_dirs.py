@@ -98,6 +98,10 @@ class _CustomDirServer:
             response_headers = dict(response.getheaders())
         finally:
             conn.close()
+        # HTTP/1.1 keeps connections alive: a response without Content-Length
+        # makes the client wait for EOF instead of finishing the read.
+        assert "Content-Length" in response_headers, response_headers
+        assert int(response_headers["Content-Length"]) == len(raw)
         try:
             payload: Any = json.loads(raw.decode("utf-8"))
         except (UnicodeError, json.JSONDecodeError):
@@ -217,3 +221,22 @@ def test_text_and_voiceover_read_write_use_custom_dirs(server: _CustomDirServer)
     status, _, _, listing = server.request("GET", "/api/videos?source=compressed")
     assert status == 200
     assert listing["videos"][0]["title"] == "Saved title"
+
+
+def test_reindex_failure_during_config_load_does_not_stall_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failing first-load reindex (e.g. missing ffprobe) must not hang HTTP/1.1 clients."""
+
+    def _raise(config: Any) -> bool:
+        raise FileNotFoundError("ffprobe is not installed")
+
+    monkeypatch.setattr("clio.ui.server.auto_reindex_if_needed", _raise)
+    instance = _CustomDirServer(tmp_path)
+    (instance.output / COMPRESSED_SUBDIR).mkdir(parents=True, exist_ok=True)
+    try:
+        status, _, _, payload = instance.request("GET", "/api/videos?source=compressed")
+    finally:
+        instance.close()
+    assert status == 200
+    assert payload["videos"] == []
