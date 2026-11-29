@@ -1189,7 +1189,9 @@ class TestRunAnalyzeAll:
         _add_original(cfg, "GL010695.mp4")
         comp = cfg.compressed_dir / "001_GL010695.mp4"
         comp.write_bytes(b"\x00" * 100)
-        cfg.scripts_dir = tmp_path / "output" / "scripts"
+        # _cfg() builds a mutable SimpleNamespace stand-in, not the real
+        # read-only AppConfig.scripts_dir property.
+        cast(Any, cfg).scripts_dir = tmp_path / "output" / "scripts"
         cfg.scripts_dir.mkdir(parents=True, exist_ok=True)
         cfg.texts_dir.joinpath("001_Old.json").write_text(
             json.dumps({"title": "Old", "source_file": "GL010695.mp4", **_cache_fields(cfg, comp)}),
@@ -1264,11 +1266,20 @@ class TestRunAnalyzeAll:
         assert len(records) == 1
         assert len(call_args) >= 3
         assert {path for path, _kwargs in call_args} == {str(comp)}
-        assert [
-            (kwargs["video_start_sec"], kwargs["video_end_sec"]) for _path, kwargs in call_args[:3]
-        ] == pytest.approx(
-            [(0.0, 813.3333333333334), (793.3333333333334, 1606.6666666666667), (1586.6666666666667, 2400.0)]
-        )
+        actual_windows = [(kwargs["video_start_sec"], kwargs["video_end_sec"]) for _path, kwargs in call_args[:3]]
+        expected_windows = [
+            (0.0, 813.3333333333334),
+            (793.3333333333334, 1606.6666666666667),
+            (1586.6666666666667, 2400.0),
+        ]
+        # pytest.approx() rejects nested data structures on some versions, so
+        # compare each scalar of every window separately (CI independence).
+        assert len(actual_windows) == len(expected_windows)
+        for (actual_start, actual_end), (expected_start, expected_end) in zip(
+            actual_windows, expected_windows, strict=True
+        ):
+            assert actual_start == pytest.approx(expected_start)
+            assert actual_end == pytest.approx(expected_end)
         assert all(kwargs["video_fps"] == 3 for _path, kwargs in call_args)
         assert all(kwargs["media_resolution"] == "medium" for _path, kwargs in call_args)
         assert len(summary_calls) == 1
@@ -1698,12 +1709,14 @@ def _add_source_at(cfg: AppConfig, path: Path) -> Path:
     """Register a source video at an arbitrary path in the project selection."""
     from clio.tasks._video_loader import load_selected_videos, save_selected_videos
 
+    project_dir = cfg.project_dir
+    assert project_dir is not None
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"\x00" * 1000)
-    selected = load_selected_videos(cfg.project_dir)
+    selected = load_selected_videos(project_dir)
     if path.resolve() not in {item.resolve() for item in selected}:
         selected.append(path)
-    save_selected_videos(cfg.project_dir, selected)
+    save_selected_videos(project_dir, selected)
     return path
 
 
@@ -1730,8 +1743,10 @@ def test_single_file_rerun_matches_exact_source_not_prefix(monkeypatch, tmp_path
     from clio.tasks.analyze import _collect_single_file_items
 
     cfg = _cfg(tmp_path)
-    src1 = _add_source_at(cfg, cfg.project_dir / "IMG_0001.mp4")
-    src12 = _add_source_at(cfg, cfg.project_dir / "IMG_0012.mp4")
+    project_dir = cfg.project_dir
+    assert project_dir is not None
+    src1 = _add_source_at(cfg, project_dir / "IMG_0001.mp4")
+    src12 = _add_source_at(cfg, project_dir / "IMG_0012.mp4")
     comp1 = _compressed_with_meta(src1, cfg, "001_IMG_0001.mp4")
     comp12 = _compressed_with_meta(src12, cfg, "002_IMG_0012.mp4")
 
@@ -1810,7 +1825,9 @@ def test_single_file_unresolved_identity_raises_numbered_error(tmp_path: Path):
     from clio.tasks.analyze import _collect_single_file_items
 
     cfg = _cfg(tmp_path)
-    missing = _add_source_at(cfg, cfg.project_dir / "IMG_0002.mp4")
+    project_dir = cfg.project_dir
+    assert project_dir is not None
+    missing = _add_source_at(cfg, project_dir / "IMG_0002.mp4")
     with pytest.raises(RuntimeError, match=r"E-R01"):
         _collect_single_file_items(missing, cfg)
 
