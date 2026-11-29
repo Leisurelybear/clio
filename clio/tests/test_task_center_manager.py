@@ -380,6 +380,35 @@ def test_recovery_skips_live_foreign_heartbeat_but_recovers_stale_task(tmp_path)
     manager_a.shutdown(timeout=5)
 
 
+def test_periodic_heartbeat_keeps_quiet_foreign_task_alive(tmp_path, monkeypatch):
+    import clio.task_center.manager as manager_module
+
+    monkeypatch.setattr(manager_module, "_HEARTBEAT_INTERVAL_SEC", 0.02)
+    path = tmp_path / "tasks.sqlite3"
+    manager_a = TaskManager(TaskStore(path), recover_on_start=False)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def handler(context):
+        entered.set()
+        release.wait(timeout=3)
+
+    manager_a.register(TaskKind.PIPELINE, handler)
+    task = manager_a.submit(TaskKind.PIPELINE, "quiet task")
+    assert entered.wait(timeout=2)
+    initial_heartbeat = manager_a.store.require(task.id).heartbeat
+    time.sleep(0.08)
+    refreshed = manager_a.store.require(task.id).heartbeat
+    assert refreshed != initial_heartbeat
+
+    manager_b = TaskManager(TaskStore(path))
+    assert manager_b.store.require(task.id).status is TaskStatus.RUNNING
+
+    release.set()
+    assert manager_a.wait(task.id).status is TaskStatus.SUCCEEDED
+    manager_a.shutdown(timeout=2)
+
+
 def replace_for_store_as_queued(task):
     return create_task(
         task.kind,
