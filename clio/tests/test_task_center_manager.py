@@ -397,8 +397,11 @@ def test_periodic_heartbeat_keeps_quiet_foreign_task_alive(tmp_path, monkeypatch
     task = manager_a.submit(TaskKind.PIPELINE, "quiet task")
     assert entered.wait(timeout=2)
     initial_heartbeat = manager_a.store.require(task.id).heartbeat
-    time.sleep(0.08)
-    refreshed = manager_a.store.require(task.id).heartbeat
+    deadline = time.monotonic() + 1.0
+    refreshed = initial_heartbeat
+    while refreshed == initial_heartbeat and time.monotonic() < deadline:
+        time.sleep(0.01)
+        refreshed = manager_a.store.require(task.id).heartbeat
     assert refreshed != initial_heartbeat
 
     manager_b = TaskManager(TaskStore(path))
