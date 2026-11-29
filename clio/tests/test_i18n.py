@@ -15,8 +15,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 @pytest.fixture(autouse=True)
 def _clear_catalog_cache():
+    original_loader = i18n._load_catalog
     i18n._reset_cache_for_tests()
     yield
+    # pytest-randomly may tear this fixture down before monkeypatch undoes a
+    # patched loader. Restore it explicitly so cache_clear() exists again.
+    i18n._load_catalog = original_loader
     i18n._reset_cache_for_tests()
 
 

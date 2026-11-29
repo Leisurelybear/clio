@@ -81,17 +81,14 @@ jobs:
       with:
         python-version: ${{ matrix.python-version }}
         cache: pip
-        cache-dependency-path: requirements-locked.txt
+        cache-dependency-path: requirements.txt
 
     - name: Install dependencies
-      if: runner.os != 'macOS'
-      run: |
-        python -m pip install --upgrade pip
-        pip install -r requirements-locked.txt
-        pip install pytest pytest-cov pytest-randomly
-
-    - name: Install dependencies (macOS)
-      if: runner.os == 'macOS'
+      # requirements.txt is the authoritative cross-platform declaration. The
+      # generated hash lock is platform-specific and can lag behind new runtime
+      # dependencies (e.g. ruamel.yaml), which broke pytest collection even on
+      # Linux. Every matrix leg must import the same runtime set; the quality,
+      # pip-audit and desktop-build jobs keep using the hash lock.
       run: |
         python -m pip install --upgrade pip
         pip install -r requirements.txt
