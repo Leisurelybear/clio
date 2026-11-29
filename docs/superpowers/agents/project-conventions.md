@@ -332,3 +332,21 @@ Provider management is a frontend-only experience - no new backend APIs needed:
   plan. `InterruptedError` must propagate so task cancellation is not reported as success.
 - Include the toggle, review prompt/version, and effective `video_analyze` provider/model in plan
   lineage. Keep `clio/tests/test_transition_review.py` and plan lineage tests green.
+
+
+### 4.24 Plan Pacing (Q24)
+
+- `clio/plan_pacing.py` is the single source of truth for pacing thresholds, fragment detection, and duration floors.
+- Minimum acceptable totals follow `duration_floor(target_duration_sec)` which returns `READINESS_MIN_TOTAL_SEC` (30 s) without a target, or `target_duration_sec × MIN_TOTAL_DURATION_RATIO` (80%) with a target.
+- Narrative fragments are 3‑8 s segments (positions 2‑end); the opening hook and 1‑3 s B‑roll inserts are exempt.
+- `effective_max_segments(max_segments, target_duration_sec)` caps the segment count based on target duration:
+  - When `target_duration_sec > 0`: `min(max_segments, ceil(target_duration_sec / MIN_SEGMENT_SEC) + 2)`
+  - The `+2` allowance accounts for hook (exempt) and B‑roll inserts.
+  - Applied in `clio/analyze.py` before any planning stage so prompts, outline beat caps, and validation all see the same bound.
+- Repair passes (`try_pacing_repair`) must pass Pareto improvement via `is_pacing_improvement()`:
+  - Duration shortfall not worse (≥ original distance from floor)
+  - Fragment count not worse (≤ original fragment count)
+  - At least one dimension strictly better
+- Pacing‑issue detection (`_plan_pacing_issues`) and readiness warnings (`_append_duration_window_warnings`) share the same thresholds and fragment detector; keep them synchronized by only editing `clio/plan_pacing.py`.
+- All production call sites pass `target_duration_sec`; the fallback floor ensures readiness warnings work even for projects without an explicit target.
+- Locale keys `analyze.plan_pacing_repair_failed` and `analyze.plan_pacing_repair_no_improvement` report when a repair attempt is rejected.
