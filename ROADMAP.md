@@ -10,6 +10,15 @@ Feature tracking. Each feature is broken down into minimal executable sub-tasks 
 
 ## Active backlog (2026-11-13)
 
+### Analysis-cache and run-preview fixes (2026-12-02)
+
+- `[x]` Keep the `refine_text` window-summary model out of the multi-window analysis lineage so
+  changing the summary text model no longer re-runs the expensive per-window video analysis; the
+  legacy window hash is accepted once and migrated in place. Existing summaries are not
+  auto-refreshed (force re-analysis to refresh them).
+- `[x]` Dedupe stage-level warnings and blockers and pass `filter_by_day=files is None` in the
+  consistency preview so a selected-file scope matches the runtime.
+
 ### Full review follow-up (2026-11-30)
 
 - `[x]` Close the B-03 liveness gap: periodically refresh heartbeats for owned active tasks so a
