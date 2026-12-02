@@ -426,7 +426,8 @@ def test_legacy_window_json_migrates_without_reanalysis(monkeypatch, tmp_path: P
     fields = _multiwindow_cache_fields(cfg, compressed, legacy_window=True)
     cache_path = cfg.texts_dir / "001_Legacy.json"
     cache_path.write_text(json.dumps({"title": "Legacy", "source_file": "GL010695.mp4", **fields}), encoding="utf-8")
-    assert fields["_lineage_components"]["window"] != _current_window_hash(cfg, compressed)
+    legacy_components = cast(dict[str, str], fields["_lineage_components"])
+    assert legacy_components["window"] != _current_window_hash(cfg, compressed)
 
     _common_mocks(monkeypatch)
     monkeypatch.setattr("clio.tasks.analyze.get_duration_sec", lambda *a, **kw: 2000.0)
