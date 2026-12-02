@@ -298,6 +298,58 @@ def _compressed_media_component(compressed: Path | None) -> str:
     return _lineage_component_hash(identity)
 
 
+def _window_base_data(config: AppConfig, *, multi_window: bool) -> dict[str, object]:
+    """Window configuration that decides the video-analysis output.
+
+    The window-summary model/prompt is deliberately excluded: it only rewrites
+    text fields after windows are merged, so a summary-model change must not
+    invalidate the expensive per-window video analysis.
+    """
+    return {
+        "max_analyze_duration_min": getattr(config.analyze, "max_analyze_duration_min", 0),
+        "window_max_min": int(getattr(config.analyze, "window_max_min", 15) or 15),
+        "window_overlap_sec": int(getattr(config.analyze, "window_overlap_sec", 20) or 0),
+        "media_resolution": getattr(config.analyze, "media_resolution", "medium"),
+        "analysis_engine_version": 5,
+        "scene_detection_version": SCENE_DETECT_VERSION,
+        "video_fps": 3,
+        "multi_window": multi_window,
+    }
+
+
+def _window_summary_data(config: AppConfig, task_prompts: dict[str, str] | None) -> dict[str, object]:
+    try:
+        summary_prompt = resolve_prompt_template(
+            "window_summary", WINDOW_SUMMARY_PROMPT, config, task_prompts=task_prompts
+        )
+    except (OSError, UnicodeDecodeError, ValueError):
+        summary_prompt = WINDOW_SUMMARY_PROMPT
+    return {
+        "version": 1,
+        "task": _task_lineage_settings(config, "refine_text"),
+        "prompt": summary_prompt,
+    }
+
+
+def _legacy_window_component_hash(
+    config: AppConfig,
+    task_prompts: dict[str, str] | None,
+    *,
+    multi_window: bool,
+) -> str:
+    """Reproduce the pre-split ``window`` hash that embedded the summary model.
+
+    Older analysis files folded the window-summary settings into the window
+    component, so a summary-model change looked like a video-analysis change.
+    Matching this value once keeps already-analyzed clips valid while they
+    migrate to the split format on their next accepted run.
+    """
+    window_data = _window_base_data(config, multi_window=multi_window)
+    if multi_window:
+        window_data["window_summary"] = _window_summary_data(config, task_prompts)
+    return _lineage_component_hash(window_data)
+
+
 def _analysis_lineage_components(
     config: AppConfig,
     task_prompts: dict[str, str] | None = None,
@@ -322,36 +374,13 @@ def _analysis_lineage_components(
         except (OSError, UnicodeDecodeError, ValueError):
             transcript_prompt = ANALYZE_TRANSCRIPT_CONTEXT
 
-    window_data: dict[str, object] = {
-        "max_analyze_duration_min": getattr(config.analyze, "max_analyze_duration_min", 0),
-        "window_max_min": int(getattr(config.analyze, "window_max_min", 15) or 15),
-        "window_overlap_sec": int(getattr(config.analyze, "window_overlap_sec", 20) or 0),
-        "media_resolution": getattr(config.analyze, "media_resolution", "medium"),
-        "analysis_engine_version": 5,
-        "scene_detection_version": SCENE_DETECT_VERSION,
-        "video_fps": 3,
-        "multi_window": multi_window,
-    }
-    if multi_window:
-        try:
-            summary_prompt = resolve_prompt_template(
-                "window_summary", WINDOW_SUMMARY_PROMPT, config, task_prompts=task_prompts
-            )
-        except (OSError, UnicodeDecodeError, ValueError):
-            summary_prompt = WINDOW_SUMMARY_PROMPT
-        window_data["window_summary"] = {
-            "version": 1,
-            "task": _task_lineage_settings(config, "refine_text"),
-            "prompt": summary_prompt,
-        }
-
     return {
         "provider_model": _lineage_component_hash(_task_lineage_settings(config, "video_analyze")),
         "prompt": _lineage_component_hash(prompt),
         "context": _lineage_component_hash(_prompt_context_parts(config, context_override)),
         "transcript": _lineage_component_hash({"context": transcript_context, "prompt": transcript_prompt}),
         "compressed_media": _compressed_media_component(compressed),
-        "window": _lineage_component_hash(window_data),
+        "window": _lineage_component_hash(_window_base_data(config, multi_window=multi_window)),
     }
 
 
@@ -503,6 +532,10 @@ def analysis_cache_status(
         multi_window=multi_window,
     )
     existing = tuple(sorted(config.texts_dir.glob(f"{idx_str}_*.json")))
+    # Older artifacts folded the window-summary settings into the ``window``
+    # component; matching that value once avoids re-running video analysis just
+    # because the summary text model changed.
+    legacy_window = _legacy_window_component_hash(config, task_prompts, multi_window=True) if multi_window else None
     accepted_path: Path | None = None
     accepted_data: dict[str, Any] | None = None
     reasons: set[str] = set()
@@ -530,14 +563,19 @@ def analysis_cache_status(
                 else:
                     reasons.add("legacy")
                 continue
+            window_legacy_match = legacy_window is not None and stored_components.get("window") == legacy_window
             component_diff = [
-                name for name in ANALYSIS_LINEAGE_COMPONENTS if stored_components.get(name) != current_components[name]
+                name
+                for name in ANALYSIS_LINEAGE_COMPONENTS
+                if not (name == "window" and window_legacy_match)
+                and stored_components.get(name) != current_components[name]
             ]
-            if data.get("_lineage") != current_lineage or component_diff:
+            if component_diff:
                 reasons.update(component_diff)
-                if not component_diff:
-                    reasons.add("legacy")
-                    legacy = True
+                continue
+            if data.get("_lineage") != current_lineage and not window_legacy_match:
+                reasons.add("legacy")
+                legacy = True
                 continue
             if accepted_path is None:
                 accepted_path = candidate
@@ -1458,6 +1496,15 @@ def _process_video_item_bundle(
         # Keep cached analysis in sync with the project-wide day numbering,
         # including when a previously missing earlier day is added (R-05).
         analysis["day_label"] = day_label
+        # Migrate a legacy window component (which folded the summary model into
+        # the analysis lineage) to the split format. Content is preserved; only
+        # the cache metadata changes. Pre-component legacy files keep their old
+        # lineage so their engine version is not silently promoted.
+        if not cache.legacy:
+            if analysis.get("_lineage") != current_lineage:
+                analysis["_lineage"] = current_lineage
+            if analysis.get("_lineage_components") != cache.current_components:
+                analysis["_lineage_components"] = cache.current_components
         write_json_atomic(json_path, analysis)
     elif existing:
         _log_stale_candidates(existing, cache)
