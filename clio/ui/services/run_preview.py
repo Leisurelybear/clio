@@ -524,10 +524,12 @@ def _build_stage_summary(selected_steps: list[str], preview_steps: list[dict[str
         will_run_max = sum(int(row.get("will_run_max", row.get("will_run") or 0)) for row in rows)
         will_skip_min = sum(int(row.get("will_skip_min", row.get("will_skip") or 0)) for row in rows)
         cascade_assumed = sum(int(row.get("cascade_assumed") or 0) for row in rows)
-        warnings = [str(item) for row in rows for item in (row.get("warnings") or [])]
+        warnings = list(dict.fromkeys(str(item) for row in rows for item in (row.get("warnings") or [])))
         # Optional steps that are disabled for this run must not block the stage:
         # they carry an explanatory warning but no work or artifact requirement.
-        required_warnings = [str(item) for row in required_rows for item in (row.get("warnings") or [])]
+        required_warnings = list(
+            dict.fromkeys(str(item) for row in required_rows for item in (row.get("warnings") or []))
+        )
         waiting_on = sorted({str(item) for row in deferred_rows for item in (row.get("waiting_on") or [])})
         known = len(rows) == len(steps)
         cascade_from = sorted({str(item) for row in required_rows for item in (row.get("cascade_from") or [])})
@@ -1769,7 +1771,7 @@ def _consistency_step(
     for scoped_day in day_labels:
         out_json, out_md = entity_consistency_paths(config, scoped_day)
         clips, _, _ = _collect_plan_clips(
-            config, scoped_day, files, filter_by_day=True, cancel_event=None, report=False
+            config, scoped_day, files, filter_by_day=files is None, cancel_event=None, report=False
         )
         if files is None and not clips:
             scope_warning = _no_analyzed_media_for_day_message(config, scoped_day, available=available_days)

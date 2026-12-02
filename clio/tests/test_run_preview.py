@@ -1290,6 +1290,54 @@ def test_preview_blocks_unknown_day_scope_even_when_voiceover_can_run(tmp_path: 
     stage = next(stage for stage in preview["stages"] if stage["key"] == "plan_alignment")
     assert stage["status"] == "blocked"
     assert preview["next_stage"] == "plan_alignment"
+    # The same day-scope message is emitted by consistency and plan; the stage
+    # projection must show it once, in both warnings and blockers.
+    assert len(stage["warnings"]) == len(set(stage["warnings"]))
+    assert len(stage["blockers"]) == len(set(stage["blockers"]))
+    scoped_warnings = [w for w in stage["warnings"] if "new" in w and "day1" in w and "day2" in w]
+    scoped_blockers = [b for b in stage["blockers"] if "new" in b and "day1" in b and "day2" in b]
+    assert len(scoped_warnings) == 1
+    assert len(scoped_blockers) == 1
+
+
+def test_consistency_preview_uses_files_as_scope(tmp_path: Path, monkeypatch) -> None:
+    from clio.ui.services import run_preview as rp
+
+    input_dir = tmp_path / "videos"
+    output_dir = tmp_path / "output"
+    input_dir.mkdir()
+    config = _config(input_dir, output_dir)
+    _write_day_analysis(config, "001", "A", "day1")
+
+    captured: list[bool | None] = []
+    real = rp._collect_plan_clips
+
+    def _spy(*args, **kwargs):
+        captured.append(kwargs.get("filter_by_day"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(rp, "_collect_plan_clips", _spy)
+    analyses = rp._analysis_jsons(config)
+
+    rp._consistency_step(
+        config,
+        analyses,
+        day_labels=["day1"],
+        force=False,
+        context_override=None,
+        task_prompts=None,
+        files=["A.mp4"],
+    )
+    rp._consistency_step(
+        config,
+        analyses,
+        day_labels=["day1"],
+        force=False,
+        context_override=None,
+        task_prompts=None,
+        files=None,
+    )
+    assert captured == [False, True]
 
 
 def test_preview_files_selection_filters_non_plan_steps(tmp_path: Path, monkeypatch) -> None:
