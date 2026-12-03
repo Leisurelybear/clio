@@ -6,10 +6,12 @@ from __future__ import annotations
 import copy
 import threading
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 # Keep these orchestration-specific items in pipeline.py
 from clio.config import AppConfig
+from clio.episodes import EpisodeValidationError, episode_files
 from clio.i18n import t
 from clio.log import timed
 from clio.progress import ProgressReporter, ProgressTracker
@@ -212,6 +214,7 @@ def run_pipeline_steps(
     context_override: str | None = None,
     task_prompts: dict[str, str] | None = None,
     strict: bool = False,
+    episode_id: str | None = None,
 ) -> dict[str, Any]:
     """Run the requested pipeline steps with optional progress tracking."""
     if all_days and files is not None:
@@ -220,6 +223,29 @@ def run_pipeline_steps(
         steps = list(_STEP_FUNCS.keys())
     elif not steps:
         raise ValueError(t("run.need_steps"))
+
+    if episode_id:
+        try:
+            selected_episode_files = episode_files(config, episode_id)
+        except EpisodeValidationError as exc:
+            raise ValueError(str(exc)) from exc
+        if not selected_episode_files:
+            raise ValueError(f"episode {episode_id!r} has no matching selected media")
+        episode_names = {
+            alias.casefold() for item in selected_episode_files for alias in (item, Path(item).name, Path(item).stem)
+        }
+        files = (
+            [
+                item
+                for item in files
+                if any(alias.casefold() in episode_names for alias in (item, Path(item).name, Path(item).stem))
+            ]
+            if files is not None
+            else selected_episode_files
+        )
+        if not files:
+            raise ValueError(f"episode {episode_id!r} has no selected media")
+        all_days = False
 
     unknown = [s for s in steps if s not in _STEP_FUNCS]
     if unknown:

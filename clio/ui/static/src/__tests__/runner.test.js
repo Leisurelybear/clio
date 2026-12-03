@@ -54,6 +54,7 @@ describe('collectRunOptions', () => {
       <input class="run-step-cb" data-step="consistency" type="checkbox" checked>
       <input class="run-step-cb" data-step="plan" type="checkbox">
       <input id="run-day" value="day2">
+      <select id="run-episode"><option value="food" selected>Food</option></select>
       <input id="run-all-days" type="checkbox">
       <input id="run-use-transcripts" type="checkbox" checked>
       <input id="run-overwrite" type="checkbox">
@@ -68,6 +69,7 @@ describe('collectRunOptions', () => {
     expect(opts.use_transcripts).toBe(true);
     expect(opts.overwrite).toBe(false);
     expect(opts.context_override).toBe('[analyze] focus food');
+    expect(opts.episode_id).toBe('food');
   });
 
   it('collects all_days only when the scope checkbox is checked', () => {

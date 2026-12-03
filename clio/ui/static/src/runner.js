@@ -8,10 +8,10 @@ import { api, icon } from './api.js';
 import { beginLatest, endLatest, isLatest, isAbortError } from './latest.js';
 import { addToast } from './toast.js';
 import { registerNotification } from './notification-center.js';
-import { subscribeTaskEvents, fetchTask } from './task-center.js';
+import { subscribeTaskEvents, subscribeTaskStreamStatus, fetchTask } from './task-center.js';
 import { transcriptionFailureNotice } from './transcription-status.js';
 import { hasKey, onLocaleChange, t } from './i18n.js';
-import { confirmDialog } from './confirm.js';
+import { confirmDialog, promptDialog } from './confirm.js';
 import {
   formatRunStartError,
   needsAnalysisRerunConfirmation,
@@ -41,6 +41,8 @@ let _lastProgressSnapshot = null;
 let _lastRunSteps = [];
 let _managedTaskId = null;
 let _taskEventsUnsubscribe = null;
+let _taskStreamStatusUnsubscribe = null;
+let _managedTaskPollTimer = null;
 const _taskSession = new RunTaskSession();
 let _statusQueue = Promise.resolve();
 let _lastRunAllDays = false;
@@ -56,6 +58,37 @@ const _notifiedRunTasks = new Set();
 const TERMINAL_RUN_STATUSES = new Set(['done', 'error', 'cancelled']);
 const STALE_AFTER_MS = 60000;
 const STALE_CHECK_MS = 1000;
+
+function _stopManagedTaskPolling() {
+  if (_managedTaskPollTimer !== null) {
+    clearInterval(_managedTaskPollTimer);
+    _managedTaskPollTimer = null;
+  }
+}
+
+function _setManagedTaskPolling(status) {
+  if (status === 'connected') {
+    _stopManagedTaskPolling();
+    return;
+  }
+  if (_managedTaskPollTimer !== null || !_managedTaskId) return;
+  _managedTaskPollTimer = setInterval(() => {
+    if (_runPhase === 'idle' || !_managedTaskId) {
+      _stopManagedTaskPolling();
+      return;
+    }
+    _syncManagedTaskSnapshot(_managedTaskId);
+  }, 5000);
+}
+
+function _renderRunStreamStatus(status) {
+  const el = $('run-stream-status');
+  if (!el) return;
+  const key = ['connected', 'connecting', 'reconnecting', 'offline'].includes(status) ? status : 'connecting';
+  el.textContent = t('run.stream.' + key);
+  el.dataset.status = key;
+  el.hidden = key === 'connected';
+}
 
 function currentProject() { return state.currentProjectDir || state.config?.project_dir || ''; }
 
@@ -130,6 +163,11 @@ function syncRunProject() {
     _runPhase = 'idle';
     _startEnabled = false;
     _notifiedRunTasks.clear();
+    _stopManagedTaskPolling();
+    if (_taskStreamStatusUnsubscribe) {
+      _taskStreamStatusUnsubscribe();
+      _taskStreamStatusUnsubscribe = null;
+    }
   }
 }
 
@@ -251,6 +289,7 @@ function saveRunSession() {
       custom: _customRun,
       skipped: [..._guidedSkippedSteps],
       day: $('run-day')?.value.trim() || _lastRunDay || 'day1',
+      episode: $('run-episode')?.value.trim() || '',
       all_days: !!$('run-all-days')?.checked,
     }));
   } catch { /* ignore */ }
@@ -275,6 +314,7 @@ function renderRun() {
   _customRun = Boolean(session?.custom);
   _guidedSkippedSteps = new Set(Array.isArray(session?.skipped) ? session.skipped : []);
   const sessionDay = typeof session?.day === 'string' ? session.day : '';
+  const sessionEpisode = typeof session?.episode === 'string' ? session.episode : '';
   if (sessionDay && !_runActive) _lastRunDay = sessionDay;
   const sessionAllDays = Boolean(session?.all_days);
   const savedUseTrans = explicitUseTranscripts() ?? defaultUseTranscripts();
@@ -321,7 +361,19 @@ function renderRun() {
     <section class="run-scope-card">
       <div class="run-scope-heading">${t('run.scope.heading')}</div>
       <p class="hint">${t('run.scope.hint')}</p>
-      <div id="run-scope"></div>
+      <div id="run-scope">
+        <div class="run-episode-controls">
+          <label class="run-option">
+            <span class="run-option-label">${t('run.episode_label')}</span>
+            <select id="run-episode" class="run-option-input" data-initial-value="${escapeHtml(sessionEpisode)}"><option value="">${t('run.episode_none')}</option></select>
+          </label>
+          <button id="btn-episode-create" class="btn-secondary" type="button">${t('run.episode_create')}</button>
+          <button id="btn-episode-add-selected" class="btn-secondary" type="button">${t('run.episode_add_selected')}</button>
+          <button id="btn-episode-remove-selected" class="btn-secondary" type="button">${t('run.episode_remove_selected')}</button>
+          <button id="btn-episode-rename" class="btn-secondary" type="button">${t('run.episode_rename')}</button>
+          <button id="btn-episode-delete" class="btn-secondary" type="button">${t('run.episode_delete')}</button>
+        </div>
+      </div>
     </section>
     <section id="run-stage-board" class="run-stage-board"></section>
     <section class="run-next-card">
@@ -357,6 +409,7 @@ function renderRun() {
       <div id="run-preview" style="margin-top:12px"></div>
     </details>
     <div id="run-progress" style="margin-top:12px"></div>
+    <p id="run-stream-status" class="muted" data-status="connecting" hidden aria-live="polite"></p>
     <div id="run-completion-actions" aria-live="polite"></div>
     <div id="run-task-link" class="run-task-link" hidden></div>
     <div id="run-state-container"></div>
@@ -413,6 +466,7 @@ function renderRun() {
   const allDaysCb = $('run-all-days');
   if (allDaysCb) {
     allDaysCb.addEventListener('change', () => {
+      if (allDaysCb.checked && $('run-episode')) $('run-episode').value = '';
       saveRunSession();
       toggleDayScopeInputs();
       refreshRunPreview({ silent: true });
@@ -438,6 +492,21 @@ function renderRun() {
       refreshRunPreview({ silent: true });
     }, RUN_DAY_DEBOUNCE_MS);
   });
+  $('run-episode')?.addEventListener('change', () => {
+    const selected = $('run-episode')?.value || '';
+    const day = $('run-day');
+    if (selected && day) day.value = selected;
+    if (selected && $('run-all-days')) $('run-all-days').checked = false;
+    toggleDayScopeInputs();
+    saveRunSession();
+    refreshRunPreview({ silent: true });
+  });
+  $('btn-episode-create')?.addEventListener('click', createEpisodeFromSelection);
+  $('btn-episode-add-selected')?.addEventListener('click', addSelectedVideosToEpisode);
+  $('btn-episode-remove-selected')?.addEventListener('click', removeSelectedVideosFromEpisode);
+  $('btn-episode-rename')?.addEventListener('click', renameSelectedEpisode);
+  $('btn-episode-delete')?.addEventListener('click', deleteSelectedEpisode);
+  loadRunEpisodes();
   $('run-context-override')?.addEventListener('change', () => refreshRunPreview({ silent: true }));
   togglePlanSubOptions();
   updateRunFilesBadge();
@@ -625,6 +694,8 @@ function collectRunOptions({ includeUseTranscripts = false } = {}) {
     steps,
     overwrite: !!$('run-overwrite')?.checked,
   };
+  const episodeId = $('run-episode')?.value?.trim();
+  if (episodeId) options.episode_id = episodeId;
   // The start request omits the field until the user toggles the checkbox so
   // the backend project config wins. Preview always includes the effective
   // value to keep its estimate consistent with the page.
@@ -642,6 +713,162 @@ function collectRunOptions({ includeUseTranscripts = false } = {}) {
     options.context_override = contextOverride;
   }
   return options;
+}
+
+async function loadRunEpisodes() {
+  const select = $('run-episode');
+  if (!select || !currentProject()) return;
+  try {
+    const response = await api('GET', '/api/episodes');
+    const episodes = Array.isArray(response?.episodes) ? response.episodes : [];
+    const current = select.value || select.dataset.initialValue || '';
+    select.innerHTML = `<option value="">${escapeHtml(t('run.episode_none'))}</option>${episodes.map(item =>
+      `<option value="${escapeHtml(item.id || '')}">${escapeHtml(item.name || item.id || '')} (${Array.isArray(item.members) ? item.members.length : 0})</option>`).join('')}`;
+    if (current && episodes.some(item => item.id === current)) select.value = current;
+  } catch {
+    // Episode definitions are optional; the legacy day selector remains usable.
+  }
+}
+
+async function createEpisodeFromSelection() {
+  const members = state.selectedFiles || [];
+  if (!members.length) {
+    setStatus(t('run.episode_select_videos'), 'warn');
+    return;
+  }
+  const name = await promptDialog(t('run.episode_name_prompt'), { title: t('run.episode_create') });
+  if (typeof name !== 'string' || !name.trim()) return;
+  const id = await promptDialog(t('run.episode_id_prompt'), {
+    title: t('run.episode_create'),
+    value: name.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, ''),
+  });
+  if (typeof id !== 'string' || !id.trim()) return;
+  try {
+    const response = await api('GET', '/api/episodes');
+    const episodes = Array.isArray(response?.episodes) ? response.episodes : [];
+    if (episodes.some(item => item.id === id.trim())) throw new Error(t('run.episode_id_exists'));
+    episodes.push({ id: id.trim(), name: name.trim(), members: [...new Set(members.map(item => String(item).trim()).filter(Boolean))] });
+    await api('PUT', '/api/episodes', { version: 1, episodes });
+    await loadRunEpisodes();
+    $('run-episode').value = id.trim();
+    $('run-day').value = id.trim();
+    saveRunSession();
+    await refreshRunPreview({ silent: true });
+    setStatus(t('run.episode_saved'), 'ok');
+  } catch (error) {
+    setStatus(error.message || t('run.episode_save_failed'), 'err');
+  }
+}
+
+async function addSelectedVideosToEpisode() {
+  const select = $('run-episode');
+  const episodeId = select?.value;
+  const members = state.selectedFiles || [];
+  if (!episodeId || !members.length) {
+    setStatus(t('run.episode_select_videos'), 'warn');
+    return;
+  }
+  try {
+    const response = await api('GET', '/api/episodes');
+    const episodes = Array.isArray(response?.episodes) ? response.episodes : [];
+    const episode = episodes.find(item => item.id === episodeId);
+    if (!episode) throw new Error(t('run.episode_unknown'));
+    episode.members = [...new Set([...(episode.members || []), ...members.map(item => String(item).trim()).filter(Boolean)])];
+    await api('PUT', '/api/episodes', { version: 1, episodes });
+    await loadRunEpisodes();
+    select.value = episodeId;
+    saveRunSession();
+    await refreshRunPreview({ silent: true });
+    setStatus(t('run.episode_saved'), 'ok');
+  } catch (error) {
+    setStatus(error.message || t('run.episode_save_failed'), 'err');
+  }
+}
+
+async function updateEpisodeCatalog(mutator) {
+  const response = await api('GET', '/api/episodes');
+  const episodes = Array.isArray(response?.episodes) ? response.episodes : [];
+  const episodeId = $('run-episode')?.value || '';
+  const episode = episodes.find(item => item.id === episodeId);
+  if (!episode) throw new Error(t('run.episode_unknown'));
+  const changed = await mutator(episode, episodes);
+  if (!changed) return false;
+  await api('PUT', '/api/episodes', { version: 1, episodes });
+  await loadRunEpisodes();
+  $('run-episode').value = episodeId;
+  saveRunSession();
+  await refreshRunPreview({ silent: true });
+  setStatus(t('run.episode_saved'), 'ok');
+  return true;
+}
+
+async function renameSelectedEpisode() {
+  try {
+    await updateEpisodeCatalog(async episode => {
+      const name = await promptDialog(t('run.episode_name_prompt'), { title: t('run.episode_rename'), value: episode.name || episode.id });
+      if (typeof name !== 'string' || !name.trim()) return false;
+      episode.name = name.trim();
+      return true;
+    });
+  } catch (error) {
+    setStatus(error.message || t('run.episode_save_failed'), 'err');
+  }
+}
+
+async function removeSelectedVideosFromEpisode() {
+  const members = new Set((state.selectedFiles || []).map(item => String(item).trim()));
+  if (!members.size) {
+    setStatus(t('run.episode_select_videos'), 'warn');
+    return;
+  }
+  try {
+    await updateEpisodeCatalog(async episode => {
+      const selectedKeys = new Set();
+      for (const value of members) {
+        const normalized = value.replace(/\\/g, '/');
+        const base = normalized.split('/').pop() || normalized;
+        const dot = base.lastIndexOf('.');
+        selectedKeys.add(normalized.toLowerCase());
+        selectedKeys.add(base.toLowerCase());
+        if (dot > 0) selectedKeys.add(base.slice(0, dot).toLowerCase());
+      }
+      const next = (episode.members || []).filter(item => {
+        const raw = String(item).trim();
+        const normalized = raw.replace(/\\/g, '/');
+        const base = normalized.split('/').pop() || normalized;
+        const dot = base.lastIndexOf('.');
+        const keys = [normalized, base];
+        if (dot > 0) keys.push(base.slice(0, dot));
+        return !keys.some(key => selectedKeys.has(key.toLowerCase()));
+      });
+      if (next.length === episode.members.length) return false;
+      episode.members = next;
+      return true;
+    });
+  } catch (error) {
+    setStatus(error.message || t('run.episode_save_failed'), 'err');
+  }
+}
+
+async function deleteSelectedEpisode() {
+  const episodeId = $('run-episode')?.value || '';
+  if (!episodeId) {
+    setStatus(t('run.episode_unknown'), 'warn');
+    return;
+  }
+  const confirmed = await confirmDialog(t('run.episode_delete_confirm'), { title: t('run.episode_delete') });
+  if (!confirmed) return;
+  try {
+    const response = await api('GET', '/api/episodes');
+    const episodes = (Array.isArray(response?.episodes) ? response.episodes : []).filter(item => item.id !== episodeId);
+    await api('PUT', '/api/episodes', { version: 1, episodes });
+    await loadRunEpisodes();
+    saveRunSession();
+    await refreshRunPreview({ silent: true });
+    setStatus(t('run.episode_saved'), 'ok');
+  } catch (error) {
+    setStatus(error.message || t('run.episode_save_failed'), 'err');
+  }
 }
 
 /** Retry button rendered inside the preview pane failure state. */
@@ -1005,12 +1232,19 @@ function receiveManagedTask(task, payload = null, attach = false, options = {}) 
 }
 
 function _subscribeManagedRunEvents() {
-  if (_taskEventsUnsubscribe) return;
-  _taskEventsUnsubscribe = subscribeTaskEvents(payload => {
-    const task = payload?.task;
-    if (!task || task.kind !== 'pipeline' || !_sameRunProject(task)) return;
-    receiveManagedTask(task, payload);
-  });
+  if (!_taskEventsUnsubscribe) {
+    _taskEventsUnsubscribe = subscribeTaskEvents(payload => {
+      const task = payload?.task;
+      if (!task || task.kind !== 'pipeline' || !_sameRunProject(task)) return;
+      receiveManagedTask(task, payload);
+    });
+  }
+  if (typeof subscribeTaskStreamStatus === 'function' && !_taskStreamStatusUnsubscribe) {
+    _taskStreamStatusUnsubscribe = subscribeTaskStreamStatus(status => {
+      _renderRunStreamStatus(status);
+      _setManagedTaskPolling(status);
+    });
+  }
 }
 
 async function _syncManagedTaskSnapshot(taskId) {

@@ -777,12 +777,32 @@ def build_run_preview(
     all_days: bool = False,
     context_override: str | None = None,
     task_prompts: dict[str, str] | None = None,
+    episode_id: str | None = None,
 ) -> dict[str, Any]:
     config = copy.deepcopy(config)
     config.plan.use_transcripts = use_transcripts
     force = force or not config.analyze.skip_existing
     # Report rows in the order the pipeline executes so cascade review matches runtime.
     selected_steps = _ordered_steps(steps)
+    if episode_id:
+        from clio.episodes import EpisodeValidationError, episode_files
+
+        try:
+            members = episode_files(config, episode_id)
+        except EpisodeValidationError as exc:
+            return {"steps": [], "error": str(exc), "blocking": True}
+        if files is not None:
+            allowed = {alias.casefold() for item in members for alias in (item, Path(item).name, Path(item).stem)}
+            files = [
+                item
+                for item in files
+                if any(alias.casefold() in allowed for alias in (item, Path(item).name, Path(item).stem))
+            ]
+        else:
+            files = members
+        if not files:
+            return {"steps": [], "error": f"episode {episode_id!r} has no matching selected media", "blocking": True}
+        all_days = False
     selected = _selection_from_files(files) if files is not None else None
     preview_day_labels = _preview_day_labels(config, day_label, all_days)
 

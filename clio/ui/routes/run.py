@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from clio._constants import VIDEO_EXTS
 from clio.config import load_config
+from clio.episodes import EpisodeValidationError, episode_files, load_episode_catalog
 from clio.i18n import t
 from clio.pipeline import (
     PIPELINE_STEPS,
@@ -173,6 +174,7 @@ def _prepare_pipeline_retry(task, cfg=None, *, confirm: bool = False) -> dict[st
         confirm_analysis_rerun=confirmed,
         context_override=None,
         task_prompts=None,
+        episode_id=data.get("episode_id"),
     )
     error = _run_start_confirmation_error(options)
     if error:
@@ -243,6 +245,7 @@ def _run_pipeline_task(context) -> dict[str, Any]:
             context_override=input_data.get("context_override"),
             task_prompts=input_data.get("task_prompts"),
             strict=True,
+            episode_id=input_data.get("episode_id"),
         )
     except TaskCancelled:
         tracker.cancelled(t("task.cancelled"))
@@ -484,6 +487,7 @@ class _RunStartOptions:
     confirm_analysis_rerun: bool
     context_override: str | None
     task_prompts: dict[str, str] | None
+    episode_id: str | None = None
 
     @property
     def selected_steps(self) -> list[str]:
@@ -586,6 +590,10 @@ def _parse_run_start_options(
     if not isinstance(day_label, str) or not _is_safe_basename(day_label):
         handler._send_json({"ok": False, "error": "invalid day_label"}, 400)
         return None
+    episode_id = obj.get("episode_id")
+    if episode_id is not None and (not isinstance(episode_id, str) or not _is_safe_basename(episode_id)):
+        handler._send_json({"ok": False, "error": "invalid episode_id"}, 400)
+        return None
     proj_dir, config_path, cfg, cfg_error = _resolve_run_start_project(handler, qs, obj)
     if cfg_error or proj_dir is None or cfg is None:
         handler._send_json({"ok": False, "error": cfg_error}, 400)
@@ -603,10 +611,34 @@ def _parse_run_start_options(
     if error:
         handler._send_json({"ok": False, "error": error}, 400)
         return None
+    if episode_id:
+        try:
+            catalog = load_episode_catalog(proj_dir)
+            if catalog.get(episode_id) is None:
+                raise EpisodeValidationError(f"unknown episode: {episode_id}")
+            members = episode_files(cfg, episode_id)
+        except EpisodeValidationError as exc:
+            handler._send_json({"ok": False, "error": str(exc)}, 400)
+            return None
+        if files_list is not None:
+            member_names = {alias.casefold() for item in members for alias in (item, Path(item).name, Path(item).stem)}
+            files_list = [
+                item
+                for item in files_list
+                if any(alias.casefold() in member_names for alias in (item, Path(item).name, Path(item).stem))
+            ]
+        else:
+            files_list = members
+        if not files_list:
+            handler._send_json({"ok": False, "error": f"episode {episode_id!r} has no matching selected media"}, 400)
+            return None
+        day_label = episode_id
     all_days, error = _bool_field(obj, "all_days")
     if error:
         handler._send_json({"ok": False, "error": error}, 400)
         return None
+    if episode_id:
+        all_days = False
     if all_days and files_list is not None:
         handler._send_json(
             {"ok": False, "error": "all_days cannot be combined with an explicit file selection"},
@@ -646,6 +678,7 @@ def _parse_run_start_options(
         config_path=config_path,
         cfg=cfg,
         day_label=day_label,
+        episode_id=episode_id,
         steps=steps,
         files_list=files_list,
         all_days=bool(all_days),
@@ -767,6 +800,7 @@ def _submit_run_start(handler: HandlerProtocol, options: _RunStartOptions) -> No
         "config_path": str(options.config_path) if options.config_path is not None else None,
         "project_dir": project_id,
         "day_label": options.day_label,
+        "episode_id": options.episode_id,
         "steps": options.steps,
         "files": options.files_list,
         "all_days": options.all_days,
@@ -783,6 +817,7 @@ def _submit_run_start(handler: HandlerProtocol, options: _RunStartOptions) -> No
         "steps": options.selected_steps,
         "file_count": len(options.files_list) if options.files_list is not None else None,
         "day_label": options.day_label,
+        "episode_id": options.episode_id,
         "all_days": options.all_days,
         "retryable": retryable,
     }
@@ -851,6 +886,7 @@ def handle_post_run_preview(handler: HandlerProtocol, qs: dict[str, Any], obj: d
         files=options.files_list,
         day_label=options.day_label,
         all_days=options.all_days,
+        **({"episode_id": options.episode_id} if options.episode_id else {}),
         context_override=options.context_override,
         task_prompts=options.task_prompts,
     )

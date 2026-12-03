@@ -10,6 +10,33 @@ Feature tracking. Each feature is broken down into minimal executable sub-tasks 
 
 ## Active backlog (2026-11-13)
 
+### Content-defined multi-membership episodes (2026-12-03)
+
+- `[x]` Add project-local `episodes.json` with validated `{id, name, members[]}` records.
+- `[x]` Resolve members by selected source path, filename, stem, analysis metadata, and compressed sidecar aliases.
+- `[x]` Allow one source video to belong to multiple custom episodes and run preview/execution through the same file-selection contract.
+- `[x]` Expose episode listing and atomic replacement APIs, plus Run-page creation and membership updates.
+- `[x]` Support creating an episode before compression or analysis when the source is present in `videos.json`.
+- `[x]` Add focused backend and frontend regressions for validation, multi-membership, routes, and Run options.
+
+The manifest schema and alias rules are documented in [`docs/episodes.md`](docs/episodes.md).
+
+### Full project review (2026-12-03)
+
+- `[x]` Re-run repository-wide verification and publish the current review report:
+  [`2026-12-03-clio-full-review.md`](docs/analysis/2026-12-03-clio-full-review.md).
+- `[x]` Publish the executable remediation plan and acceptance gates:
+  [`2026-12-03-clio-review-remediation-plan.md`](docs/superpowers/plans/2026-12-03-clio-review-remediation-plan.md).
+- `[ ]` Fix the backend task-store checkout leak and restore a green full pytest suite (P1-04).
+- `[ ]` Unify media identity resolution across cut/export/preview and close stale-index and duplicate-index
+  data-correctness defects (P1-01, P1-02, P2-01).
+- `[ ]` Protect JianYing auto-copy, publish the complete bundle, and add recoverable overwrite handling
+  (P1-03).
+- `[ ]` Add refine optimistic concurrency and frontend async generation guards (P1-05, P1-06).
+- `[ ]` Fix `.vindex` same-basename collisions, nanosecond freshness, sidecar publication, provider
+  readiness, project URL identity, and preview scan duplication (P2-02 through P2-07).
+- `[x]` Complete the content-defined multi-membership episode design, tests, and Run UI as a separate delivery wave.
+
 ### Analysis-cache and run-preview fixes (2026-12-02)
 
 - `[x]` Keep the `refine_text` window-summary model out of the multi-window analysis lineage so
@@ -400,3 +427,15 @@ providers, so this does not block Aliyun cloud transcription or packaged-build u
 Completed feature sections, old review iterations, and dated delivery notes are preserved in the
 roadmap archive above. New completed changes should be recorded in `CHANGELOG.md`; `ROADMAP.md` is
 limited to active, in-progress, blocked, and explicitly deferred work.
+
+### Runtime and UX deep review (2026-12-03)
+
+- [x] Trace the complete Run lifecycle across preview, start confirmation, Task Center execution, cache/skip decisions, cancellation, retry, SSE restoration, and result summaries.
+- [x] Review project, day, selected-file, and episode scope propagation through the runtime path.
+- [x] Publish the runtime and UX deep review and agent remediation plan.
+- [ ] Fix preview/start scope drift with an immutable manifest fingerprint (R2-01).
+- [ ] Normalize stage outcomes, cancellation phases, reconnect UX, and retry scope guards (R2-02 through R2-04 and R2-07).
+- [ ] Complete episode identity migration and canonical project-aware media URL handling (R2-05 and R2-10).
+- [ ] Close task-store isolation, preview scan duplication, actionable diagnostics, and estimate fidelity (R2-06 and R2-08 through R2-12).
+
+The uncommitted episode files in the working tree remain separate work in progress and are not counted as completed roadmap functionality.
