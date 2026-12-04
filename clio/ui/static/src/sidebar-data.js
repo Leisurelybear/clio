@@ -271,6 +271,16 @@ export async function loadPlans() {
   }
 }
 
+export async function loadEpisodes() {
+  try {
+    const response = await api('GET', '/api/episodes');
+    state.episodes = Array.isArray(response?.episodes) ? response.episodes : [];
+  } catch {
+    state.episodes = [];
+  }
+  return state.episodes;
+}
+
 export function updateSelectBtnVisibility() {
   const btn = document.getElementById('btn-select-videos');
   if (!btn) return;

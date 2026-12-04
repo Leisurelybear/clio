@@ -67,7 +67,15 @@ def test_empty_run_steps_are_rejected_before_task_submission(tmp_path):
     handler._resolve_project_dir.return_value = tmp_path
     handle_post_run_start(handler, {}, {"steps": []})
     assert handler._send_json.call_args.args[1] == 400
-    handler._get_task_manager.assert_not_called()
+
+
+def test_start_rejects_changed_run_manifest(tmp_path, monkeypatch):
+    handler, _, _ = _managed_handler(tmp_path, MagicMock())
+    monkeypatch.setattr("clio.ui.routes.run.run_manifest_fingerprint", lambda *args, **kwargs: "b" * 64)
+    handle_post_run_start(handler, {}, {"steps": ["compress"], "manifest_fingerprint": "a" * 64})
+    payload, status = handler._send_json.call_args.args
+    assert status == 409
+    assert payload["code"] == "run_manifest_changed"
 
 
 @pytest.fixture

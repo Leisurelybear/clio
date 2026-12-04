@@ -784,25 +784,22 @@ def build_run_preview(
     force = force or not config.analyze.skip_existing
     # Report rows in the order the pipeline executes so cascade review matches runtime.
     selected_steps = _ordered_steps(steps)
-    if episode_id:
-        from clio.episodes import EpisodeValidationError, episode_files
+    from clio.scope import resolve_scope
 
-        try:
-            members = episode_files(config, episode_id)
-        except EpisodeValidationError as exc:
-            return {"steps": [], "error": str(exc), "blocking": True}
-        if files is not None:
-            allowed = {alias.casefold() for item in members for alias in (item, Path(item).name, Path(item).stem)}
-            files = [
-                item
-                for item in files
-                if any(alias.casefold() in allowed for alias in (item, Path(item).name, Path(item).stem))
-            ]
-        else:
-            files = members
-        if not files:
-            return {"steps": [], "error": f"episode {episode_id!r} has no matching selected media", "blocking": True}
-        all_days = False
+    try:
+        scope = resolve_scope(
+            config,
+            kind="episode" if episode_id else None,
+            scope_id=episode_id,
+            day_label=day_label,
+            files=files,
+            all_days=all_days,
+        )
+    except ValueError as exc:
+        return {"steps": [], "error": str(exc), "blocking": True}
+    day_label = scope.day_label
+    files = list(scope.files) if scope.files is not None else None
+    all_days = scope.all_days
     selected = _selection_from_files(files) if files is not None else None
     preview_day_labels = _preview_day_labels(config, day_label, all_days)
 

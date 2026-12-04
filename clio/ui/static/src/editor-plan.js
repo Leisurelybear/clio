@@ -296,6 +296,12 @@ export function renderPlan() {
       </select>
     </label>
     ` : ''}
+    <label>${t('run.episode_label')}
+      <select id="plan-episode-scope">
+        <option value="">${t('run.episode_none')}</option>
+        ${(state.episodes || []).map(item => `<option value="${escapeHtml(item.id || '')}">${escapeHtml(item.name || item.id || '')}</option>`).join('')}
+      </select>
+    </label>
     <label>${t('plan.field.title')} <input data-field="day_title"></label>
     <label>${t('plan.field.theme')} <input data-field="theme"></label>
     <label>${t('plan.field.opening_tip')} <textarea data-field="opening_tip" rows="2"></textarea></label>
@@ -311,6 +317,19 @@ export function renderPlan() {
     <div id="plan-readiness" class="plan-readiness cut-section"></div>
   `;
   const daySelect = pane.querySelector('#plan-day-select');
+  const episodeSelect = pane.querySelector('#plan-episode-scope');
+  if (episodeSelect) {
+    episodeSelect.value = (state.currentDay && (state.episodes || []).some(item => item.id === state.currentDay)) ? state.currentDay : '';
+    episodeSelect.onchange = async () => {
+      if (!episodeSelect.value) return;
+      if (state.dirty && !(await confirmDialog(t('plan.day_switch_confirm')))) { episodeSelect.value = ''; return; }
+      state.currentDay = episodeSelect.value;
+      state.plan = null;
+      clearDirty();
+      updateSidebarDay();
+      await import('./sidebar.js').then(mod => mod.selectPlan());
+    };
+  }
   if (daySelect) {
     daySelect.onchange = async () => {
       const day = daySelect.value;

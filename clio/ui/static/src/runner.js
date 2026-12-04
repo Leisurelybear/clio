@@ -11,7 +11,7 @@ import { registerNotification } from './notification-center.js';
 import { subscribeTaskEvents, subscribeTaskStreamStatus, fetchTask } from './task-center.js';
 import { transcriptionFailureNotice } from './transcription-status.js';
 import { hasKey, onLocaleChange, t } from './i18n.js';
-import { confirmDialog, promptDialog } from './confirm.js';
+import { confirmDialog } from './confirm.js';
 import {
   formatRunStartError,
   needsAnalysisRerunConfirmation,
@@ -321,7 +321,6 @@ function renderRun() {
 
   const stepChecks = RUN_STEPS.map(s => {
     const checked = _customRun ? savedSteps[s.key] !== false : !_guidedSkippedSteps.has(s.key);
-    const isConsistency = s.key === 'consistency';
     const isPlan = s.key === 'plan';
     return `
       <div class="run-step-wrap">
@@ -330,18 +329,6 @@ function renderRun() {
           <span class="run-step-label">${t(`run.step.${s.key}.label`)}</span>
           <span class="run-step-hint">${t(`run.step.${s.key}.hint`)}</span>
         </label>
-        ${isConsistency ? `
-        <div class="run-step-sub run-step-day-sub">
-          <label class="run-option">
-            <span class="run-option-label">${t('run.day_label')}</span>
-            <input id="run-day" class="run-option-input" value="${escapeHtml(sessionDay || state.currentDay)}">
-          </label>
-          <label class="run-option run-option-check">
-            <input type="checkbox" id="run-all-days" ${sessionAllDays ? 'checked' : ''}>
-            <span>${t('run.all_days')}</span>
-          </label>
-        </div>
-        ` : ''}
         ${isPlan ? `
         <div class="run-step-sub run-step-plan-sub">
           <label class="run-option run-option-check">
@@ -362,16 +349,21 @@ function renderRun() {
       <div class="run-scope-heading">${t('run.scope.heading')}</div>
       <p class="hint">${t('run.scope.hint')}</p>
       <div id="run-scope">
+        <div class="run-scope-row">
+          <label class="run-option">
+            <span class="run-option-label">${t('run.day_label')}</span>
+            <input id="run-day" class="run-option-input" value="${escapeHtml(sessionDay || state.currentDay)}">
+          </label>
+          <label class="run-option run-option-check">
+            <input type="checkbox" id="run-all-days" ${sessionAllDays ? 'checked' : ''}>
+            <span>${t('run.all_days')}</span>
+          </label>
+        </div>
         <div class="run-episode-controls">
           <label class="run-option">
             <span class="run-option-label">${t('run.episode_label')}</span>
             <select id="run-episode" class="run-option-input" data-initial-value="${escapeHtml(sessionEpisode)}"><option value="">${t('run.episode_none')}</option></select>
           </label>
-          <button id="btn-episode-create" class="btn-secondary" type="button">${t('run.episode_create')}</button>
-          <button id="btn-episode-add-selected" class="btn-secondary" type="button">${t('run.episode_add_selected')}</button>
-          <button id="btn-episode-remove-selected" class="btn-secondary" type="button">${t('run.episode_remove_selected')}</button>
-          <button id="btn-episode-rename" class="btn-secondary" type="button">${t('run.episode_rename')}</button>
-          <button id="btn-episode-delete" class="btn-secondary" type="button">${t('run.episode_delete')}</button>
         </div>
       </div>
     </section>
@@ -414,8 +406,6 @@ function renderRun() {
     <div id="run-task-link" class="run-task-link" hidden></div>
     <div id="run-state-container"></div>
   `;
-  const dayScope = pane.querySelector('.run-step-day-sub');
-  if (dayScope) $('run-scope').appendChild(dayScope);
   $('btn-run-skip-transcribe').onclick = () => {
     if (_runActive) return;
     const transcribe = pane.querySelector('.run-step-cb[data-step="transcribe"]');
@@ -429,7 +419,7 @@ function renderRun() {
     return refreshRunPreview({ silent: true });
   };
 
-  // wire step checkbox change → persist + refresh preview
+  // wire step checkbox change ?persist + refresh preview
   document.querySelectorAll('.run-step-cb').forEach(cb => {
     cb.addEventListener('change', () => {
       _customRun = true;
@@ -446,7 +436,7 @@ function renderRun() {
       refreshRunPreview({ silent: true });
     });
   });
-  // wire use_transcripts change → persist + preview
+  // wire use_transcripts change ?persist + preview
   const useTransCb = $('run-use-transcripts');
   if (useTransCb) {
     useTransCb.addEventListener('change', () => {
@@ -497,15 +487,15 @@ function renderRun() {
     const day = $('run-day');
     if (selected && day) day.value = selected;
     if (selected && $('run-all-days')) $('run-all-days').checked = false;
+    if (selected && state.selectionMode) {
+      state.selectionMode = false;
+      state.selectedFiles = [];
+      updateRunFilesBadge();
+    }
     toggleDayScopeInputs();
     saveRunSession();
     refreshRunPreview({ silent: true });
   });
-  $('btn-episode-create')?.addEventListener('click', createEpisodeFromSelection);
-  $('btn-episode-add-selected')?.addEventListener('click', addSelectedVideosToEpisode);
-  $('btn-episode-remove-selected')?.addEventListener('click', removeSelectedVideosFromEpisode);
-  $('btn-episode-rename')?.addEventListener('click', renameSelectedEpisode);
-  $('btn-episode-delete')?.addEventListener('click', deleteSelectedEpisode);
   loadRunEpisodes();
   $('run-context-override')?.addEventListener('change', () => refreshRunPreview({ silent: true }));
   togglePlanSubOptions();
@@ -535,19 +525,9 @@ function renderRun() {
 }
 
 function togglePlanSubOptions() {
-  const consistencyCb = document.querySelector('.run-step-cb[data-step="consistency"]');
   const planCb = document.querySelector('.run-step-cb[data-step="plan"]');
   const planVoiceoverCb = document.querySelector('.run-step-cb[data-step="plan_voiceover"]');
-  const dayEnabled = consistencyCb?.checked
-    || planCb?.checked
-    || planVoiceoverCb?.checked
-    || (!consistencyCb && !planCb && !planVoiceoverCb);
-  const daySub = document.querySelector('.run-step-day-sub');
-  if (daySub) {
-    daySub.style.opacity = dayEnabled ? '1' : '0.35';
-    daySub.querySelectorAll('input, button').forEach(el => el.disabled = !dayEnabled);
-  }
-  toggleDayScopeInputs(dayEnabled);
+  toggleDayScopeInputs(true);
   const planSub = document.querySelector('.run-step-plan-sub');
   if (!planSub) return;
   const transcriptsEnabled = planCb?.checked || planVoiceoverCb?.checked || (!planCb && !planVoiceoverCb);
@@ -559,15 +539,7 @@ function toggleDayScopeInputs(dayEnabledOverride) {
   const allDaysCb = $('run-all-days');
   const dayInput = $('run-day');
   if (!allDaysCb || !dayInput) return;
-  const consistencyCb = document.querySelector('.run-step-cb[data-step="consistency"]');
-  const planCb = document.querySelector('.run-step-cb[data-step="plan"]');
-  const planVoiceoverCb = document.querySelector('.run-step-cb[data-step="plan_voiceover"]');
-  const dayEnabled = dayEnabledOverride ?? (
-    consistencyCb?.checked
-    || planCb?.checked
-    || planVoiceoverCb?.checked
-    || (!consistencyCb && !planCb && !planVoiceoverCb)
-  );
+  const dayEnabled = dayEnabledOverride ?? true;
   if (state.selectionMode) allDaysCb.checked = false;
   allDaysCb.disabled = !dayEnabled || state.selectionMode;
   dayInput.disabled = !dayEnabled || allDaysCb.checked;
@@ -694,8 +666,27 @@ function collectRunOptions({ includeUseTranscripts = false } = {}) {
     steps,
     overwrite: !!$('run-overwrite')?.checked,
   };
+  if ($('run-all-days')?.checked) {
+    options.all_days = true;
+  }
+  if (!$('run-episode')?.value?.trim() && !options.all_days && state.selectionMode && state.selectedFiles.length > 0) {
+    options.files = state.selectedFiles.slice();
+  }
   const episodeId = $('run-episode')?.value?.trim();
-  if (episodeId) options.episode_id = episodeId;
+  if (episodeId) {
+    options.episode_id = episodeId;
+    options.scope_kind = 'episode';
+    options.scope_id = episodeId;
+  } else if (options.all_days) {
+    options.scope_kind = 'all_days';
+    options.scope_id = options.day_label;
+  } else if (state.selectionMode && state.selectedFiles.length > 0) {
+    options.scope_kind = 'selection';
+    options.scope_id = options.day_label;
+  } else {
+    options.scope_kind = 'capture_day';
+    options.scope_id = options.day_label;
+  }
   // The start request omits the field until the user toggles the checkbox so
   // the backend project config wins. Preview always includes the effective
   // value to keep its estimate consistent with the page.
@@ -705,7 +696,7 @@ function collectRunOptions({ includeUseTranscripts = false } = {}) {
   if ($('run-all-days')?.checked) {
     options.all_days = true;
   }
-  if (state.selectionMode && state.selectedFiles.length > 0) {
+  if (!episodeId && state.selectionMode && state.selectedFiles.length > 0) {
     options.files = state.selectedFiles.slice();
   }
   const contextOverride = $('run-context-override')?.value?.trim();
@@ -727,147 +718,6 @@ async function loadRunEpisodes() {
     if (current && episodes.some(item => item.id === current)) select.value = current;
   } catch {
     // Episode definitions are optional; the legacy day selector remains usable.
-  }
-}
-
-async function createEpisodeFromSelection() {
-  const members = state.selectedFiles || [];
-  if (!members.length) {
-    setStatus(t('run.episode_select_videos'), 'warn');
-    return;
-  }
-  const name = await promptDialog(t('run.episode_name_prompt'), { title: t('run.episode_create') });
-  if (typeof name !== 'string' || !name.trim()) return;
-  const id = await promptDialog(t('run.episode_id_prompt'), {
-    title: t('run.episode_create'),
-    value: name.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, ''),
-  });
-  if (typeof id !== 'string' || !id.trim()) return;
-  try {
-    const response = await api('GET', '/api/episodes');
-    const episodes = Array.isArray(response?.episodes) ? response.episodes : [];
-    if (episodes.some(item => item.id === id.trim())) throw new Error(t('run.episode_id_exists'));
-    episodes.push({ id: id.trim(), name: name.trim(), members: [...new Set(members.map(item => String(item).trim()).filter(Boolean))] });
-    await api('PUT', '/api/episodes', { version: 1, episodes });
-    await loadRunEpisodes();
-    $('run-episode').value = id.trim();
-    $('run-day').value = id.trim();
-    saveRunSession();
-    await refreshRunPreview({ silent: true });
-    setStatus(t('run.episode_saved'), 'ok');
-  } catch (error) {
-    setStatus(error.message || t('run.episode_save_failed'), 'err');
-  }
-}
-
-async function addSelectedVideosToEpisode() {
-  const select = $('run-episode');
-  const episodeId = select?.value;
-  const members = state.selectedFiles || [];
-  if (!episodeId || !members.length) {
-    setStatus(t('run.episode_select_videos'), 'warn');
-    return;
-  }
-  try {
-    const response = await api('GET', '/api/episodes');
-    const episodes = Array.isArray(response?.episodes) ? response.episodes : [];
-    const episode = episodes.find(item => item.id === episodeId);
-    if (!episode) throw new Error(t('run.episode_unknown'));
-    episode.members = [...new Set([...(episode.members || []), ...members.map(item => String(item).trim()).filter(Boolean)])];
-    await api('PUT', '/api/episodes', { version: 1, episodes });
-    await loadRunEpisodes();
-    select.value = episodeId;
-    saveRunSession();
-    await refreshRunPreview({ silent: true });
-    setStatus(t('run.episode_saved'), 'ok');
-  } catch (error) {
-    setStatus(error.message || t('run.episode_save_failed'), 'err');
-  }
-}
-
-async function updateEpisodeCatalog(mutator) {
-  const response = await api('GET', '/api/episodes');
-  const episodes = Array.isArray(response?.episodes) ? response.episodes : [];
-  const episodeId = $('run-episode')?.value || '';
-  const episode = episodes.find(item => item.id === episodeId);
-  if (!episode) throw new Error(t('run.episode_unknown'));
-  const changed = await mutator(episode, episodes);
-  if (!changed) return false;
-  await api('PUT', '/api/episodes', { version: 1, episodes });
-  await loadRunEpisodes();
-  $('run-episode').value = episodeId;
-  saveRunSession();
-  await refreshRunPreview({ silent: true });
-  setStatus(t('run.episode_saved'), 'ok');
-  return true;
-}
-
-async function renameSelectedEpisode() {
-  try {
-    await updateEpisodeCatalog(async episode => {
-      const name = await promptDialog(t('run.episode_name_prompt'), { title: t('run.episode_rename'), value: episode.name || episode.id });
-      if (typeof name !== 'string' || !name.trim()) return false;
-      episode.name = name.trim();
-      return true;
-    });
-  } catch (error) {
-    setStatus(error.message || t('run.episode_save_failed'), 'err');
-  }
-}
-
-async function removeSelectedVideosFromEpisode() {
-  const members = new Set((state.selectedFiles || []).map(item => String(item).trim()));
-  if (!members.size) {
-    setStatus(t('run.episode_select_videos'), 'warn');
-    return;
-  }
-  try {
-    await updateEpisodeCatalog(async episode => {
-      const selectedKeys = new Set();
-      for (const value of members) {
-        const normalized = value.replace(/\\/g, '/');
-        const base = normalized.split('/').pop() || normalized;
-        const dot = base.lastIndexOf('.');
-        selectedKeys.add(normalized.toLowerCase());
-        selectedKeys.add(base.toLowerCase());
-        if (dot > 0) selectedKeys.add(base.slice(0, dot).toLowerCase());
-      }
-      const next = (episode.members || []).filter(item => {
-        const raw = String(item).trim();
-        const normalized = raw.replace(/\\/g, '/');
-        const base = normalized.split('/').pop() || normalized;
-        const dot = base.lastIndexOf('.');
-        const keys = [normalized, base];
-        if (dot > 0) keys.push(base.slice(0, dot));
-        return !keys.some(key => selectedKeys.has(key.toLowerCase()));
-      });
-      if (next.length === episode.members.length) return false;
-      episode.members = next;
-      return true;
-    });
-  } catch (error) {
-    setStatus(error.message || t('run.episode_save_failed'), 'err');
-  }
-}
-
-async function deleteSelectedEpisode() {
-  const episodeId = $('run-episode')?.value || '';
-  if (!episodeId) {
-    setStatus(t('run.episode_unknown'), 'warn');
-    return;
-  }
-  const confirmed = await confirmDialog(t('run.episode_delete_confirm'), { title: t('run.episode_delete') });
-  if (!confirmed) return;
-  try {
-    const response = await api('GET', '/api/episodes');
-    const episodes = (Array.isArray(response?.episodes) ? response.episodes : []).filter(item => item.id !== episodeId);
-    await api('PUT', '/api/episodes', { version: 1, episodes });
-    await loadRunEpisodes();
-    saveRunSession();
-    await refreshRunPreview({ silent: true });
-    setStatus(t('run.episode_saved'), 'ok');
-  } catch (error) {
-    setStatus(error.message || t('run.episode_save_failed'), 'err');
   }
 }
 
@@ -1043,6 +893,7 @@ async function startRun(stageSteps) {
       const previewResponse = await api('POST', '/api/run/preview', previewOptions);
       if (!stillCurrent()) return;
       const preview = previewResponse?.preview || null;
+      if (preview?.manifest_fingerprint) options.manifest_fingerprint = preview.manifest_fingerprint;
       if (needsPlanOverwriteConfirmation(preview, options)) {
         const day = preview.plan_overwrite.day_label || options.day_label;
         if (!(await confirmDialog(t('run.confirm_plan_overwrite', { day }), { danger: true }))) {
@@ -1278,7 +1129,7 @@ async function refreshVideosAfterRun(stillCurrent = () => true) {
   try {
     const sidebar = await import('./sidebar.js');
     if (stillCurrent()) await sidebar.loadVideos();
-  } catch { /* 刷新失败不阻断完成后的导航/提示 */ }
+  } catch { /* 刷新失败不阻断完成后的??提示 */ }
 }
 
 /** Stale-progress warning box; ASR configuration hint only for the transcribe phase. */
@@ -1318,7 +1169,7 @@ async function _showTranscriptionFailureNotice(prog) {
     warn.id = 'run-transcribe-warn';
     warn.style.cssText = 'margin-top:12px;padding:12px;background:var(--warning-bg,#2a2520);border:1px solid var(--warning-border,#b8860b);border-radius:6px';
     warn.innerHTML = `
-      <p style="margin:0 0 8px;font-weight:600">❗ ${escapeHtml(notice.title)}</p>
+      <p style="margin:0 0 8px;font-weight:600">?${escapeHtml(notice.title)}</p>
       <p style="margin:0 0 8px;font-size:var(--text-sm);color:var(--text-secondary)">${t('run.transcribe_notice_link', { message: escapeHtml(notice.message), link: `<a href="#" id="link-go-settings" style="text-decoration:underline;color:var(--accent)">${escapeHtml(notice.settingsLabel)}</a>` })}</p>
     `;
     prog.appendChild(warn);
@@ -1420,7 +1271,7 @@ export async function _handleRunStatus(s, { restore = false } = {}) {
       updateRunStartButtonState();
       if (hasRunDom) {
         const logsHtml = s.logs?.length ? `<div class="run-logs">${s.logs.map(l => `<div class="run-log-line">${escapeHtml(l)}</div>`).join('')}</div>` : '';
-        prog.innerHTML = `<p class="ok">✓ ${t('run.done')}</p><p>${escapeHtml(s.message || '')}</p>${logsHtml}`;
+        prog.innerHTML = `<p class="ok">?${t('run.done')}</p><p>${escapeHtml(s.message || '')}</p>${logsHtml}`;
       }
       if (!restore) {
         setStatus(t('run.done'), 'ok', { persist: !_managedTaskId });
@@ -1461,7 +1312,7 @@ export async function _handleRunStatus(s, { restore = false } = {}) {
       updateRunStartButtonState();
       if (hasRunDom) {
         const logsHtml = s.logs?.length ? `<div class="run-logs">${s.logs.map(l => `<div class="run-log-line">${escapeHtml(l)}</div>`).join('')}</div>` : '';
-        prog.innerHTML = `<p class="warn">⏹ ${t('run.cancelled')}</p><p>${escapeHtml(s.message || '')}</p>${logsHtml}`;
+        prog.innerHTML = `<p class="warn">?${t('run.cancelled')}</p><p>${escapeHtml(s.message || '')}</p>${logsHtml}`;
       }
       if (!restore) {
         setStatus(t('run.cancelled'), 'warn', { persist: !_managedTaskId });
@@ -1481,7 +1332,7 @@ export async function _handleRunStatus(s, { restore = false } = {}) {
       updateRunStartButtonState();
       if (hasRunDom) {
         const logsHtml = s.logs?.length ? `<div class="run-logs">${s.logs.map(l => `<div class="run-log-line">${escapeHtml(l)}</div>`).join('')}</div>` : '';
-        prog.innerHTML = `<p class="err">✗ ${t('run.error')}</p><p>${escapeHtml(s.message || '')}</p>${logsHtml}`;
+        prog.innerHTML = `<p class="err">?${t('run.error')}</p><p>${escapeHtml(s.message || '')}</p>${logsHtml}`;
       }
       if (!restore) {
         setStatus(t('run.error'), 'err', { persist: !_managedTaskId });

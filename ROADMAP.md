@@ -433,9 +433,21 @@ limited to active, in-progress, blocked, and explicitly deferred work.
 - [x] Trace the complete Run lifecycle across preview, start confirmation, Task Center execution, cache/skip decisions, cancellation, retry, SSE restoration, and result summaries.
 - [x] Review project, day, selected-file, and episode scope propagation through the runtime path.
 - [x] Publish the runtime and UX deep review and agent remediation plan.
-- [ ] Fix preview/start scope drift with an immutable manifest fingerprint (R2-01).
+- [x] Fix preview/start scope drift with an immutable manifest fingerprint (R2-01); browser-level mutation coverage remains deferred.
 - [ ] Normalize stage outcomes, cancellation phases, reconnect UX, and retry scope guards (R2-02 through R2-04 and R2-07).
 - [ ] Complete episode identity migration and canonical project-aware media URL handling (R2-05 and R2-10).
 - [ ] Close task-store isolation, preview scan duplication, actionable diagnostics, and estimate fidelity (R2-06 and R2-08 through R2-12).
 
 The uncommitted episode files in the working tree remain separate work in progress and are not counted as completed roadmap functionality.
+
+### Productization execution (2026-12-04)
+
+- [x] Break the product goal into agent-executable runtime and UX workstreams and persist progress in the productization task breakdown document.
+- [x] Complete R0 backend runtime slice: default TaskStore state is outside the checkout and the isolation regression passes.
+- [x] Complete R3 frontend recovery slice: SSE connection state, reconnect handling, offline task polling, Run status feedback, and frontend regressions.
+- [ ] Add legacy task database migration or an explicit user-facing migration path before release.
+- [x] Implement the immutable Run manifest and preview/start fingerprint; browser-level mutation coverage remains deferred.
+- [ ] Replace mixed stage return contracts with truthful StageOutcome results.
+- [ ] Build the classification workspace, story templates, locked clips, partial regeneration, and complete JianYing delivery bundle around the runtime foundation.
+- [x] Define the first production-selection backend contract: normalized style/duration/filter preferences and deterministic locked-clip-preserving filtering helper (2026-12-04).
+- [x] Unify Run processing scope across capture day, custom episode, explicit selection, and all-days modes; expose the same episode scope in Plan editing (2026-12-04).

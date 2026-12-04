@@ -9,7 +9,7 @@ import { loadWaveformForCurrentVideo } from './waveform.js';
 import { showRerunProgress, hideRerunProgress } from './sidebar-rerun.js';
 import { openVideoManager } from './sidebar-video-manage.js';
 import {
-  loadProjects, loadConfig, loadFfmpegDeps, loadPlans, loadProject, loadVideos, saveProject,
+  loadProjects, loadConfig, loadFfmpegDeps, loadPlans, loadEpisodes, loadProject, loadVideos, saveProject,
   updateSelectBtnVisibility, renderVideoList,
 } from './sidebar-data.js';
 import { selectVideosButtonHtml } from './select-btn.js';
@@ -423,6 +423,7 @@ export {
   loadConfig,
   loadFfmpegDeps,
   loadPlans,
+  loadEpisodes,
   loadProject,
   loadVideos,
   saveProject,
