@@ -333,6 +333,55 @@ def test_window_summary_lineage_ignores_refine_text_but_tracks_video_analyze(tmp
     assert _analysis_lineage_fingerprint(cfg, multi_window=True) != multi_before
 
 
+def test_old_multiwindow_cache_survives_refine_text_model_change(tmp_path: Path):
+    from clio.analyze_windows import build_analyze_windows
+    from clio.config import TaskConfig
+    from clio.tasks.analyze import analysis_cache_status
+
+    cfg = _cfg(tmp_path)
+    original = _add_original(cfg, "GL010695.mp4")
+    compressed = cfg.compressed_dir / "001_GL010695.mp4"
+    compressed.write_bytes(b"video")
+    ai = cast(Any, cfg.ai)
+    ai.tasks = {
+        "refine_text": TaskConfig(provider="text", model="old-summary"),
+        "video_analyze": TaskConfig(provider="text", model="video"),
+    }
+    ai.providers = {"text": SimpleNamespace(type="openai", base_url="", max_tokens=0)}
+    fields = _multiwindow_cache_fields(cfg, compressed, legacy_window=True)
+    cache_path = cfg.texts_dir / "001_Cached.json"
+    cache_path.write_text(
+        json.dumps(
+            {
+                "title": "Cached",
+                "source_file": original.name,
+                "analyze_windows": [
+                    {"i": window.index, "start_sec": window.start_sec, "end_sec": window.end_sec}
+                    for window in build_analyze_windows(2000.0, 15, 20)
+                ],
+                **fields,
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg.analyze.skip_existing = True
+    ai.tasks["refine_text"] = TaskConfig(provider="text", model="new-summary")
+
+    status = analysis_cache_status(
+        cfg,
+        compressed,
+        original,
+        "001",
+        overwrite=False,
+        context_override=None,
+        task_prompts=None,
+        duration_sec=2000.0,
+        use_transcripts=True,
+    )
+    assert status.accepted
+    assert status.reasons == ()
+
+
 def test_multiwindow_legacy_window_component_stays_accepted(tmp_path: Path):
     from clio.tasks.analyze import analysis_cache_status, reanalyze_if_needed
 

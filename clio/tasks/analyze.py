@@ -570,6 +570,17 @@ def analysis_cache_status(
                 if not (name == "window" and window_legacy_match)
                 and stored_components.get(name) != current_components[name]
             ]
+            # Pre-split lineage included the summary model in the opaque
+            # window hash. Matching persisted concrete boundaries lets us
+            # migrate those caches after a summary-AI change while still
+            # invalidating a real window-layout change.
+            if (
+                component_diff == ["window"]
+                and multi_window
+                and _cached_window_shape_matches(data, duration_sec, config)
+            ):
+                component_diff = []
+                window_legacy_match = True
             if component_diff:
                 reasons.update(component_diff)
                 continue
@@ -699,6 +710,38 @@ def _uses_multiple_windows(compressed: Path, duration_sec: float, config: AppCon
     window_max = int(getattr(config.analyze, "window_max_min", 15) or 15)
     overlap = int(getattr(config.analyze, "window_overlap_sec", 20) or 0)
     return len(build_analyze_windows(duration_sec, window_max, overlap)) > 1
+
+
+def _cached_window_shape_matches(
+    data: dict[str, Any],
+    duration_sec: float,
+    config: AppConfig,
+) -> bool:
+    """Whether an old multi-window artifact used the current window layout."""
+    raw_windows = data.get("analyze_windows")
+    if not isinstance(raw_windows, list) or duration_sec <= 0:
+        return False
+    try:
+        expected = build_analyze_windows(
+            duration_sec,
+            int(getattr(config.analyze, "window_max_min", 15) or 15),
+            int(getattr(config.analyze, "window_overlap_sec", 20) or 0),
+        )
+    except (TypeError, ValueError):
+        return False
+    if len(raw_windows) != len(expected) or len(expected) <= 1:
+        return False
+    for raw, wanted in zip(raw_windows, expected, strict=True):
+        if not isinstance(raw, dict):
+            return False
+        try:
+            start = float(raw.get("start_sec"))
+            end = float(raw.get("end_sec"))
+        except (TypeError, ValueError):
+            return False
+        if abs(start - wanted.start_sec) > 0.05 or abs(end - wanted.end_sec) > 0.05:
+            return False
+    return True
 
 
 def _load_transcript_context(config: AppConfig, compressed: Path) -> str:
