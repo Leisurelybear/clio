@@ -79,12 +79,8 @@ export async function savePlan(projectDir, episodes, onSuccess) {
       version: 1,
       episodes,
     });
-    if (response?.ok) {
-      addToast(t('run.plan_saved'), 'success', undefined, { persist: false });
-      onSuccess(response);
-    } else {
-      addToast(t('run.plan_save_failed', { error: response?.error || '' }), 'error');
-    }
+    addToast(t('run.plan_saved'), 'success', undefined, { persist: false });
+    onSuccess(response);
   } catch (err) {
     addToast(t('run.plan_save_failed', { error: String(err) }), 'error');
   }

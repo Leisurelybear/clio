@@ -27,7 +27,7 @@ import { buildSkippedDiagnostics, renderProcessingState, renderSkippedDiagnostic
 import { buildRunStageModel, nextIncompleteStage, renderStageBoard, renderCompletionActions } from './runner-stages.js';
 import { resolveRunPhase } from './runner-stage-model.js';
 import { RunTaskSession } from './runner-task-session.js';
-import { renderPlanEditorHtml, savePlan, deletePlan } from './runner-episode-editor.js';
+import { renderPlanEditorHtml, savePlan, deletePlan, nameToId, uniqueId } from './runner-episode-editor.js';
 
 let _lastRunPreview = null;
 let _customRun = false;
@@ -514,7 +514,7 @@ async function _loadRunPlans(selectEl, initialPlanId) {
     state.episodes = episodes;
     const allOpt = `<option value="">${escapeHtml(t('run.plan_all_videos'))}</option>`;
     const episodeOpts = episodes.map(ep =>
-      `<option value="${escapeHtml(ep.id)}">${escapeHtml(ep.name || ep.id)} (${Array.isArray(ep.members) ? ep.members.length : 0})</option>`
+      `<option value="${escapeHtml(ep.id)}">${escapeHtml(ep.name || ep.id)} (${t('run.plan_video_count', { count: Array.isArray(ep.members) ? ep.members.length : 0 })})</option>`
     ).join('');
     selectEl.innerHTML = allOpt + episodeOpts;
     const target = initialPlanId || selectEl.dataset.initialPlan || '';
@@ -549,7 +549,6 @@ function _openPlanEditor(mode, episode) {
     const existingIds = new Set((state.episodes || []).map(e => e.id));
     const editingId = $('run-plan-id')?.value || null;
     if (editingId) existingIds.delete(editingId);
-    const { nameToId, uniqueId } = await import('./runner-episode-editor.js');
     const baseId = nameToId(name);
     const id = editingId || uniqueId(baseId, existingIds);
     const members = [...container.querySelectorAll('.run-plan-video-cb:checked')].map(cb => cb.value);
@@ -594,7 +593,7 @@ function updateRunGuide() {
   const model = currentStageModel();
   renderStageBoard(board, model, stage => {
     if (stage?.output?.steps?.length) {
-      _showRunCompletionTarget(stage.output.steps, _lastRunDay, false, stage.output.target);
+      _showRunCompletionTarget(stage.output.steps, stage.output.target);
     }
   });
   const next = nextIncompleteStage(model, _lastRunPreview);
@@ -1190,8 +1189,6 @@ export async function _handleRunStatus(s, { restore = false } = {}) {
   const project = currentProject();
   const stillCurrent = () => project === currentProject() && (!taskId || taskId === _managedTaskId);
   const completedSteps = Array.isArray(s.steps) ? s.steps : _lastRunSteps;
-  const completedDay = s.day_label || _lastRunDay;
-  const completedAllDays = s.all_days ?? _lastRunAllDays;
   const prog = $('run-progress');
   // Terminal outcomes still refresh artifact lists and notify when Run is unmounted.
   const hasRunDom = !!prog;
@@ -1288,7 +1285,7 @@ export async function _handleRunStatus(s, { restore = false } = {}) {
         if (overwrite) overwrite.checked = false;
         const outputPath = state.config?.output_dir || '';
         renderCompletionActions($('run-completion-actions'), completedSteps,
-          () => _showRunCompletionTarget(completedSteps, completedDay, completedAllDays),
+          () => _showRunCompletionTarget(completedSteps),
           async () => {
             try {
               const result = await api('POST', '/api/fs/reveal', { path: outputPath });
@@ -1361,7 +1358,7 @@ function _completionTargetForSteps(steps) {
   return null;
 }
 
-async function _showRunCompletionTarget(steps, day = _lastRunDay, allDays = false, outputTarget = '') {
+async function _showRunCompletionTarget(steps, outputTarget = '') {
   const target = outputTarget ? {
     entity: outputTarget === 'plan' ? 'plan' : 'video',
     tab: outputTarget === 'voiceover' ? 'voiceover' : 'texts',
