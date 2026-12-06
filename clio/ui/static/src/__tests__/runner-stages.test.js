@@ -3,7 +3,8 @@ import { RUN_STAGES, buildRunStageModel, nextIncompleteStage } from '../runner-s
 import { renderStageBoard } from '../runner-stages.js';
 
 vi.mock('../api.js', () => ({ api: vi.fn(), apiWithMeta: vi.fn(), icon: () => '' }));
-vi.mock('../task-center.js', () => ({ subscribeTaskEvents: () => () => {}, fetchTask: async () => null }));
+vi.mock('../task-center.js', () => ({ subscribeTaskEvents: () => () => {},
+  subscribeTaskStreamStatus: listener => { listener('connected'); return () => {}; }, fetchTask: async () => null }));
 vi.mock('../notification-center.js', () => ({ registerNotification: vi.fn() }));
 vi.mock('../sidebar.js', () => ({
   loadVideos: async () => {}, loadPlans: async () => {}, renderVideoList: () => {},
@@ -524,6 +525,7 @@ describe('guided run session persistence', () => {
   async function renderWithSkipAvailable(project = 'session-project') {
     state.currentProjectDir = project;
     state.currentDay = 'day3';
+    state.availableDays = ['day1', 'day3'];
     vi.mocked(api).mockImplementation(async (method, url, options) => {
       if (url !== '/api/run/preview') return { files: {} };
       const p = preview();

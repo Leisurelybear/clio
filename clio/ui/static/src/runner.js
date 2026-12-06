@@ -352,7 +352,7 @@ function renderRun() {
         <div class="run-scope-row">
           <label class="run-option">
             <span class="run-option-label">${t('run.day_label')}</span>
-            <input id="run-day" class="run-option-input" value="${escapeHtml(sessionDay || state.currentDay)}">
+            <select id="run-day" class="run-option-input">${runCaptureDayOptions(sessionDay || state.currentDay)}</select>
           </label>
           <label class="run-option run-option-check">
             <input type="checkbox" id="run-all-days" ${sessionAllDays ? 'checked' : ''}>
@@ -419,7 +419,7 @@ function renderRun() {
     return refreshRunPreview({ silent: true });
   };
 
-  // wire step checkbox change ?persist + refresh preview
+  // wire step checkbox change → persist + refresh preview
   document.querySelectorAll('.run-step-cb').forEach(cb => {
     cb.addEventListener('change', () => {
       _customRun = true;
@@ -436,7 +436,7 @@ function renderRun() {
       refreshRunPreview({ silent: true });
     });
   });
-  // wire use_transcripts change ?persist + preview
+  // wire use_transcripts change → persist + preview
   const useTransCb = $('run-use-transcripts');
   if (useTransCb) {
     useTransCb.addEventListener('change', () => {
@@ -474,7 +474,8 @@ function renderRun() {
     updateRunGuide();
     refreshRunPreview({ silent: true });
   };
-  $('run-day')?.addEventListener('input', () => {
+  $('run-day')?.addEventListener('change', () => {
+    if ($('run-episode')?.value) $('run-episode').value = '';
     saveRunSession();
     cancelRunDayPreview();
     _runDayPreviewTimer = setTimeout(() => {
@@ -484,8 +485,6 @@ function renderRun() {
   });
   $('run-episode')?.addEventListener('change', () => {
     const selected = $('run-episode')?.value || '';
-    const day = $('run-day');
-    if (selected && day) day.value = selected;
     if (selected && $('run-all-days')) $('run-all-days').checked = false;
     if (selected && state.selectionMode) {
       state.selectionMode = false;
@@ -524,6 +523,13 @@ function renderRun() {
   _syncManagedRunTask();
 }
 
+function runCaptureDayOptions(requestedDay) {
+  const days = [...new Set((state.availableDays || []).filter(day => typeof day === 'string' && day.trim()))];
+  if (!days.length) days.push('day1');
+  const selected = days.includes(requestedDay) ? requestedDay : (days.includes(state.currentDay) ? state.currentDay : days[0]);
+  return days.map(day => `<option value="${escapeHtml(day)}"${day === selected ? ' selected' : ''}>${escapeHtml(t('run.capture_day_option', { day }))}</option>`).join('');
+}
+
 function togglePlanSubOptions() {
   const planCb = document.querySelector('.run-step-cb[data-step="plan"]');
   const planVoiceoverCb = document.querySelector('.run-step-cb[data-step="plan_voiceover"]');
@@ -542,7 +548,7 @@ function toggleDayScopeInputs(dayEnabledOverride) {
   const dayEnabled = dayEnabledOverride ?? true;
   if (state.selectionMode) allDaysCb.checked = false;
   allDaysCb.disabled = !dayEnabled || state.selectionMode;
-  dayInput.disabled = !dayEnabled || allDaysCb.checked;
+  dayInput.disabled = !dayEnabled || allDaysCb.checked || Boolean($('run-episode')?.value);
 }
 
 function getRunButtonText() {
@@ -692,12 +698,6 @@ function collectRunOptions({ includeUseTranscripts = false } = {}) {
   // value to keep its estimate consistent with the page.
   if (includeUseTranscripts || explicitUseTranscripts() !== null) {
     options.use_transcripts = $('run-use-transcripts')?.checked ?? defaultUseTranscripts();
-  }
-  if ($('run-all-days')?.checked) {
-    options.all_days = true;
-  }
-  if (!episodeId && state.selectionMode && state.selectedFiles.length > 0) {
-    options.files = state.selectedFiles.slice();
   }
   const contextOverride = $('run-context-override')?.value?.trim();
   if (contextOverride) {
@@ -1129,7 +1129,7 @@ async function refreshVideosAfterRun(stillCurrent = () => true) {
   try {
     const sidebar = await import('./sidebar.js');
     if (stillCurrent()) await sidebar.loadVideos();
-  } catch { /* 刷新失败不阻断完成后的??提示 */ }
+  } catch { /* 刷新失败不阻断完成后的导航/提示 */ }
 }
 
 /** Stale-progress warning box; ASR configuration hint only for the transcribe phase. */
@@ -1169,7 +1169,7 @@ async function _showTranscriptionFailureNotice(prog) {
     warn.id = 'run-transcribe-warn';
     warn.style.cssText = 'margin-top:12px;padding:12px;background:var(--warning-bg,#2a2520);border:1px solid var(--warning-border,#b8860b);border-radius:6px';
     warn.innerHTML = `
-      <p style="margin:0 0 8px;font-weight:600">?${escapeHtml(notice.title)}</p>
+      <p style="margin:0 0 8px;font-weight:600">❗ ${escapeHtml(notice.title)}</p>
       <p style="margin:0 0 8px;font-size:var(--text-sm);color:var(--text-secondary)">${t('run.transcribe_notice_link', { message: escapeHtml(notice.message), link: `<a href="#" id="link-go-settings" style="text-decoration:underline;color:var(--accent)">${escapeHtml(notice.settingsLabel)}</a>` })}</p>
     `;
     prog.appendChild(warn);
@@ -1271,7 +1271,7 @@ export async function _handleRunStatus(s, { restore = false } = {}) {
       updateRunStartButtonState();
       if (hasRunDom) {
         const logsHtml = s.logs?.length ? `<div class="run-logs">${s.logs.map(l => `<div class="run-log-line">${escapeHtml(l)}</div>`).join('')}</div>` : '';
-        prog.innerHTML = `<p class="ok">?${t('run.done')}</p><p>${escapeHtml(s.message || '')}</p>${logsHtml}`;
+        prog.innerHTML = `<p class="ok">✓ ${t('run.done')}</p><p>${escapeHtml(s.message || '')}</p>${logsHtml}`;
       }
       if (!restore) {
         setStatus(t('run.done'), 'ok', { persist: !_managedTaskId });
@@ -1312,7 +1312,7 @@ export async function _handleRunStatus(s, { restore = false } = {}) {
       updateRunStartButtonState();
       if (hasRunDom) {
         const logsHtml = s.logs?.length ? `<div class="run-logs">${s.logs.map(l => `<div class="run-log-line">${escapeHtml(l)}</div>`).join('')}</div>` : '';
-        prog.innerHTML = `<p class="warn">?${t('run.cancelled')}</p><p>${escapeHtml(s.message || '')}</p>${logsHtml}`;
+        prog.innerHTML = `<p class="warn">⏹ ${t('run.cancelled')}</p><p>${escapeHtml(s.message || '')}</p>${logsHtml}`;
       }
       if (!restore) {
         setStatus(t('run.cancelled'), 'warn', { persist: !_managedTaskId });
@@ -1332,7 +1332,7 @@ export async function _handleRunStatus(s, { restore = false } = {}) {
       updateRunStartButtonState();
       if (hasRunDom) {
         const logsHtml = s.logs?.length ? `<div class="run-logs">${s.logs.map(l => `<div class="run-log-line">${escapeHtml(l)}</div>`).join('')}</div>` : '';
-        prog.innerHTML = `<p class="err">?${t('run.error')}</p><p>${escapeHtml(s.message || '')}</p>${logsHtml}`;
+        prog.innerHTML = `<p class="err">✗ ${t('run.error')}</p><p>${escapeHtml(s.message || '')}</p>${logsHtml}`;
       }
       if (!restore) {
         setStatus(t('run.error'), 'err', { persist: !_managedTaskId });
