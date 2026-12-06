@@ -21,6 +21,7 @@ vi.mock('../sidebar.js', () => ({
 }));
 vi.mock('../task-center.js', () => ({
   subscribeTaskEvents: listener => { hooks.listener = listener; return () => {}; },
+  subscribeTaskStreamStatus: listener => { listener('connected'); return () => {}; },
   fetchTask: async () => null,
 }));
 
@@ -87,9 +88,13 @@ describe('runner run-phase lifecycle', () => {
     expect(btn.textContent).toContain('启动中');
 
     // A preview refresh must not reset disabled based on its own result.
-    const day = document.getElementById('run-day');
-    day.value = 'day2';
-    day.dispatchEvent(new Event('input'));
+    const planSel = document.getElementById('run-plan');
+    // Add a fake option so setting its value registers as a valid change
+    const opt = document.createElement('option');
+    opt.value = 'fake-plan';
+    planSel.appendChild(opt);
+    planSel.value = 'fake-plan';
+    planSel.dispatchEvent(new Event('change'));
     await vi.waitFor(() => expect(api.mock.calls.filter(([, url]) => url === '/api/run/preview').length).toBeGreaterThan(1));
     expect(btn.disabled).toBe(true);
     expect(btn.textContent).toContain('启动中');

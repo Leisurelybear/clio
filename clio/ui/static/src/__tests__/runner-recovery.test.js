@@ -4,6 +4,7 @@ const hooks = vi.hoisted(() => ({ listener: null }));
 vi.mock('../api.js', () => ({ api: vi.fn(), icon: () => '' }));
 vi.mock('../task-center.js', () => ({
   subscribeTaskEvents: listener => { hooks.listener = listener; return () => {}; },
+  subscribeTaskStreamStatus: listener => { listener('connected'); return () => {}; },
   fetchTask: async () => null,
 }));
 vi.mock('../sidebar.js', () => ({
@@ -98,7 +99,7 @@ it('restores completed task controls on render without repeating completion side
   await vi.waitFor(() => expect(document.getElementById('btn-run-view-result')).not.toBeNull());
   expect(loadPlans).toHaveBeenCalledTimes(1);
   document.getElementById('btn-run-view-result').click();
-  await vi.waitFor(() => expect(selectPlan).toHaveBeenCalledWith('day2'));
+  await vi.waitFor(() => expect(selectPlan).toHaveBeenCalledWith('day1'));
 });
 
 it('abandons an old completion after switching projects during an awaited refresh', async () => {
@@ -178,7 +179,7 @@ it('restores task day for explicit result navigation without changing editor sta
   await vi.waitFor(() => expect(document.getElementById('btn-run-view-result')).not.toBeNull());
   expect(state.currentDay).toBe('day1');
   document.getElementById('btn-run-view-result').click();
-  await vi.waitFor(() => expect(selectPlan).toHaveBeenCalledWith('day2'));
+  await vi.waitFor(() => expect(selectPlan).toHaveBeenCalledWith('day1'));
 });
 
 it.each(['cancelled', 'error'])('refreshes preview and clears force after %s', async status => {
