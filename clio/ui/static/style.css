@@ -3776,3 +3776,75 @@ select.form-input { cursor: pointer; }
 .plan-range-handle:focus-visible {
   box-shadow: 0 0 0 2px var(--border-focus);
 }
+
+/* Inline plan editor card */
+.run-plan-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.run-plan-select {
+  flex: 1;
+  min-width: 0;
+}
+.run-plan-icon-btn {
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 4px 8px;
+  cursor: pointer;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  line-height: 1;
+  white-space: nowrap;
+}
+.run-plan-icon-btn:hover { color: var(--text-primary); border-color: var(--text-secondary); }
+.run-plan-icon-btn:disabled { opacity: 0.4; cursor: default; }
+.run-plan-editor {
+  margin-top: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-input, #1e1e1e);
+}
+.run-plan-editor-title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+.run-plan-name-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  font-family: inherit;
+  margin-bottom: 10px;
+}
+.run-plan-video-list {
+  max-height: 180px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 4px;
+  margin-bottom: 10px;
+  font-size: var(--text-sm);
+}
+.run-plan-video-list label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 4px;
+  cursor: pointer;
+  border-radius: 3px;
+}
+.run-plan-video-list label:hover { background: var(--hover); }
+.run-plan-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
