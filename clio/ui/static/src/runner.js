@@ -150,7 +150,6 @@ function _stopStaleTimer() {
 
 function syncRunProject() {
   if (_taskSession.resetProject(currentProject())) {
-    cancelRunDayPreview();
     _managedTaskId = null;
     _runActive = false;
     _runLogs = [];
@@ -185,14 +184,6 @@ const stepsKey = () => projectScopedKey('vlog_ui_run_steps');
 const sessionKey = () => projectScopedKey('vlog_ui_run_session');
 const USE_TRANSCRIPTS_KEY = 'vlog_ui_run_use_transcripts';
 
-const RUN_DAY_DEBOUNCE_MS = 300;
-let _runDayPreviewTimer = null;
-
-function cancelRunDayPreview() {
-  if (_runDayPreviewTimer === null) return;
-  clearTimeout(_runDayPreviewTimer);
-  _runDayPreviewTimer = null;
-}
 
 const RUN_STEPS = [
   { key: 'compress' },
@@ -289,9 +280,7 @@ function saveRunSession() {
       project,
       custom: _customRun,
       skipped: [..._guidedSkippedSteps],
-      day: $('run-day')?.value.trim() || _lastRunDay || 'day1',
-      episode: $('run-episode')?.value.trim() || '',
-      all_days: !!$('run-all-days')?.checked,
+      planId: $('run-plan')?.value?.trim() || '',
     }));
   } catch { /* ignore */ }
 }
@@ -301,9 +290,8 @@ function clearRunSession() {
 }
 
 function renderRun() {
-  cancelRunDayPreview();
   syncRunProject();
-  if (!_runActive) _lastRunDay = state.currentDay || 'day1';
+  _lastRunDay = 'day1';
   const pane = $('tab-run');
   _lastRunPreview = null;
   _previewFailed = false;
@@ -606,7 +594,7 @@ function updateRunGuide() {
   const model = currentStageModel();
   renderStageBoard(board, model, stage => {
     if (stage?.output?.steps?.length) {
-      _showRunCompletionTarget(stage.output.steps, _lastRunDay, $('run-all-days')?.checked, stage.output.target);
+      _showRunCompletionTarget(stage.output.steps, _lastRunDay, false, stage.output.target);
     }
   });
   const next = nextIncompleteStage(model, _lastRunPreview);
@@ -697,42 +685,33 @@ function collectRunOptions({ includeUseTranscripts = false } = {}) {
   // in that case their checked boxes are the explicit custom selection.
   const guided = Boolean(document.getElementById('run-custom-steps')) && !_customRun;
   const steps = guided ? guidedStepKeys() : checkedSteps;
+  const planId = $('run-plan')?.value?.trim() || '';
   const options = {
-    day_label: ($('run-day')?.value.trim() || state.currentDay || 'day1'),
+    day_label: 'day1',
     steps,
     overwrite: !!$('run-overwrite')?.checked,
   };
-  if ($('run-all-days')?.checked) {
-    options.all_days = true;
-  }
-  if (!$('run-episode')?.value?.trim() && !options.all_days && state.selectionMode && state.selectedFiles.length > 0) {
-    options.files = state.selectedFiles.slice();
-  }
-  const episodeId = $('run-episode')?.value?.trim();
-  if (episodeId) {
-    options.episode_id = episodeId;
+  if (planId) {
+    // Named plan: scope to the episode's video list
+    options.episode_id = planId;
     options.scope_kind = 'episode';
-    options.scope_id = episodeId;
-  } else if (options.all_days) {
-    options.scope_kind = 'all_days';
-    options.scope_id = options.day_label;
+    options.scope_id = planId;
   } else if (state.selectionMode && state.selectedFiles.length > 0) {
+    // Sidebar multi-select: explicit file list
+    options.files = state.selectedFiles.slice();
     options.scope_kind = 'selection';
-    options.scope_id = options.day_label;
+    options.scope_id = 'day1';
   } else {
-    options.scope_kind = 'capture_day';
-    options.scope_id = options.day_label;
+    // All videos
+    options.all_days = true;
+    options.scope_kind = 'all_days';
+    options.scope_id = 'day1';
   }
-  // The start request omits the field until the user toggles the checkbox so
-  // the backend project config wins. Preview always includes the effective
-  // value to keep its estimate consistent with the page.
   if (includeUseTranscripts || explicitUseTranscripts() !== null) {
     options.use_transcripts = $('run-use-transcripts')?.checked ?? defaultUseTranscripts();
   }
   const contextOverride = $('run-context-override')?.value?.trim();
-  if (contextOverride) {
-    options.context_override = contextOverride;
-  }
+  if (contextOverride) options.context_override = contextOverride;
   return options;
 }
 
@@ -948,7 +927,7 @@ async function startRun(stageSteps) {
       }
     }
     if (!stillCurrent()) return;
-    _lastRunDay = options.day_label;
+    _lastRunDay = 'day1';
     _lastRunAllDays = !!options.all_days;
     _lastRunSteps = options.steps.slice();
     let r;
@@ -1083,7 +1062,7 @@ function receiveManagedTask(task, payload = null, attach = false, options = {}) 
     _completedSteps = [];
   }
   _managedTaskId = task.id;
-  _lastRunDay = task.input_summary?.day_label || task.input_data?.day_label || _lastRunDay;
+  _lastRunDay = 'day1';
   _lastRunSteps = task.input_summary?.steps || task.input_data?.steps || [];
   _lastRunAllDays = !!(task.input_summary?.all_days || task.input_data?.all_days);
   const message = payload?.event?.message;
@@ -1390,7 +1369,8 @@ async function _showRunCompletionTarget(steps, day = _lastRunDay, allDays = fals
   if (!target) return;
   const sidebar = await import('./sidebar.js');
   if (target.entity === 'plan') {
-    const targetDay = allDays ? state.availablePlans?.[0]?.day_label || day : day;
+    const planId = $('run-plan')?.value?.trim() || '';
+    const targetDay = planId || (state.availablePlans?.[0]?.day_label || 'day1');
     await sidebar.selectPlan(targetDay);
     return;
   }
