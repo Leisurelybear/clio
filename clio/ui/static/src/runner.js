@@ -27,6 +27,7 @@ import { buildSkippedDiagnostics, renderProcessingState, renderSkippedDiagnostic
 import { buildRunStageModel, nextIncompleteStage, renderStageBoard, renderCompletionActions } from './runner-stages.js';
 import { resolveRunPhase } from './runner-stage-model.js';
 import { RunTaskSession } from './runner-task-session.js';
+import { renderPlanEditorHtml, savePlan, deletePlan } from './runner-episode-editor.js';
 
 let _lastRunPreview = null;
 let _customRun = false;
@@ -313,10 +314,7 @@ function renderRun() {
   // persisted session may restore an explicit skip or a custom selection.
   _customRun = Boolean(session?.custom);
   _guidedSkippedSteps = new Set(Array.isArray(session?.skipped) ? session.skipped : []);
-  const sessionDay = typeof session?.day === 'string' ? session.day : '';
-  const sessionEpisode = typeof session?.episode === 'string' ? session.episode : '';
-  if (sessionDay && !_runActive) _lastRunDay = sessionDay;
-  const sessionAllDays = Boolean(session?.all_days);
+  const sessionPlanId = typeof session?.planId === 'string' ? session.planId : '';
   const savedUseTrans = explicitUseTranscripts() ?? defaultUseTranscripts();
 
   const stepChecks = RUN_STEPS.map(s => {
@@ -349,22 +347,16 @@ function renderRun() {
       <div class="run-scope-heading">${t('run.scope.heading')}</div>
       <p class="hint">${t('run.scope.hint')}</p>
       <div id="run-scope">
-        <div class="run-scope-row">
-          <label class="run-option">
-            <span class="run-option-label">${t('run.day_label')}</span>
-            <select id="run-day" class="run-option-input">${runCaptureDayOptions(sessionDay || state.currentDay)}</select>
-          </label>
-          <label class="run-option run-option-check">
-            <input type="checkbox" id="run-all-days" ${sessionAllDays ? 'checked' : ''}>
-            <span>${t('run.all_days')}</span>
-          </label>
+        <div class="run-plan-row">
+          <select id="run-plan" class="run-option-input run-plan-select"
+            data-initial-plan="${escapeHtml(sessionPlanId)}">
+            <option value="">${escapeHtml(t('run.plan_all_videos'))}</option>
+          </select>
+          <button type="button" id="btn-plan-new" class="run-plan-icon-btn" title="${escapeHtml(t('run.plan_new'))}">＋</button>
+          <button type="button" id="btn-plan-edit" class="run-plan-icon-btn" title="${escapeHtml(t('run.plan_edit'))}" disabled>✎</button>
+          <button type="button" id="btn-plan-delete" class="run-plan-icon-btn" title="${escapeHtml(t('run.plan_delete'))}" disabled>🗑</button>
         </div>
-        <div class="run-episode-controls">
-          <label class="run-option">
-            <span class="run-option-label">${t('run.episode_label')}</span>
-            <select id="run-episode" class="run-option-input" data-initial-value="${escapeHtml(sessionEpisode)}"><option value="">${t('run.episode_none')}</option></select>
-          </label>
-        </div>
+        <div id="run-plan-editor-container"></div>
       </div>
     </section>
     <section id="run-stage-board" class="run-stage-board"></section>
@@ -406,6 +398,29 @@ function renderRun() {
     <div id="run-task-link" class="run-task-link" hidden></div>
     <div id="run-state-container"></div>
   `;
+  // Wire plan selector and CRUD buttons
+  _loadRunPlans($('run-plan'), sessionPlanId);
+  $('run-plan')?.addEventListener('change', () => {
+    _syncPlanButtons();
+    saveRunSession();
+    refreshRunPreview({ silent: true });
+  });
+  $('btn-plan-new')?.addEventListener('click', () => _openPlanEditor('new', null));
+  $('btn-plan-edit')?.addEventListener('click', () => {
+    const sel = $('run-plan');
+    const ep = (state.episodes || []).find(e => e.id === sel?.value) || null;
+    if (ep) _openPlanEditor('edit', ep);
+  });
+  $('btn-plan-delete')?.addEventListener('click', async () => {
+    const sel = $('run-plan');
+    const ep = (state.episodes || []).find(e => e.id === sel?.value);
+    if (!ep) return;
+    await deletePlan(currentProject(), ep.id, ep.name, state.episodes || [], () => {
+      _loadRunPlans($('run-plan'), '');
+      saveRunSession();
+      refreshRunPreview({ silent: true });
+    });
+  });
   $('btn-run-skip-transcribe').onclick = () => {
     if (_runActive) return;
     const transcribe = pane.querySelector('.run-step-cb[data-step="transcribe"]');
@@ -453,15 +468,6 @@ function renderRun() {
   if (overwriteCb) {
     overwriteCb.addEventListener('change', () => refreshRunPreview({ silent: true }));
   }
-  const allDaysCb = $('run-all-days');
-  if (allDaysCb) {
-    allDaysCb.addEventListener('change', () => {
-      if (allDaysCb.checked && $('run-episode')) $('run-episode').value = '';
-      saveRunSession();
-      toggleDayScopeInputs();
-      refreshRunPreview({ silent: true });
-    });
-  }
 
   $('btn-run-guided').onclick = () => {
     _customRun = false;
@@ -474,28 +480,6 @@ function renderRun() {
     updateRunGuide();
     refreshRunPreview({ silent: true });
   };
-  $('run-day')?.addEventListener('change', () => {
-    if ($('run-episode')?.value) $('run-episode').value = '';
-    saveRunSession();
-    cancelRunDayPreview();
-    _runDayPreviewTimer = setTimeout(() => {
-      _runDayPreviewTimer = null;
-      refreshRunPreview({ silent: true });
-    }, RUN_DAY_DEBOUNCE_MS);
-  });
-  $('run-episode')?.addEventListener('change', () => {
-    const selected = $('run-episode')?.value || '';
-    if (selected && $('run-all-days')) $('run-all-days').checked = false;
-    if (selected && state.selectionMode) {
-      state.selectionMode = false;
-      state.selectedFiles = [];
-      updateRunFilesBadge();
-    }
-    toggleDayScopeInputs();
-    saveRunSession();
-    refreshRunPreview({ silent: true });
-  });
-  loadRunEpisodes();
   $('run-context-override')?.addEventListener('change', () => refreshRunPreview({ silent: true }));
   togglePlanSubOptions();
   updateRunFilesBadge();
@@ -523,17 +507,10 @@ function renderRun() {
   _syncManagedRunTask();
 }
 
-function runCaptureDayOptions(requestedDay) {
-  const days = [...new Set((state.availableDays || []).filter(day => typeof day === 'string' && day.trim()))];
-  if (!days.length) days.push('day1');
-  const selected = days.includes(requestedDay) ? requestedDay : (days.includes(state.currentDay) ? state.currentDay : days[0]);
-  return days.map(day => `<option value="${escapeHtml(day)}"${day === selected ? ' selected' : ''}>${escapeHtml(t('run.capture_day_option', { day }))}</option>`).join('');
-}
-
 function togglePlanSubOptions() {
   const planCb = document.querySelector('.run-step-cb[data-step="plan"]');
   const planVoiceoverCb = document.querySelector('.run-step-cb[data-step="plan_voiceover"]');
-  toggleDayScopeInputs(true);
+  _syncPlanButtons();
   const planSub = document.querySelector('.run-step-plan-sub');
   if (!planSub) return;
   const transcriptsEnabled = planCb?.checked || planVoiceoverCb?.checked || (!planCb && !planVoiceoverCb);
@@ -541,14 +518,67 @@ function togglePlanSubOptions() {
   planSub.querySelectorAll('input, button').forEach(el => el.disabled = !transcriptsEnabled);
 }
 
-function toggleDayScopeInputs(dayEnabledOverride) {
-  const allDaysCb = $('run-all-days');
-  const dayInput = $('run-day');
-  if (!allDaysCb || !dayInput) return;
-  const dayEnabled = dayEnabledOverride ?? true;
-  if (state.selectionMode) allDaysCb.checked = false;
-  allDaysCb.disabled = !dayEnabled || state.selectionMode;
-  dayInput.disabled = !dayEnabled || allDaysCb.checked || Boolean($('run-episode')?.value);
+async function _loadRunPlans(selectEl, initialPlanId) {
+  if (!selectEl || !currentProject()) return;
+  try {
+    const response = await api('GET', '/api/episodes');
+    const episodes = Array.isArray(response?.episodes) ? response.episodes : [];
+    state.episodes = episodes;
+    const allOpt = `<option value="">${escapeHtml(t('run.plan_all_videos'))}</option>`;
+    const episodeOpts = episodes.map(ep =>
+      `<option value="${escapeHtml(ep.id)}">${escapeHtml(ep.name || ep.id)} (${Array.isArray(ep.members) ? ep.members.length : 0})</option>`
+    ).join('');
+    selectEl.innerHTML = allOpt + episodeOpts;
+    const target = initialPlanId || selectEl.dataset.initialPlan || '';
+    if (target && episodes.some(ep => ep.id === target)) selectEl.value = target;
+    _syncPlanButtons();
+  } catch {
+    // Episodes are optional; fall back to all-videos if unavailable.
+  }
+}
+
+function _syncPlanButtons() {
+  const sel = $('run-plan');
+  const hasEpisode = !!(sel?.value);
+  const editBtn = $('btn-plan-edit');
+  const delBtn = $('btn-plan-delete');
+  if (editBtn) editBtn.disabled = !hasEpisode || _runActive;
+  if (delBtn) delBtn.disabled = !hasEpisode || _runActive;
+}
+
+function _openPlanEditor(mode, episode) {
+  const container = $('run-plan-editor-container');
+  if (!container) return;
+  const videos = (state.videos || []).map(v => ({
+    file: v.file,
+    display: v.display_name || v.file.split(/[\\/]/).pop() || v.file,
+  }));
+  container.innerHTML = renderPlanEditorHtml(mode, episode, videos);
+  $('btn-plan-cancel').onclick = _closePlanEditor;
+  $('btn-plan-save').onclick = async () => {
+    const name = $('run-plan-name')?.value?.trim() || '';
+    if (!name) { $('run-plan-name')?.focus(); return; }
+    const existingIds = new Set((state.episodes || []).map(e => e.id));
+    const editingId = $('run-plan-id')?.value || null;
+    if (editingId) existingIds.delete(editingId);
+    const { nameToId, uniqueId } = await import('./runner-episode-editor.js');
+    const baseId = nameToId(name);
+    const id = editingId || uniqueId(baseId, existingIds);
+    const members = [...container.querySelectorAll('.run-plan-video-cb:checked')].map(cb => cb.value);
+    const updated = (state.episodes || []).filter(e => e.id !== id && e.id !== editingId);
+    updated.push({ id, name, members });
+    await savePlan(currentProject(), updated, () => {
+      _closePlanEditor();
+      _loadRunPlans($('run-plan'), id);
+      saveRunSession();
+      refreshRunPreview({ silent: true });
+    });
+  };
+}
+
+function _closePlanEditor() {
+  const container = $('run-plan-editor-container');
+  if (container) container.innerHTML = '';
 }
 
 function getRunButtonText() {
@@ -651,7 +681,7 @@ function updateRunStartButtonState() {
   const btn = $('btn-run-start');
   if (!btn || _runActive) return;
   const noSelection = state.selectionMode && state.selectedFiles.length === 0;
-  toggleDayScopeInputs();
+  _syncPlanButtons();
   _startEnabled = !noSelection;
   if (_runPhase === 'idle') {
     btn.innerHTML = getRunButtonText();
@@ -704,21 +734,6 @@ function collectRunOptions({ includeUseTranscripts = false } = {}) {
     options.context_override = contextOverride;
   }
   return options;
-}
-
-async function loadRunEpisodes() {
-  const select = $('run-episode');
-  if (!select || !currentProject()) return;
-  try {
-    const response = await api('GET', '/api/episodes');
-    const episodes = Array.isArray(response?.episodes) ? response.episodes : [];
-    const current = select.value || select.dataset.initialValue || '';
-    select.innerHTML = `<option value="">${escapeHtml(t('run.episode_none'))}</option>${episodes.map(item =>
-      `<option value="${escapeHtml(item.id || '')}">${escapeHtml(item.name || item.id || '')} (${Array.isArray(item.members) ? item.members.length : 0})</option>`).join('')}`;
-    if (current && episodes.some(item => item.id === current)) select.value = current;
-  } catch {
-    // Episode definitions are optional; the legacy day selector remains usable.
-  }
 }
 
 /** Retry button rendered inside the preview pane failure state. */
