@@ -75,7 +75,8 @@ export function renderPlanEditorHtml(mode, episode, videos) {
  */
 export async function savePlan(projectDir, episodes, onSuccess) {
   try {
-    const response = await api('PUT', `/api/episodes?project_dir=${encodeURIComponent(projectDir)}`, {
+    // api() auto-appends project/project_dir query params from state.
+    const response = await api('PUT', '/api/episodes', {
       version: 1,
       episodes,
     });
