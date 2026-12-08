@@ -19,6 +19,7 @@ vi.mock('../sidebar.js', () => ({
 
 vi.mock('../task-center.js', () => ({
   subscribeTaskEvents: vi.fn(() => () => {}),
+  subscribeTaskStreamStatus: vi.fn(listener => { listener('connected'); return () => {}; }),
   fetchTask: vi.fn(() => Promise.resolve(null)),
 }));
 
