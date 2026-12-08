@@ -84,6 +84,21 @@ def _default_task_store_path() -> Path:
     return root / "Clio" / "task-center.sqlite3"
 
 
+def _migrate_legacy_task_store(legacy: Path, target: Path) -> None:
+    """Copy a pre-user-data-dir task DB once so upgrades keep task history."""
+    try:
+        if target.exists() or not legacy.is_file() or legacy.resolve() == target.resolve():
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        for suffix in ("-wal", "-shm"):
+            side = legacy.with_name(legacy.name + suffix)
+            if side.is_file():
+                shutil.copy2(side, target.with_name(target.name + suffix))
+        shutil.copy2(legacy, target)
+    except OSError as exc:
+        logger.warning("task store migration skipped: %s: %s", type(exc).__name__, exc)
+
+
 @dataclass
 class _ServerState:
     run_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -772,6 +787,10 @@ def build_handler_class(
         task_handler_registrar(task_manager)
     handler_cls._task_manager = task_manager
     handler_cls._task_store_path = _default_task_store_path()
+    _migrate_legacy_task_store(
+        (config_path.parent if config_path is not None else output_dir) / "task-center.sqlite3",
+        handler_cls._task_store_path,
+    )
     handler_cls._task_retention_days = max(0, int(config.server.task_retention_days))
     handler_cls._task_max_terminal_tasks = max(0, int(config.server.task_max_terminal_tasks))
     handler_cls._task_cleanup_interval_sec = max(0, int(config.server.task_cleanup_interval_min)) * 60.0

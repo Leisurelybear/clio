@@ -104,6 +104,15 @@ def _isolate_repo_root_task_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
 
 @pytest.fixture(autouse=True)
+def _isolate_user_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never let tests open the developer's real per-user task database."""
+    home = tmp_path / "_home"
+    monkeypatch.setenv("LOCALAPPDATA", str(home / "AppData" / "Local"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(home / ".local" / "share"))
+    monkeypatch.setenv("HOME", str(home))
+
+
+@pytest.fixture(autouse=True)
 def _clear_binary_and_capture_time_caches() -> Generator[None, None, None]:
     """Keep memoized binary and capture-time lookups from leaking across tests."""
     clear_binary_cache()
