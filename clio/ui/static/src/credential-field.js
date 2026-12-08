@@ -44,7 +44,8 @@ export function attachCredentialFields(root, inventory, onChange = () => {}) {
     const deleteSource = ['dotenv', 'keyring'].includes(entry?.effective_source)
       ? entry.effective_source
       : (inventory.backends.default_source || 'dotenv');
-    status.textContent = `${t(entry?.configured ? 'credentials.configured' : 'credentials.missing')} · ${source}`
+    status.textContent = (entry?.orphaned ? `${t('credentials.orphaned')} · ` : '')
+      + `${t(entry?.configured ? 'credentials.configured' : 'credentials.missing')} · ${source}`
       + (entry?.shadowed_sources?.length ? ` · ${t('credentials.shadowed')}: ${entry.shadowed_sources.join(', ')}` : '');
     let timer;
     let disposed = false;
@@ -108,6 +109,13 @@ export function attachCredentialFields(root, inventory, onChange = () => {}) {
       await onChange(result);
     });
     field.querySelector('[data-credential-delete]').onclick = () => run(async () => {
+      if (entry?.orphaned) {
+        if (!await confirmDialog(t('credentials.delete_orphan_confirm'), { danger: true })) return;
+        const result = await api('DELETE', `/api/credentials/${encodeURIComponent(id)}?scope=all&confirmed=true`);
+        if (!result?.ok) throw new Error();
+        await onChange(result);
+        return;
+      }
       if (!await confirmDialog(t('credentials.delete_confirm'), { danger: true })) return;
       const result = await api('PUT', `/api/credentials/${encodeURIComponent(id)}`, { value: '', source: deleteSource, confirmed: true });
       if (!result?.ok) throw new Error();

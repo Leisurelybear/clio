@@ -116,6 +116,16 @@ describe('credential fields', () => {
     }));
   });
 
+  it('purges every store for an orphaned credential', async () => {
+    const orphanInventory = { ...inventory, credentials: [{ ...inventory.credentials[0], orphaned: true, consumers: [] }] };
+    api.mockResolvedValue({ ok: true, removed: true });
+    const root = mount(orphanInventory);
+    expect(root.textContent).toContain('未被使用');
+    root.querySelector('[data-credential-delete]').click();
+    await vi.waitFor(() => expect(api).toHaveBeenCalledWith('DELETE', '/api/credentials/gemini_api_key?scope=all&confirmed=true'));
+    expect(api.mock.calls.some(([method]) => method === 'PUT')).toBe(false);
+  });
+
   it('creates metadata only for a new credential', async () => {
     api.mockResolvedValueOnce({ ...inventory, credentials: [] }).mockResolvedValueOnce({ ok: true });
     await saveCredential('test_key', 'secret', { label: 'test' });

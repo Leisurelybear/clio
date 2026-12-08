@@ -30,6 +30,23 @@ export function configSaveStatusForTab(tab, invalidate = []) {
   };
 }
 
+/** Purge credentials of providers deleted with "also delete key"; runs only after a successful global save. */
+export async function purgePendingCredentials() {
+  const refs = [...(state.pendingCredentialPurges || [])];
+  state.pendingCredentialPurges = new Set();
+  for (const ref of refs) {
+    try {
+      const r = await api('DELETE', `/api/credentials/${encodeURIComponent(ref)}?scope=all&confirmed=true`);
+      if (!r?.ok) throw new Error();
+      if (r.remaining_sources?.length) {
+        addToast(t('credentials.purge_remaining', { sources: r.remaining_sources.join(', ') }), 'warning', undefined, { persist: false });
+      }
+    } catch {
+      addToast(t('credentials.purge_failed', { id: ref }), 'warning', undefined, { persist: false });
+    }
+  }
+}
+
 /** Apply `ui.language` from a freshly saved global config without a reload. */
 export function applySavedConfigLanguage(config = state.configGlobal) {
   const next = config?.ui?.language;
@@ -118,7 +135,10 @@ export async function saveEditorPlan(options = {}) {
       if (r.error) throw new Error(r.error);
       if (generation !== _saveGeneration) return;
       clearDirty();
-      if (ct === 'global') applySavedConfigLanguage();
+      if (ct === 'global') {
+        applySavedConfigLanguage();
+        await purgePendingCredentials();
+      }
       const status = configSaveStatusForTab(ct, r.invalidate);
       setStatus(status.message, status.level);
       addToast(status.message, status.level === 'ok' ? 'success' : 'warning', undefined, { persist: false });

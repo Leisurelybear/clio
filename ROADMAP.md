@@ -210,6 +210,16 @@ reproduced five defects; all five are fixed with focused regressions:
 - `[x]` Preserve effective credential selection during explicit-source migration (CMR-04).
 - `[x]` Roll back backend mutations when metadata persistence fails (CMR-05).
 
+### Credential cleanup on provider deletion (2026-12-08)
+
+- `[x]` Purge an unshared provider credential (keyring, dotenv, metadata) when the provider is deleted
+  with `purge_credential=true`; shared credentials are retained.
+- `[x]` Add `DELETE /api/credentials/{id}?scope=all` to purge every writable store and drop metadata;
+  credentials still in use are rejected with 409. Read-only environment values are reported.
+- `[x]` Surface orphaned dotenv `*_API_KEY` entries and unused metadata as `orphaned` in the inventory.
+- `[x]` UI: optional "also delete key" confirmation on provider delete (applied after a successful
+  global save) and whole-credential deletion for orphaned entries in the credential panel.
+
 The reviewed commits contain no detected real keys. A separately identified historical key from
 2026-06-10 remains reachable; confirm revocation before considering any authorized history cleanup.
 

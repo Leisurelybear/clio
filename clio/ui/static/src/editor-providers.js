@@ -1034,7 +1034,15 @@ export function attachProviderListHandlers(pane, providersObj, reRender = () => 
       } else {
         if (!(await confirmDialog(t('settings.provider.delete_confirm', { name }), { danger: true }))) return;
       }
+      const ref = providersObj[name]?.credential_ref || providerEnvName(name).toLowerCase();
+      const shared = Object.entries(providersObj).some(([other, p]) => other !== name
+        && (p?.credential_ref || providerEnvName(other).toLowerCase()) === ref);
+      const purge = !shared && await confirmDialog(t('settings.provider.delete_credential_confirm', { name }), { danger: true });
       delete providersObj[name];
+      if (purge) {
+        state.pendingCredentialPurges ||= new Set();
+        state.pendingCredentialPurges.add(ref);
+      }
       markDirty();
       reRender();
     };
