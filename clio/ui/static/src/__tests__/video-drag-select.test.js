@@ -187,3 +187,62 @@ describe('initVideoDragSelect', () => {
     expect(commit).not.toHaveBeenCalled();
   });
 });
+
+describe('initVideoDragSelect with a scrolling list', () => {
+  let handle;
+
+  afterEach(() => {
+    handle?.destroy();
+    handle = null;
+  });
+
+  function dispatch(type, target, x, y) {
+    target.dispatchEvent(new MouseEvent(type, {
+      bubbles: true, cancelable: true, button: 0, clientX: x, clientY: y,
+    }));
+  }
+
+  it('keeps the drag origin anchored to content when the list scrolls mid-drag', () => {
+    document.body.innerHTML = `
+      <ul id="video-list" style="overflow-y: auto">
+        <li class="video-item"><input type="checkbox" class="video-checkbox" data-file="a.mp4"></li>
+        <li class="video-item"><input type="checkbox" class="video-checkbox" data-file="b.mp4"></li>
+        <li class="video-item"><input type="checkbox" class="video-checkbox" data-file="c.mp4"></li>
+      </ul>
+    `;
+    const list = document.getElementById('video-list');
+    let scrollTop = 0;
+    Object.defineProperty(list, 'scrollTop', { configurable: true, get: () => scrollTop, set: (v) => { scrollTop = v; } });
+    Object.defineProperty(list, 'scrollLeft', { configurable: true, get: () => 0, set: () => {} });
+    Object.defineProperty(list, 'scrollHeight', { configurable: true, get: () => 1000 });
+    Object.defineProperty(list, 'clientHeight', { configurable: true, get: () => 100 });
+    // Tall viewport bounds so edge auto-scroll never kicks in.
+    list.getBoundingClientRect = () => ({ left: 0, top: -1000, right: 200, bottom: 1000, width: 200, height: 2000 });
+    Array.from(list.querySelectorAll('.video-item')).forEach((li, index) => {
+      li.getBoundingClientRect = () => {
+        const top = index * 40 - scrollTop;
+        return { left: 0, top, right: 200, bottom: top + 40, width: 200, height: 40 };
+      };
+    });
+    const commit = vi.fn();
+    handle = initVideoDragSelect({ list, enabled: () => true, selected: () => [], commit });
+
+    dispatch('mousedown', list, 10, 5);
+    dispatch('mousemove', window, 10, 30);
+    expect(document.querySelector('[data-file="a.mp4"]').checked).toBe(true);
+    expect(document.querySelector('[data-file="b.mp4"]').checked).toBe(false);
+
+    // Wheel-scroll the list by one row while the mouse stays put.
+    list.scrollTop = 40;
+    list.dispatchEvent(new Event('scroll'));
+
+    // Origin moved up with the content: 5 - 40 = -35.
+    expect(document.querySelector('.video-drag-box').style.top).toBe('-35px');
+    expect(document.querySelector('[data-file="a.mp4"]').checked).toBe(true);
+    expect(document.querySelector('[data-file="b.mp4"]').checked).toBe(true);
+    expect(document.querySelector('[data-file="c.mp4"]').checked).toBe(false);
+
+    dispatch('mouseup', window, 10, 30);
+    expect(commit).toHaveBeenCalledWith(['a.mp4', 'b.mp4']);
+  });
+});

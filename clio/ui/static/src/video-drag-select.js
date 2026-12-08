@@ -55,7 +55,7 @@ export function selectionFromDrag(items, rect, { base = [], additive = false } =
 }
 
 function _scrollParent(el) {
-  let node = el?.parentElement || null;
+  let node = el || null;
   while (node && node !== document.body) {
     const style = getComputedStyle(node);
     if (/(auto|scroll)/.test(style.overflowY || '') && node.scrollHeight > node.clientHeight) return node;
@@ -118,9 +118,17 @@ export function initVideoDragSelect({
     return box;
   };
 
+  /** Drag origin in viewport coords, shifted by how far the scroller moved since mousedown. */
+  const startPoint = () => {
+    if (!drag) return { x: 0, y: 0 };
+    const dy = drag.scroller ? drag.scroller.scrollTop - drag.startScrollTop : 0;
+    const dx = drag.scroller ? drag.scroller.scrollLeft - drag.startScrollLeft : 0;
+    return { x: drag.start.x - dx, y: drag.start.y - dy };
+  };
+
   const updateBox = () => {
     if (!drag?.box) return;
-    const rect = normalizeDragRect(drag.start, drag.current);
+    const rect = normalizeDragRect(startPoint(), drag.current);
     Object.assign(drag.box.style, {
       left: `${rect.left}px`,
       top: `${rect.top}px`,
@@ -131,7 +139,9 @@ export function initVideoDragSelect({
 
   const previewHits = () => {
     if (!drag?.moved) return [];
-    const rect = normalizeDragRect(drag.start, drag.current);
+    // Rows move when the list scrolls mid-drag; re-measure before hit-testing.
+    for (const item of drag.items) item.rect = item.el.getBoundingClientRect();
+    const rect = normalizeDragRect(startPoint(), drag.current);
     const files = selectionFromDrag(drag.items, rect, {
       base: drag.base,
       additive: drag.additive,
@@ -174,6 +184,7 @@ export function initVideoDragSelect({
     }
     if (delta) {
       drag.scroller.scrollTop += delta;
+      updateBox();
       previewHits();
     }
     drag.raf = requestAnimationFrame(autoScrollTick);
@@ -183,6 +194,7 @@ export function initVideoDragSelect({
     window.removeEventListener('mousemove', onMouseMove);
     window.removeEventListener('mouseup', onMouseUp);
     document.removeEventListener('keydown', onKeyDown);
+    window.removeEventListener('scroll', onScroll, true);
     stopAutoScroll();
     document.body.classList.remove('video-drag-active');
   };
@@ -221,14 +233,17 @@ export function initVideoDragSelect({
     if (!enabled?.() || e.button !== 0) return;
     if (_isInteractive(e.target)) return;
     const original = (selected?.() || []).slice();
+    const scroller = _scrollParent(el);
     drag = {
       start: { x: e.clientX, y: e.clientY },
+      startScrollTop: scroller ? scroller.scrollTop : 0,
+      startScrollLeft: scroller ? scroller.scrollLeft : 0,
       current: { x: e.clientX, y: e.clientY },
       original,
       base: (e.ctrlKey || e.metaKey) ? original : [],
       additive: !!(e.ctrlKey || e.metaKey),
       items: collectItems(),
-      scroller: _scrollParent(el),
+      scroller,
       moved: false,
       box: null,
       pending: null,
@@ -237,6 +252,14 @@ export function initVideoDragSelect({
     window.addEventListener('mousemove', onMouseMove);
     window.addEventListener('mouseup', onMouseUp);
     document.addEventListener('keydown', onKeyDown);
+    // Capture phase: element scroll events don't bubble.
+    window.addEventListener('scroll', onScroll, true);
+  }
+
+  function onScroll() {
+    if (!drag?.moved) return;
+    updateBox();
+    previewHits();
   }
 
   function onMouseMove(e) {
