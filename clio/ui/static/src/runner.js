@@ -540,6 +540,7 @@ function _openPlanEditor(mode, episode) {
   const videos = (state.videos || []).map(v => ({
     file: v.file,
     display: v.display_name || v.file.split(/[\\/]/).pop() || v.file,
+    title: v.title || '',
   }));
   container.innerHTML = renderPlanEditorHtml(mode, episode, videos);
   $('btn-plan-cancel').onclick = _closePlanEditor;

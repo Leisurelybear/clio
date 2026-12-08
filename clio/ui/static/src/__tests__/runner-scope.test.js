@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { nameToId, uniqueId } from '../runner-episode-editor.js';
+import { nameToId, uniqueId, renderPlanEditorHtml } from '../runner-episode-editor.js';
 
 import { vi, beforeEach } from 'vitest';
 
@@ -63,6 +63,22 @@ describe('uniqueId', () => {
   });
   it('increments until free', () => {
     expect(uniqueId('plan', new Set(['plan', 'plan-2', 'plan-3']))).toBe('plan-4');
+  });
+});
+
+describe('renderPlanEditorHtml — video summaries', () => {
+  it('shows each video title next to its name, escaped', () => {
+    const html = renderPlanEditorHtml('new', null, [
+      { file: 'A.MP4', display: 'A.MP4', title: 'Eiffel <Tower> at dusk' },
+      { file: 'B.MP4', display: 'B.MP4', title: '' },
+    ]);
+    const root = document.createElement('div');
+    root.innerHTML = html;
+    const rows = root.querySelectorAll('.run-plan-video-list label');
+    expect(rows).toHaveLength(2);
+    expect(rows[0].querySelector('.run-plan-video-title')?.textContent).toBe('Eiffel <Tower> at dusk');
+    expect(rows[0].querySelector('.run-plan-video-title script, .run-plan-video-title tower')).toBeNull();
+    expect(rows[1].querySelector('.run-plan-video-title')).toBeNull();
   });
 });
 

@@ -34,16 +34,22 @@ export function uniqueId(base, existing) {
  *
  * @param {'new'|'edit'} mode
  * @param {{id:string,name:string,members:string[]}|null} episode  null for new
- * @param {{file:string,display:string}[]} videos  all project videos
+ * @param {{file:string,display:string,title?:string}[]} videos  all project videos
  */
 export function renderPlanEditorHtml(mode, episode, videos) {
   const memberSet = new Set(episode?.members || []);
   const videoRows = videos.map(v => {
     const checked = memberSet.has(v.file) || memberSet.has(v.display)
       ? ' checked' : '';
+    const titleHtml = v.title
+      ? `<span class="run-plan-video-title" title="${escapeHtml(v.title)}">${escapeHtml(v.title)}</span>`
+      : '';
     return `<label>
       <input type="checkbox" class="run-plan-video-cb" value="${escapeHtml(v.file)}"${checked}>
-      ${escapeHtml(v.display)}
+      <span class="run-plan-video-text">
+        <span class="run-plan-video-name">${escapeHtml(v.display)}</span>
+        ${titleHtml}
+      </span>
     </label>`;
   }).join('');
   const title = mode === 'new' ? t('run.plan_new') : t('run.plan_edit');

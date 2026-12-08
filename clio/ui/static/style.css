@@ -3847,6 +3847,18 @@ select.form-input { cursor: pointer; }
   border-radius: 3px;
 }
 .run-plan-video-list label:hover { background: var(--hover); }
+.run-plan-video-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.run-plan-video-title {
+  color: var(--text-secondary);
+  font-size: var(--text-xs, 11px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .run-plan-actions {
   display: flex;
   gap: 8px;
