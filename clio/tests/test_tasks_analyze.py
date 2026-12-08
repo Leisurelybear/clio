@@ -96,6 +96,30 @@ def _cache_fields(
     }
 
 
+def _current_window_hash(cfg: AppConfig, compressed: Path) -> str:
+    from clio.tasks.analyze import _analysis_lineage_components
+
+    components = _analysis_lineage_components(cfg, None, None, "", multi_window=True, compressed=compressed)
+    return components["window"]
+
+
+def _multiwindow_cache_fields(cfg: AppConfig, compressed: Path, *, legacy_window: bool) -> dict[str, object]:
+    from clio.tasks.analyze import (
+        _analysis_lineage_components,
+        _legacy_window_component_hash,
+        _lineage_fingerprint_from_components,
+    )
+
+    components = _analysis_lineage_components(cfg, None, None, "", multi_window=True, compressed=compressed)
+    if legacy_window:
+        components = dict(components)
+        components["window"] = _legacy_window_component_hash(cfg, None, multi_window=True)
+    return {
+        "_lineage": _lineage_fingerprint_from_components(components),
+        "_lineage_components": components,
+    }
+
+
 def test_window_call_writes_matching_transcript_slice_to_analysis(monkeypatch, tmp_path: Path):
     from clio.tasks.analyze import _window_one_call
 
@@ -283,13 +307,17 @@ def test_analysis_cache_status_does_not_accept_legacy_without_confirmation(tmp_p
     assert status.reasons == ("legacy",)
 
 
-def test_window_summary_lineage_changes_only_when_multi_window(tmp_path: Path):
+def test_window_summary_lineage_ignores_refine_text_but_tracks_video_analyze(tmp_path: Path):
+    """The summary text model must not invalidate the expensive video analysis."""
     from clio.config import TaskConfig
     from clio.tasks.analyze import _analysis_lineage_fingerprint
 
     cfg = _cfg(tmp_path)
     ai = cast(Any, cfg.ai)
-    ai.tasks = {"refine_text": TaskConfig(provider="text", model="model-a")}
+    ai.tasks = {
+        "refine_text": TaskConfig(provider="text", model="model-a"),
+        "video_analyze": TaskConfig(provider="text", model="model-a"),
+    }
     ai.providers = {"text": SimpleNamespace(type="openai", base_url="", max_tokens=0)}
     single_before = _analysis_lineage_fingerprint(cfg)
     multi_before = _analysis_lineage_fingerprint(cfg, multi_window=True)
@@ -297,7 +325,177 @@ def test_window_summary_lineage_changes_only_when_multi_window(tmp_path: Path):
     cfg.ai.tasks["refine_text"] = TaskConfig(provider="text", model="model-b")
 
     assert _analysis_lineage_fingerprint(cfg) == single_before
+    assert _analysis_lineage_fingerprint(cfg, multi_window=True) == multi_before
+
+    # A real video-analysis input change must still invalidate the cache.
+    cfg.ai.tasks["video_analyze"] = TaskConfig(provider="text", model="model-c")
+    assert _analysis_lineage_fingerprint(cfg) != single_before
     assert _analysis_lineage_fingerprint(cfg, multi_window=True) != multi_before
+
+
+def test_old_multiwindow_cache_survives_refine_text_model_change(tmp_path: Path):
+    from clio.analyze_windows import build_analyze_windows
+    from clio.config import TaskConfig
+    from clio.tasks.analyze import analysis_cache_status
+
+    cfg = _cfg(tmp_path)
+    original = _add_original(cfg, "GL010695.mp4")
+    compressed = cfg.compressed_dir / "001_GL010695.mp4"
+    compressed.write_bytes(b"video")
+    ai = cast(Any, cfg.ai)
+    ai.tasks = {
+        "refine_text": TaskConfig(provider="text", model="old-summary"),
+        "video_analyze": TaskConfig(provider="text", model="video"),
+    }
+    ai.providers = {"text": SimpleNamespace(type="openai", base_url="", max_tokens=0)}
+    fields = _multiwindow_cache_fields(cfg, compressed, legacy_window=True)
+    cache_path = cfg.texts_dir / "001_Cached.json"
+    cache_path.write_text(
+        json.dumps(
+            {
+                "title": "Cached",
+                "source_file": original.name,
+                "analyze_windows": [
+                    {"i": window.index, "start_sec": window.start_sec, "end_sec": window.end_sec}
+                    for window in build_analyze_windows(2000.0, 15, 20)
+                ],
+                **fields,
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg.analyze.skip_existing = True
+    ai.tasks["refine_text"] = TaskConfig(provider="text", model="new-summary")
+
+    status = analysis_cache_status(
+        cfg,
+        compressed,
+        original,
+        "001",
+        overwrite=False,
+        context_override=None,
+        task_prompts=None,
+        duration_sec=2000.0,
+        use_transcripts=True,
+    )
+    assert status.accepted
+    assert status.reasons == ()
+
+
+def test_multiwindow_legacy_window_component_stays_accepted(tmp_path: Path):
+    from clio.tasks.analyze import analysis_cache_status, reanalyze_if_needed
+
+    cfg = _cfg(tmp_path)
+    original = _add_original(cfg, "GL010695.mp4")
+    compressed = cfg.compressed_dir / "001_GL010695.mp4"
+    compressed.write_bytes(b"video")
+    fields = _multiwindow_cache_fields(cfg, compressed, legacy_window=True)
+    (cfg.texts_dir / "001_Legacy.json").write_text(
+        json.dumps({"title": "Legacy", "source_file": original.name, **fields}), encoding="utf-8"
+    )
+    cfg.analyze.skip_existing = True
+
+    status = analysis_cache_status(
+        cfg,
+        compressed,
+        original,
+        "001",
+        overwrite=False,
+        context_override=None,
+        task_prompts=None,
+        duration_sec=2000.0,
+        use_transcripts=True,
+    )
+    assert status.accepted
+    assert status.legacy is False
+    assert (
+        reanalyze_if_needed(cfg, compressed, original, idx_str="001", duration_sec=2000.0, use_transcripts=True)
+        is False
+    )
+
+
+def test_refine_text_change_keeps_new_format_multiwindow_accepted(tmp_path: Path):
+    from clio.config import TaskConfig
+    from clio.tasks.analyze import reanalyze_if_needed
+
+    cfg = _cfg(tmp_path)
+    original = _add_original(cfg, "GL010695.mp4")
+    compressed = cfg.compressed_dir / "001_GL010695.mp4"
+    compressed.write_bytes(b"video")
+    ai = cast(Any, cfg.ai)
+    ai.tasks = {"refine_text": TaskConfig(provider="text", model="model-a")}
+    ai.providers = {"text": SimpleNamespace(type="openai", base_url="", max_tokens=0)}
+    fields = _multiwindow_cache_fields(cfg, compressed, legacy_window=False)
+    (cfg.texts_dir / "001_Cached.json").write_text(
+        json.dumps({"title": "Cached", "source_file": original.name, **fields}), encoding="utf-8"
+    )
+    cfg.analyze.skip_existing = True
+
+    ai.tasks["refine_text"] = TaskConfig(provider="text", model="model-b")
+    assert (
+        reanalyze_if_needed(cfg, compressed, original, idx_str="001", duration_sec=2000.0, use_transcripts=True)
+        is False
+    )
+
+
+def test_multiwindow_stored_window_mismatch_still_invalidates(tmp_path: Path):
+    from clio.tasks.analyze import analysis_cache_status
+
+    cfg = _cfg(tmp_path)
+    original = _add_original(cfg, "GL010695.mp4")
+    compressed = cfg.compressed_dir / "001_GL010695.mp4"
+    compressed.write_bytes(b"video")
+    fields = _multiwindow_cache_fields(cfg, compressed, legacy_window=False)
+    (cfg.texts_dir / "001_Cached.json").write_text(
+        json.dumps({"title": "Cached", "source_file": original.name, **fields}), encoding="utf-8"
+    )
+    cfg.analyze.skip_existing = True
+    cfg.analyze.window_max_min = 12
+
+    status = analysis_cache_status(
+        cfg,
+        compressed,
+        original,
+        "001",
+        overwrite=False,
+        context_override=None,
+        task_prompts=None,
+        duration_sec=2000.0,
+        use_transcripts=True,
+    )
+    assert not status.accepted
+    assert "window" in status.reasons
+
+
+def test_legacy_window_json_migrates_without_reanalysis(monkeypatch, tmp_path: Path):
+    cfg = _cfg(tmp_path)
+    _add_original(cfg, "GL010695.mp4")
+    compressed = cfg.compressed_dir / "001_GL010695.mp4"
+    compressed.write_bytes(b"video")
+    fields = _multiwindow_cache_fields(cfg, compressed, legacy_window=True)
+    cache_path = cfg.texts_dir / "001_Legacy.json"
+    cache_path.write_text(json.dumps({"title": "Legacy", "source_file": "GL010695.mp4", **fields}), encoding="utf-8")
+    legacy_components = cast(dict[str, str], fields["_lineage_components"])
+    assert legacy_components["window"] != _current_window_hash(cfg, compressed)
+
+    _common_mocks(monkeypatch)
+    monkeypatch.setattr("clio.tasks.analyze.get_duration_sec", lambda *a, **kw: 2000.0)
+    analyze_called = False
+
+    def _analyze(*a, **kw):
+        nonlocal analyze_called
+        analyze_called = True
+        return {"title": "Fresh"}
+
+    monkeypatch.setattr("clio.tasks.analyze.analyze_video", _analyze)
+    cfg.analyze.skip_existing = True
+
+    run_analyze_all(cfg)
+
+    stamped = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert analyze_called is False
+    assert stamped["title"] == "Legacy"
+    assert stamped["_lineage_components"]["window"] == _current_window_hash(cfg, compressed)
 
 
 def test_analysis_logs_timeline_coverage(monkeypatch, tmp_path: Path, capsys):

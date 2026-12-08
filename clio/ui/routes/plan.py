@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from clio.artifact_guard import backup_artifacts, mark_user_edited
 from clio.config import load_config
+from clio.episodes import EpisodeValidationError, load_episode_catalog, save_episode_catalog
 from clio.i18n import t
 from clio.pipeline import run_cut_all
 from clio.plan_model import Plan
@@ -136,6 +137,26 @@ def handle_get_plans(handler: HandlerProtocol, qs: dict[str, Any]) -> None:
             if day_label:
                 plans.append({"day_label": day_label, "path": str(p)})
     handler._send_json({"plans": plans})
+
+
+def handle_get_episodes(handler: HandlerProtocol, qs: dict[str, Any]) -> None:
+    """Return project-defined multi-membership episode collections."""
+    proj_dir = handler._resolve_project_dir(qs)
+    try:
+        catalog = load_episode_catalog(proj_dir)
+    except EpisodeValidationError as exc:
+        return handler._send_json({"ok": False, "error": str(exc)}, 400)
+    handler._send_json({"ok": True, **catalog.to_dict()})
+
+
+def handle_put_episodes(handler: HandlerProtocol, qs: dict[str, Any], obj: dict) -> None:
+    """Replace the project episode manifest atomically."""
+    proj_dir = handler._resolve_project_dir(qs)
+    try:
+        catalog = save_episode_catalog(proj_dir, obj)
+    except EpisodeValidationError as exc:
+        return handler._send_json({"ok": False, "error": str(exc)}, 400)
+    handler._send_json({"ok": True, **catalog.to_dict()})
 
 
 def handle_get_plan(handler: HandlerProtocol, qs: dict[str, Any]) -> None:

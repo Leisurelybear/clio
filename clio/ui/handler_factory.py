@@ -361,6 +361,10 @@ class _RequestHandler(BaseHTTPRequestHandler, HandlerProtocol):
             if source in ("bearer", "query"):
                 self._pending_auth_cookie = self.__class__._api_token
             return True
+        # An unauthenticated POST/PUT may still have an unread request body.
+        # Close the HTTP/1.1 connection so those bytes cannot be parsed as the
+        # next request line (which otherwise surfaces as a misleading 400).
+        self.close_connection = True
         self._send_json({"error": t("api.unauthorized")}, 401)
         return False
 
@@ -374,6 +378,10 @@ class _RequestHandler(BaseHTTPRequestHandler, HandlerProtocol):
             error = None
         if error is None:
             return True
+        # The request body is intentionally not parsed before session checks.
+        # Close on rejection so an HTTP/1.1 client cannot reuse this socket
+        # with the unread body still in the input buffer.
+        self.close_connection = True
         self._send_json({"error": t(error)}, 403)
         return False
 

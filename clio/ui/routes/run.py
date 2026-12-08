@@ -22,6 +22,7 @@ from clio.pipeline import (
     should_skip_transcribe,
 )
 from clio.progress import ProgressTracker
+from clio.scope import resolve_scope
 from clio.task_center.executor import TaskHandlerNotRegisteredError, project_artifact_key
 from clio.task_center.manager import TaskAlreadyRunningError, TaskManager
 from clio.task_center.models import TaskKind, TaskStatus
@@ -32,6 +33,7 @@ from clio.tasks.plan import plan_overwrite_confirmation_required
 from clio.tasks.transcribe import find_compressed_videos_for_original, run_transcribe_one
 from clio.ui.services.file_service import _find_original_for_compressed, _find_texts_dirs, _is_safe_basename
 from clio.ui.services.project_service import _project_output_dir, collect_allowed_project_paths
+from clio.ui.services.run_manifest import run_manifest_fingerprint
 from clio.ui.services.run_preview import (
     analysis_rerun_risk,
     artifact_overwrite_paths,
@@ -173,6 +175,9 @@ def _prepare_pipeline_retry(task, cfg=None, *, confirm: bool = False) -> dict[st
         confirm_analysis_rerun=confirmed,
         context_override=None,
         task_prompts=None,
+        episode_id=data.get("episode_id"),
+        scope_kind=data.get("scope_kind"),
+        scope_id=data.get("scope_id"),
     )
     error = _run_start_confirmation_error(options)
     if error:
@@ -243,6 +248,9 @@ def _run_pipeline_task(context) -> dict[str, Any]:
             context_override=input_data.get("context_override"),
             task_prompts=input_data.get("task_prompts"),
             strict=True,
+            episode_id=input_data.get("episode_id"),
+            scope_kind=input_data.get("scope_kind"),
+            scope_id=input_data.get("scope_id"),
         )
     except TaskCancelled:
         tracker.cancelled(t("task.cancelled"))
@@ -484,6 +492,10 @@ class _RunStartOptions:
     confirm_analysis_rerun: bool
     context_override: str | None
     task_prompts: dict[str, str] | None
+    episode_id: str | None = None
+    scope_kind: str | None = None
+    scope_id: str | None = None
+    manifest_fingerprint: str | None = None
 
     @property
     def selected_steps(self) -> list[str]:
@@ -586,6 +598,10 @@ def _parse_run_start_options(
     if not isinstance(day_label, str) or not _is_safe_basename(day_label):
         handler._send_json({"ok": False, "error": "invalid day_label"}, 400)
         return None
+    episode_id = obj.get("episode_id")
+    if episode_id is not None and (not isinstance(episode_id, str) or not _is_safe_basename(episode_id)):
+        handler._send_json({"ok": False, "error": "invalid episode_id"}, 400)
+        return None
     proj_dir, config_path, cfg, cfg_error = _resolve_run_start_project(handler, qs, obj)
     if cfg_error or proj_dir is None or cfg is None:
         handler._send_json({"ok": False, "error": cfg_error}, 400)
@@ -607,12 +623,34 @@ def _parse_run_start_options(
     if error:
         handler._send_json({"ok": False, "error": error}, 400)
         return None
-    if all_days and files_list is not None:
-        handler._send_json(
-            {"ok": False, "error": "all_days cannot be combined with an explicit file selection"},
-            400,
-        )
+    scope_kind = obj.get("scope_kind")
+    scope_id = obj.get("scope_id")
+    if scope_kind is not None and scope_kind not in {"capture_day", "episode", "selection", "all_days"}:
+        handler._send_json({"ok": False, "error": "invalid scope_kind"}, 400)
         return None
+    if scope_id is not None and (not isinstance(scope_id, str) or not _is_safe_basename(scope_id)):
+        handler._send_json({"ok": False, "error": "invalid scope_id"}, 400)
+        return None
+    if episode_id:
+        scope_kind = "episode"
+        scope_id = episode_id
+    try:
+        scope = resolve_scope(
+            cfg,
+            kind=scope_kind,
+            scope_id=scope_id,
+            day_label=day_label,
+            files=files_list,
+            all_days=bool(all_days),
+        )
+    except ValueError as exc:
+        handler._send_json({"ok": False, "error": str(exc)}, 400)
+        return None
+    day_label = scope.day_label
+    files_list = list(scope.files) if scope.files is not None else None
+    all_days = scope.all_days
+    if scope.kind == "episode":
+        episode_id = scope.scope_id
     overwrite, error = _bool_field(obj, "overwrite")
     if error:
         handler._send_json({"ok": False, "error": error}, 400)
@@ -641,11 +679,18 @@ def _parse_run_start_options(
     if error:
         handler._send_json({"ok": False, "error": error}, 400)
         return None
+    manifest_fingerprint = obj.get("manifest_fingerprint")
+    if manifest_fingerprint is not None and (
+        not isinstance(manifest_fingerprint, str) or len(manifest_fingerprint) != 64
+    ):
+        handler._send_json({"ok": False, "error": "manifest_fingerprint must be a sha256 digest"}, 400)
+        return None
     return _RunStartOptions(
         proj_dir=proj_dir,
         config_path=config_path,
         cfg=cfg,
         day_label=day_label,
+        episode_id=episode_id,
         steps=steps,
         files_list=files_list,
         all_days=bool(all_days),
@@ -656,6 +701,9 @@ def _parse_run_start_options(
         confirm_analysis_rerun=bool(confirm_analysis_rerun),
         context_override=context_override,
         task_prompts=task_prompts,
+        scope_kind=scope.kind,
+        scope_id=scope.scope_id,
+        manifest_fingerprint=manifest_fingerprint,
     )
 
 
@@ -747,6 +795,28 @@ def _run_start_confirmation_error(options: _RunStartOptions) -> tuple[dict[str, 
 
 
 def _submit_run_start(handler: HandlerProtocol, options: _RunStartOptions) -> None:
+    current_manifest = run_manifest_fingerprint(
+        options.cfg,
+        steps=options.selected_steps,
+        day_label=options.day_label,
+        all_days=options.all_days,
+        files=options.files_list,
+        episode_id=options.episode_id,
+        scope_kind=options.scope_kind,
+        scope_id=options.scope_id,
+        use_transcripts=options.cfg.plan.use_transcripts,
+    )
+    if options.manifest_fingerprint is not None and options.manifest_fingerprint != current_manifest:
+        handler._send_json(
+            {
+                "ok": False,
+                "code": "run_manifest_changed",
+                "error": t("task.run_manifest_changed"),
+                "manifest_fingerprint": current_manifest,
+            },
+            409,
+        )
+        return
     preflight = preflight_config_media_deps(
         options.cfg,
         required=media_dependencies_for_steps(options.steps),
@@ -767,6 +837,9 @@ def _submit_run_start(handler: HandlerProtocol, options: _RunStartOptions) -> No
         "config_path": str(options.config_path) if options.config_path is not None else None,
         "project_dir": project_id,
         "day_label": options.day_label,
+        "episode_id": options.episode_id,
+        "scope_kind": options.scope_kind,
+        "scope_id": options.scope_id,
         "steps": options.steps,
         "files": options.files_list,
         "all_days": options.all_days,
@@ -777,12 +850,16 @@ def _submit_run_start(handler: HandlerProtocol, options: _RunStartOptions) -> No
         "confirm_analysis_rerun": options.confirm_analysis_rerun,
         "use_transcripts": options.cfg.plan.use_transcripts,
         "run_config_fingerprint": pipeline_config_fingerprint(options.cfg),
+        "manifest_fingerprint": current_manifest,
     }
     retryable = options.retryable
     input_summary = {
         "steps": options.selected_steps,
         "file_count": len(options.files_list) if options.files_list is not None else None,
         "day_label": options.day_label,
+        "episode_id": options.episode_id,
+        "scope_kind": options.scope_kind,
+        "scope_id": options.scope_id,
         "all_days": options.all_days,
         "retryable": retryable,
     }
@@ -851,10 +928,22 @@ def handle_post_run_preview(handler: HandlerProtocol, qs: dict[str, Any], obj: d
         files=options.files_list,
         day_label=options.day_label,
         all_days=options.all_days,
+        **({"episode_id": options.episode_id} if options.episode_id else {}),
         context_override=options.context_override,
         task_prompts=options.task_prompts,
     )
     if isinstance(preview, dict):
+        preview["manifest_fingerprint"] = run_manifest_fingerprint(
+            options.cfg,
+            steps=options.selected_steps,
+            day_label=options.day_label,
+            all_days=options.all_days,
+            files=options.files_list,
+            episode_id=options.episode_id,
+            scope_kind=options.scope_kind,
+            scope_id=options.scope_id,
+            use_transcripts=options.cfg.plan.use_transcripts,
+        )
         preview["preflight"] = preflight_config_media_deps(
             options.cfg,
             required=media_dependencies_for_steps(options.steps),

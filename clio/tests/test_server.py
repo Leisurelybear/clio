@@ -1291,12 +1291,14 @@ class TestAuth:
     # --- POST route auth ---
 
     def test_post_returns_401_without_token(self, auth_cls):
-        """POST without token returns 401."""
+        """POST without token returns 401 and closes before body parsing."""
         handler = _build_handler(auth_cls, path="/api/run/start", method="POST")
         handler.headers.get.return_value = "2"
-        handler.rfile = io.BytesIO(b"{}")
+        handler.close_connection = False
+        handler.rfile = io.BytesIO(b'{"message":"stale body"}')
         handler.do_POST()
         handler.send_response.assert_called_once_with(401)
+        assert handler.close_connection is True
 
     @patch("clio.ui.server.handle_get_env")
     def test_loopback_get_without_token_returns_401(self, mock_fn, auth_cls):

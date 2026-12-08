@@ -524,10 +524,12 @@ def _build_stage_summary(selected_steps: list[str], preview_steps: list[dict[str
         will_run_max = sum(int(row.get("will_run_max", row.get("will_run") or 0)) for row in rows)
         will_skip_min = sum(int(row.get("will_skip_min", row.get("will_skip") or 0)) for row in rows)
         cascade_assumed = sum(int(row.get("cascade_assumed") or 0) for row in rows)
-        warnings = [str(item) for row in rows for item in (row.get("warnings") or [])]
+        warnings = list(dict.fromkeys(str(item) for row in rows for item in (row.get("warnings") or [])))
         # Optional steps that are disabled for this run must not block the stage:
         # they carry an explanatory warning but no work or artifact requirement.
-        required_warnings = [str(item) for row in required_rows for item in (row.get("warnings") or [])]
+        required_warnings = list(
+            dict.fromkeys(str(item) for row in required_rows for item in (row.get("warnings") or []))
+        )
         waiting_on = sorted({str(item) for row in deferred_rows for item in (row.get("waiting_on") or [])})
         known = len(rows) == len(steps)
         cascade_from = sorted({str(item) for row in required_rows for item in (row.get("cascade_from") or [])})
@@ -775,12 +777,29 @@ def build_run_preview(
     all_days: bool = False,
     context_override: str | None = None,
     task_prompts: dict[str, str] | None = None,
+    episode_id: str | None = None,
 ) -> dict[str, Any]:
     config = copy.deepcopy(config)
     config.plan.use_transcripts = use_transcripts
     force = force or not config.analyze.skip_existing
     # Report rows in the order the pipeline executes so cascade review matches runtime.
     selected_steps = _ordered_steps(steps)
+    from clio.scope import resolve_scope
+
+    try:
+        scope = resolve_scope(
+            config,
+            kind="episode" if episode_id else None,
+            scope_id=episode_id,
+            day_label=day_label,
+            files=files,
+            all_days=all_days,
+        )
+    except ValueError as exc:
+        return {"steps": [], "error": str(exc), "blocking": True}
+    day_label = scope.day_label
+    files = list(scope.files) if scope.files is not None else None
+    all_days = scope.all_days
     selected = _selection_from_files(files) if files is not None else None
     preview_day_labels = _preview_day_labels(config, day_label, all_days)
 
@@ -1769,7 +1788,7 @@ def _consistency_step(
     for scoped_day in day_labels:
         out_json, out_md = entity_consistency_paths(config, scoped_day)
         clips, _, _ = _collect_plan_clips(
-            config, scoped_day, files, filter_by_day=True, cancel_event=None, report=False
+            config, scoped_day, files, filter_by_day=files is None, cancel_event=None, report=False
         )
         if files is None and not clips:
             scope_warning = _no_analyzed_media_for_day_message(config, scoped_day, available=available_days)

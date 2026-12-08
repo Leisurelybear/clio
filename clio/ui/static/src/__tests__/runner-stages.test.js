@@ -3,7 +3,8 @@ import { RUN_STAGES, buildRunStageModel, nextIncompleteStage } from '../runner-s
 import { renderStageBoard } from '../runner-stages.js';
 
 vi.mock('../api.js', () => ({ api: vi.fn(), apiWithMeta: vi.fn(), icon: () => '' }));
-vi.mock('../task-center.js', () => ({ subscribeTaskEvents: () => () => {}, fetchTask: async () => null }));
+vi.mock('../task-center.js', () => ({ subscribeTaskEvents: () => () => {},
+  subscribeTaskStreamStatus: listener => { listener('connected'); return () => {}; }, fetchTask: async () => null }));
 vi.mock('../notification-center.js', () => ({ registerNotification: vi.fn() }));
 vi.mock('../sidebar.js', () => ({
   loadVideos: async () => {}, loadPlans: async () => {}, renderVideoList: () => {},
@@ -368,7 +369,7 @@ describe('guided run stages', () => {
     document.body.innerHTML = '<div id="tab-run"></div>';
     renderRun();
     await vi.waitFor(() => expect(document.getElementById('run-execution-options').open).toBe(true));
-    expect(document.getElementById('run-scope').contains(document.getElementById('run-day'))).toBe(true);
+    expect(document.getElementById('run-scope').contains(document.getElementById('run-plan'))).toBe(true);
   });
 
   it('opens detailed estimates by default when the run will call AI', async () => {
@@ -524,6 +525,7 @@ describe('guided run session persistence', () => {
   async function renderWithSkipAvailable(project = 'session-project') {
     state.currentProjectDir = project;
     state.currentDay = 'day3';
+    state.episodes = [];
     vi.mocked(api).mockImplementation(async (method, url, options) => {
       if (url !== '/api/run/preview') return { files: {} };
       const p = preview();
@@ -546,13 +548,12 @@ describe('guided run session persistence', () => {
 
   it('restores the skipped step and scope after a reload', async () => {
     await renderWithSkipAvailable();
-    expect(session()).toMatchObject({ project: 'session-project', day: 'day3', custom: false });
+    expect(session()).toMatchObject({ project: 'session-project', planId: '', custom: false });
     expect(session().skipped).toEqual(['transcribe']);
 
     document.body.innerHTML = '<div id="tab-run"></div>';
     renderRun();
     expect(document.querySelector('.run-step-cb[data-step="transcribe"]').checked).toBe(false);
-    expect(document.getElementById('run-day').value).toBe('day3');
     expect(collectRunOptions().steps).not.toContain('transcribe');
   });
 

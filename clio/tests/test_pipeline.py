@@ -33,6 +33,31 @@ def _mock_config(tmp_path: Path):
 
 
 class TestRunPipelineStepsCancel:
+    def test_episode_scope_resolves_members_and_preserves_file_filter(self, tmp_path: Path):
+        config = _mock_config(tmp_path)
+        config.project_dir = tmp_path
+        source = tmp_path / "A.mp4"
+        source.write_bytes(b"video")
+        (tmp_path / "videos.json").write_text("[" + repr(str(source)).replace("'", '"') + "]", encoding="utf-8")
+        (tmp_path / "episodes.json").write_text(
+            '{"episodes":[{"id":"food","members":["A"]}]}',
+            encoding="utf-8",
+        )
+        captured = []
+
+        def fake_step(*args, **kwargs):
+            captured.append(kwargs.get("files"))
+            return None
+
+        with (
+            patch("clio.pipeline._STEP_FUNCS", {"analyze": fake_step}),
+            patch("clio.pipeline.auto_reindex_if_needed"),
+            patch("clio.pipeline.ProgressTracker"),
+            patch("clio.pipeline.timed", lambda msg: MagicMock(__enter__=lambda s: None, __exit__=lambda *a: None)),
+        ):
+            run_pipeline_steps(config, steps=["analyze"], episode_id="food")
+        assert captured == [[str(source)]]
+
     def test_default_pipeline_orders_transcribe_before_analysis(self):
         from clio.pipeline import PIPELINE_STEPS, SINGLE_VIDEO_RERUN_STEPS
 

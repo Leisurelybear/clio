@@ -234,6 +234,9 @@ export function renderRunPreviewHtml(preview) {
 }
 
 export function formatRunStartError(error) {
+  if (error?.body?.code === 'run_manifest_changed') {
+    return t('run.manifest_changed');
+  }
   const preflight = error?.body?.code === 'media_dependency_missing' ? error.body.preflight : null;
   const detail = preflight?.detail || error?.body?.error || error?.message || t('run.start_failed');
   const missing = Array.isArray(preflight?.missing) && preflight.missing.length

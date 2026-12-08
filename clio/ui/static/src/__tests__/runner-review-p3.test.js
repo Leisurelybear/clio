@@ -25,6 +25,7 @@ vi.mock('../sidebar.js', () => ({
 
 vi.mock('../task-center.js', () => ({
   subscribeTaskEvents: vi.fn(() => () => {}),
+  subscribeTaskStreamStatus: vi.fn(listener => { listener('connected'); return () => {}; }),
   fetchTask: vi.fn(() => Promise.resolve(null)),
 }));
 
@@ -39,6 +40,7 @@ import { applyLocale, t } from '../i18n.js';
 import {
   _handleRunStatus,
   _taskToRunStatus,
+  collectRunOptions,
   phaseLabel,
   renderRun,
 } from '../runner.js';
@@ -69,6 +71,8 @@ beforeEach(() => {
   state.currentEntity = 'run';
   state.currentProjectDir = 'G:/review/p3';
   state.currentDay = 'day1';
+  state.availableDays = ['day1', 'day2', 'dayA', 'dayB'];
+  state.episodes = [];
   state.selectionMode = false;
   state.selectedFiles = [];
   state.deps = null;
@@ -82,49 +86,81 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe('run day input debounce (R-35)', () => {
-  it('sends one preview request for five rapid characters', async () => {
+describe('run plan selection triggers preview (R-35)', () => {
+  it('sends a preview request when the plan selection changes', async () => {
     renderRun();
     await settle();
     vi.mocked(api).mockClear();
 
-    const day = document.getElementById('run-day');
-    for (const ch of ['2', '0', '2', '6', '-']) {
-      day.value += ch;
-      day.dispatchEvent(new Event('input', { bubbles: true }));
-    }
-    expect(vi.mocked(api)).not.toHaveBeenCalled();
+    const plan = document.getElementById('run-plan');
+    const opt = document.createElement('option');
+    opt.value = 'france-d1';
+    plan.appendChild(opt);
+    plan.value = 'france-d1';
+    plan.dispatchEvent(new Event('change', { bubbles: true }));
 
-    await vi.advanceTimersByTimeAsync(299);
-    expect(vi.mocked(api)).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(1);
+    // refreshRunPreview fires immediately (no debounce)
+    await settle();
     const previewCalls = vi.mocked(api).mock.calls.filter(call => call[1] === '/api/run/preview');
-    expect(previewCalls).toHaveLength(1);
+    expect(previewCalls.length).toBeGreaterThan(0);
+    // body should contain episode scope fields
+    const lastBody = previewCalls[previewCalls.length - 1][2];
+    expect(lastBody).toMatchObject({ episode_id: 'france-d1', scope_kind: 'episode' });
+  });
+});
+
+describe('plan scope → collectRunOptions mapping', () => {
+  it('maps a named plan to episode scope', async () => {
+    vi.mocked(api).mockImplementation(async (_method, url) => {
+      if (url === '/api/episodes') {
+        return { episodes: [{ id: 'ep3', name: 'Episode 3', members: ['clip.mp4'] }] };
+      }
+      return { preview: {} };
+    });
+    renderRun();
+    await vi.waitFor(() =>
+      expect([...document.querySelectorAll('#run-plan option')].some(o => o.value === 'ep3')).toBe(true)
+    );
+    document.getElementById('run-plan').value = 'ep3';
+    expect(collectRunOptions()).toMatchObject({ episode_id: 'ep3', scope_kind: 'episode', scope_id: 'ep3' });
+  });
+
+  it('maps empty plan selection to all_days scope', () => {
+    renderRun();
+    expect(document.getElementById('run-plan').value).toBe('');
+    expect(collectRunOptions()).toMatchObject({ all_days: true, scope_kind: 'all_days' });
   });
 });
 
 describe('project-scoped run session storage (R-36)', () => {
-  it('keeps two projects independent', () => {
+  it('keeps two projects independent', async () => {
+    // Project A selects a plan
     state.currentProjectDir = 'G:/review/project-A';
     renderRun();
-    const dayA = document.getElementById('run-day');
-    dayA.value = 'dayA';
-    dayA.dispatchEvent(new Event('input', { bubbles: true }));
+    await settle();
+    const planA = document.getElementById('run-plan');
+    const optA = document.createElement('option');
+    optA.value = 'france-d1';
+    planA.appendChild(optA);
+    planA.value = 'france-d1';
+    planA.dispatchEvent(new Event('change', { bubbles: true }));
 
+    // Project B: fresh render, plan defaults to '' (所有视频)
     state.currentProjectDir = 'G:/review/project-B';
     renderRun();
-    const dayB = document.getElementById('run-day');
-    expect(dayB.value).toBe('day1');
-    dayB.value = 'dayB';
-    dayB.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(document.getElementById('run-plan').value).toBe('');
 
+    // Session for project A still has planId france-d1
     state.currentProjectDir = 'G:/review/project-A';
     renderRun();
-    expect(document.getElementById('run-day').value).toBe('dayA');
+    const sessionA = JSON.parse(localStorage.getItem('vlog_ui_run_session:G:/review/project-A') || 'null');
+    expect(sessionA?.planId).toBe('france-d1');
 
+    // Session for project B has empty planId
     state.currentProjectDir = 'G:/review/project-B';
     renderRun();
-    expect(document.getElementById('run-day').value).toBe('dayB');
+    const sessionB = JSON.parse(localStorage.getItem('vlog_ui_run_session:G:/review/project-B') || 'null');
+    expect(sessionB?.planId ?? '').toBe('');
   });
 });
 

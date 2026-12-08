@@ -14,7 +14,7 @@ import {
   loadConfig,
   loadFfmpegDeps,
   loadProject,
-  loadPlans,
+  loadPlans, loadEpisodes,
   loadVideos,
   renderVideoList,
   selectVideo,
@@ -534,6 +534,7 @@ async function init() {
       }
     })();
     await loadPlans();
+    await loadEpisodes();
     // 自动选择第一个可用 plan（如果有）
     if (state.availablePlans.length) {
       // 如果 project 指定的 day 有对应 plan 则保留, 否则用第一个

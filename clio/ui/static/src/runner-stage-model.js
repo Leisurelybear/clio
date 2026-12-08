@@ -66,7 +66,7 @@ function deriveStageSummary(stage, selected, previewRows) {
   const pendingMax = rows.reduce((sum, row) => sum + (Number(row?.will_run_max ?? row?.will_run) || 0), 0);
   const skipped = rows.reduce((sum, row) => sum + (Number(row?.will_skip) || 0), 0);
   const skippedMin = rows.reduce((sum, row) => sum + (Number(row?.will_skip_min ?? row?.will_skip) || 0), 0);
-  const warnings = rows.flatMap(row => row?.warnings || []);
+  const warnings = [...new Set(rows.flatMap(row => row?.warnings || []))];
   // A skip is not proof of a usable artifact: warnings and empty inputs stay visible.
   const reusable = known && requiredRows.length > 0 && requiredRows.every(row => Number(row?.total) > 0
     && Number(row?.will_run) === 0 && Number(row?.will_skip) === Number(row?.total)

@@ -8,7 +8,7 @@ import { api, icon } from './api.js';
 import { beginLatest, endLatest, isLatest, isAbortError } from './latest.js';
 import { addToast } from './toast.js';
 import { registerNotification } from './notification-center.js';
-import { subscribeTaskEvents, fetchTask } from './task-center.js';
+import { subscribeTaskEvents, subscribeTaskStreamStatus, fetchTask } from './task-center.js';
 import { transcriptionFailureNotice } from './transcription-status.js';
 import { hasKey, onLocaleChange, t } from './i18n.js';
 import { confirmDialog } from './confirm.js';
@@ -27,6 +27,7 @@ import { buildSkippedDiagnostics, renderProcessingState, renderSkippedDiagnostic
 import { buildRunStageModel, nextIncompleteStage, renderStageBoard, renderCompletionActions } from './runner-stages.js';
 import { resolveRunPhase } from './runner-stage-model.js';
 import { RunTaskSession } from './runner-task-session.js';
+import { renderPlanEditorHtml, savePlan, deletePlan, nameToId, uniqueId } from './runner-episode-editor.js';
 
 let _lastRunPreview = null;
 let _customRun = false;
@@ -41,6 +42,8 @@ let _lastProgressSnapshot = null;
 let _lastRunSteps = [];
 let _managedTaskId = null;
 let _taskEventsUnsubscribe = null;
+let _taskStreamStatusUnsubscribe = null;
+let _managedTaskPollTimer = null;
 const _taskSession = new RunTaskSession();
 let _statusQueue = Promise.resolve();
 let _lastRunAllDays = false;
@@ -56,6 +59,37 @@ const _notifiedRunTasks = new Set();
 const TERMINAL_RUN_STATUSES = new Set(['done', 'error', 'cancelled']);
 const STALE_AFTER_MS = 60000;
 const STALE_CHECK_MS = 1000;
+
+function _stopManagedTaskPolling() {
+  if (_managedTaskPollTimer !== null) {
+    clearInterval(_managedTaskPollTimer);
+    _managedTaskPollTimer = null;
+  }
+}
+
+function _setManagedTaskPolling(status) {
+  if (status === 'connected') {
+    _stopManagedTaskPolling();
+    return;
+  }
+  if (_managedTaskPollTimer !== null || !_managedTaskId) return;
+  _managedTaskPollTimer = setInterval(() => {
+    if (_runPhase === 'idle' || !_managedTaskId) {
+      _stopManagedTaskPolling();
+      return;
+    }
+    _syncManagedTaskSnapshot(_managedTaskId);
+  }, 5000);
+}
+
+function _renderRunStreamStatus(status) {
+  const el = $('run-stream-status');
+  if (!el) return;
+  const key = ['connected', 'connecting', 'reconnecting', 'offline'].includes(status) ? status : 'connecting';
+  el.textContent = t('run.stream.' + key);
+  el.dataset.status = key;
+  el.hidden = key === 'connected';
+}
 
 function currentProject() { return state.currentProjectDir || state.config?.project_dir || ''; }
 
@@ -116,7 +150,6 @@ function _stopStaleTimer() {
 
 function syncRunProject() {
   if (_taskSession.resetProject(currentProject())) {
-    cancelRunDayPreview();
     _managedTaskId = null;
     _runActive = false;
     _runLogs = [];
@@ -130,6 +163,11 @@ function syncRunProject() {
     _runPhase = 'idle';
     _startEnabled = false;
     _notifiedRunTasks.clear();
+    _stopManagedTaskPolling();
+    if (_taskStreamStatusUnsubscribe) {
+      _taskStreamStatusUnsubscribe();
+      _taskStreamStatusUnsubscribe = null;
+    }
   }
 }
 
@@ -146,14 +184,6 @@ const stepsKey = () => projectScopedKey('vlog_ui_run_steps');
 const sessionKey = () => projectScopedKey('vlog_ui_run_session');
 const USE_TRANSCRIPTS_KEY = 'vlog_ui_run_use_transcripts';
 
-const RUN_DAY_DEBOUNCE_MS = 300;
-let _runDayPreviewTimer = null;
-
-function cancelRunDayPreview() {
-  if (_runDayPreviewTimer === null) return;
-  clearTimeout(_runDayPreviewTimer);
-  _runDayPreviewTimer = null;
-}
 
 const RUN_STEPS = [
   { key: 'compress' },
@@ -250,8 +280,7 @@ function saveRunSession() {
       project,
       custom: _customRun,
       skipped: [..._guidedSkippedSteps],
-      day: $('run-day')?.value.trim() || _lastRunDay || 'day1',
-      all_days: !!$('run-all-days')?.checked,
+      planId: $('run-plan')?.value?.trim() || '',
     }));
   } catch { /* ignore */ }
 }
@@ -261,9 +290,8 @@ function clearRunSession() {
 }
 
 function renderRun() {
-  cancelRunDayPreview();
   syncRunProject();
-  if (!_runActive) _lastRunDay = state.currentDay || 'day1';
+  _lastRunDay = 'day1';
   const pane = $('tab-run');
   _lastRunPreview = null;
   _previewFailed = false;
@@ -274,14 +302,11 @@ function renderRun() {
   // persisted session may restore an explicit skip or a custom selection.
   _customRun = Boolean(session?.custom);
   _guidedSkippedSteps = new Set(Array.isArray(session?.skipped) ? session.skipped : []);
-  const sessionDay = typeof session?.day === 'string' ? session.day : '';
-  if (sessionDay && !_runActive) _lastRunDay = sessionDay;
-  const sessionAllDays = Boolean(session?.all_days);
+  const sessionPlanId = typeof session?.planId === 'string' ? session.planId : '';
   const savedUseTrans = explicitUseTranscripts() ?? defaultUseTranscripts();
 
   const stepChecks = RUN_STEPS.map(s => {
     const checked = _customRun ? savedSteps[s.key] !== false : !_guidedSkippedSteps.has(s.key);
-    const isConsistency = s.key === 'consistency';
     const isPlan = s.key === 'plan';
     return `
       <div class="run-step-wrap">
@@ -290,18 +315,6 @@ function renderRun() {
           <span class="run-step-label">${t(`run.step.${s.key}.label`)}</span>
           <span class="run-step-hint">${t(`run.step.${s.key}.hint`)}</span>
         </label>
-        ${isConsistency ? `
-        <div class="run-step-sub run-step-day-sub">
-          <label class="run-option">
-            <span class="run-option-label">${t('run.day_label')}</span>
-            <input id="run-day" class="run-option-input" value="${escapeHtml(sessionDay || state.currentDay)}">
-          </label>
-          <label class="run-option run-option-check">
-            <input type="checkbox" id="run-all-days" ${sessionAllDays ? 'checked' : ''}>
-            <span>${t('run.all_days')}</span>
-          </label>
-        </div>
-        ` : ''}
         ${isPlan ? `
         <div class="run-step-sub run-step-plan-sub">
           <label class="run-option run-option-check">
@@ -321,7 +334,18 @@ function renderRun() {
     <section class="run-scope-card">
       <div class="run-scope-heading">${t('run.scope.heading')}</div>
       <p class="hint">${t('run.scope.hint')}</p>
-      <div id="run-scope"></div>
+      <div id="run-scope">
+        <div class="run-plan-row">
+          <select id="run-plan" class="run-option-input run-plan-select"
+            data-initial-plan="${escapeHtml(sessionPlanId)}">
+            <option value="">${escapeHtml(t('run.plan_all_videos'))}</option>
+          </select>
+          <button type="button" id="btn-plan-new" class="run-plan-icon-btn" title="${escapeHtml(t('run.plan_new'))}">＋</button>
+          <button type="button" id="btn-plan-edit" class="run-plan-icon-btn" title="${escapeHtml(t('run.plan_edit'))}" disabled>✎</button>
+          <button type="button" id="btn-plan-delete" class="run-plan-icon-btn" title="${escapeHtml(t('run.plan_delete'))}" disabled>🗑</button>
+        </div>
+        <div id="run-plan-editor-container"></div>
+      </div>
     </section>
     <section id="run-stage-board" class="run-stage-board"></section>
     <section class="run-next-card">
@@ -357,12 +381,34 @@ function renderRun() {
       <div id="run-preview" style="margin-top:12px"></div>
     </details>
     <div id="run-progress" style="margin-top:12px"></div>
+    <p id="run-stream-status" class="muted" data-status="connecting" hidden aria-live="polite"></p>
     <div id="run-completion-actions" aria-live="polite"></div>
     <div id="run-task-link" class="run-task-link" hidden></div>
     <div id="run-state-container"></div>
   `;
-  const dayScope = pane.querySelector('.run-step-day-sub');
-  if (dayScope) $('run-scope').appendChild(dayScope);
+  // Wire plan selector and CRUD buttons
+  _loadRunPlans($('run-plan'), sessionPlanId);
+  $('run-plan')?.addEventListener('change', () => {
+    _syncPlanButtons();
+    saveRunSession();
+    refreshRunPreview({ silent: true });
+  });
+  $('btn-plan-new')?.addEventListener('click', () => _openPlanEditor('new', null));
+  $('btn-plan-edit')?.addEventListener('click', () => {
+    const sel = $('run-plan');
+    const ep = (state.episodes || []).find(e => e.id === sel?.value) || null;
+    if (ep) _openPlanEditor('edit', ep);
+  });
+  $('btn-plan-delete')?.addEventListener('click', async () => {
+    const sel = $('run-plan');
+    const ep = (state.episodes || []).find(e => e.id === sel?.value);
+    if (!ep) return;
+    await deletePlan(currentProject(), ep.id, ep.name, state.episodes || [], () => {
+      _loadRunPlans($('run-plan'), '');
+      saveRunSession();
+      refreshRunPreview({ silent: true });
+    });
+  });
   $('btn-run-skip-transcribe').onclick = () => {
     if (_runActive) return;
     const transcribe = pane.querySelector('.run-step-cb[data-step="transcribe"]');
@@ -410,14 +456,6 @@ function renderRun() {
   if (overwriteCb) {
     overwriteCb.addEventListener('change', () => refreshRunPreview({ silent: true }));
   }
-  const allDaysCb = $('run-all-days');
-  if (allDaysCb) {
-    allDaysCb.addEventListener('change', () => {
-      saveRunSession();
-      toggleDayScopeInputs();
-      refreshRunPreview({ silent: true });
-    });
-  }
 
   $('btn-run-guided').onclick = () => {
     _customRun = false;
@@ -430,14 +468,6 @@ function renderRun() {
     updateRunGuide();
     refreshRunPreview({ silent: true });
   };
-  $('run-day')?.addEventListener('input', () => {
-    saveRunSession();
-    cancelRunDayPreview();
-    _runDayPreviewTimer = setTimeout(() => {
-      _runDayPreviewTimer = null;
-      refreshRunPreview({ silent: true });
-    }, RUN_DAY_DEBOUNCE_MS);
-  });
   $('run-context-override')?.addEventListener('change', () => refreshRunPreview({ silent: true }));
   togglePlanSubOptions();
   updateRunFilesBadge();
@@ -466,19 +496,9 @@ function renderRun() {
 }
 
 function togglePlanSubOptions() {
-  const consistencyCb = document.querySelector('.run-step-cb[data-step="consistency"]');
   const planCb = document.querySelector('.run-step-cb[data-step="plan"]');
   const planVoiceoverCb = document.querySelector('.run-step-cb[data-step="plan_voiceover"]');
-  const dayEnabled = consistencyCb?.checked
-    || planCb?.checked
-    || planVoiceoverCb?.checked
-    || (!consistencyCb && !planCb && !planVoiceoverCb);
-  const daySub = document.querySelector('.run-step-day-sub');
-  if (daySub) {
-    daySub.style.opacity = dayEnabled ? '1' : '0.35';
-    daySub.querySelectorAll('input, button').forEach(el => el.disabled = !dayEnabled);
-  }
-  toggleDayScopeInputs(dayEnabled);
+  _syncPlanButtons();
   const planSub = document.querySelector('.run-step-plan-sub');
   if (!planSub) return;
   const transcriptsEnabled = planCb?.checked || planVoiceoverCb?.checked || (!planCb && !planVoiceoverCb);
@@ -486,22 +506,66 @@ function togglePlanSubOptions() {
   planSub.querySelectorAll('input, button').forEach(el => el.disabled = !transcriptsEnabled);
 }
 
-function toggleDayScopeInputs(dayEnabledOverride) {
-  const allDaysCb = $('run-all-days');
-  const dayInput = $('run-day');
-  if (!allDaysCb || !dayInput) return;
-  const consistencyCb = document.querySelector('.run-step-cb[data-step="consistency"]');
-  const planCb = document.querySelector('.run-step-cb[data-step="plan"]');
-  const planVoiceoverCb = document.querySelector('.run-step-cb[data-step="plan_voiceover"]');
-  const dayEnabled = dayEnabledOverride ?? (
-    consistencyCb?.checked
-    || planCb?.checked
-    || planVoiceoverCb?.checked
-    || (!consistencyCb && !planCb && !planVoiceoverCb)
-  );
-  if (state.selectionMode) allDaysCb.checked = false;
-  allDaysCb.disabled = !dayEnabled || state.selectionMode;
-  dayInput.disabled = !dayEnabled || allDaysCb.checked;
+async function _loadRunPlans(selectEl, initialPlanId) {
+  if (!selectEl || !currentProject()) return;
+  try {
+    const response = await api('GET', '/api/episodes');
+    const episodes = Array.isArray(response?.episodes) ? response.episodes : [];
+    state.episodes = episodes;
+    const allOpt = `<option value="">${escapeHtml(t('run.plan_all_videos'))}</option>`;
+    const episodeOpts = episodes.map(ep =>
+      `<option value="${escapeHtml(ep.id)}">${escapeHtml(ep.name || ep.id)} (${t('run.plan_video_count', { count: Array.isArray(ep.members) ? ep.members.length : 0 })})</option>`
+    ).join('');
+    selectEl.innerHTML = allOpt + episodeOpts;
+    const target = initialPlanId || selectEl.dataset.initialPlan || '';
+    if (target && episodes.some(ep => ep.id === target)) selectEl.value = target;
+    _syncPlanButtons();
+  } catch {
+    // Episodes are optional; fall back to all-videos if unavailable.
+  }
+}
+
+function _syncPlanButtons() {
+  const sel = $('run-plan');
+  const hasEpisode = !!(sel?.value);
+  const editBtn = $('btn-plan-edit');
+  const delBtn = $('btn-plan-delete');
+  if (editBtn) editBtn.disabled = !hasEpisode || _runActive;
+  if (delBtn) delBtn.disabled = !hasEpisode || _runActive;
+}
+
+function _openPlanEditor(mode, episode) {
+  const container = $('run-plan-editor-container');
+  if (!container) return;
+  const videos = (state.videos || []).map(v => ({
+    file: v.file,
+    display: v.display_name || v.file.split(/[\\/]/).pop() || v.file,
+  }));
+  container.innerHTML = renderPlanEditorHtml(mode, episode, videos);
+  $('btn-plan-cancel').onclick = _closePlanEditor;
+  $('btn-plan-save').onclick = async () => {
+    const name = $('run-plan-name')?.value?.trim() || '';
+    if (!name) { $('run-plan-name')?.focus(); return; }
+    const existingIds = new Set((state.episodes || []).map(e => e.id));
+    const editingId = $('run-plan-id')?.value || null;
+    if (editingId) existingIds.delete(editingId);
+    const baseId = nameToId(name);
+    const id = editingId || uniqueId(baseId, existingIds);
+    const members = [...container.querySelectorAll('.run-plan-video-cb:checked')].map(cb => cb.value);
+    const updated = (state.episodes || []).filter(e => e.id !== id && e.id !== editingId);
+    updated.push({ id, name, members });
+    await savePlan(currentProject(), updated, () => {
+      _closePlanEditor();
+      _loadRunPlans($('run-plan'), id);
+      saveRunSession();
+      refreshRunPreview({ silent: true });
+    });
+  };
+}
+
+function _closePlanEditor() {
+  const container = $('run-plan-editor-container');
+  if (container) container.innerHTML = '';
 }
 
 function getRunButtonText() {
@@ -529,7 +593,7 @@ function updateRunGuide() {
   const model = currentStageModel();
   renderStageBoard(board, model, stage => {
     if (stage?.output?.steps?.length) {
-      _showRunCompletionTarget(stage.output.steps, _lastRunDay, $('run-all-days')?.checked, stage.output.target);
+      _showRunCompletionTarget(stage.output.steps, stage.output.target);
     }
   });
   const next = nextIncompleteStage(model, _lastRunPreview);
@@ -604,7 +668,7 @@ function updateRunStartButtonState() {
   const btn = $('btn-run-start');
   if (!btn || _runActive) return;
   const noSelection = state.selectionMode && state.selectedFiles.length === 0;
-  toggleDayScopeInputs();
+  _syncPlanButtons();
   _startEnabled = !noSelection;
   if (_runPhase === 'idle') {
     btn.innerHTML = getRunButtonText();
@@ -620,27 +684,33 @@ function collectRunOptions({ includeUseTranscripts = false } = {}) {
   // in that case their checked boxes are the explicit custom selection.
   const guided = Boolean(document.getElementById('run-custom-steps')) && !_customRun;
   const steps = guided ? guidedStepKeys() : checkedSteps;
+  const planId = $('run-plan')?.value?.trim() || '';
   const options = {
-    day_label: ($('run-day')?.value.trim() || state.currentDay || 'day1'),
+    day_label: 'day1',
     steps,
     overwrite: !!$('run-overwrite')?.checked,
   };
-  // The start request omits the field until the user toggles the checkbox so
-  // the backend project config wins. Preview always includes the effective
-  // value to keep its estimate consistent with the page.
+  if (planId) {
+    // Named plan: scope to the episode's video list
+    options.episode_id = planId;
+    options.scope_kind = 'episode';
+    options.scope_id = planId;
+  } else if (state.selectionMode && state.selectedFiles.length > 0) {
+    // Sidebar multi-select: explicit file list
+    options.files = state.selectedFiles.slice();
+    options.scope_kind = 'selection';
+    options.scope_id = 'day1';
+  } else {
+    // All videos
+    options.all_days = true;
+    options.scope_kind = 'all_days';
+    options.scope_id = 'day1';
+  }
   if (includeUseTranscripts || explicitUseTranscripts() !== null) {
     options.use_transcripts = $('run-use-transcripts')?.checked ?? defaultUseTranscripts();
   }
-  if ($('run-all-days')?.checked) {
-    options.all_days = true;
-  }
-  if (state.selectionMode && state.selectedFiles.length > 0) {
-    options.files = state.selectedFiles.slice();
-  }
   const contextOverride = $('run-context-override')?.value?.trim();
-  if (contextOverride) {
-    options.context_override = contextOverride;
-  }
+  if (contextOverride) options.context_override = contextOverride;
   return options;
 }
 
@@ -816,6 +886,7 @@ async function startRun(stageSteps) {
       const previewResponse = await api('POST', '/api/run/preview', previewOptions);
       if (!stillCurrent()) return;
       const preview = previewResponse?.preview || null;
+      if (preview?.manifest_fingerprint) options.manifest_fingerprint = preview.manifest_fingerprint;
       if (needsPlanOverwriteConfirmation(preview, options)) {
         const day = preview.plan_overwrite.day_label || options.day_label;
         if (!(await confirmDialog(t('run.confirm_plan_overwrite', { day }), { danger: true }))) {
@@ -855,7 +926,7 @@ async function startRun(stageSteps) {
       }
     }
     if (!stillCurrent()) return;
-    _lastRunDay = options.day_label;
+    _lastRunDay = 'day1';
     _lastRunAllDays = !!options.all_days;
     _lastRunSteps = options.steps.slice();
     let r;
@@ -990,7 +1061,7 @@ function receiveManagedTask(task, payload = null, attach = false, options = {}) 
     _completedSteps = [];
   }
   _managedTaskId = task.id;
-  _lastRunDay = task.input_summary?.day_label || task.input_data?.day_label || _lastRunDay;
+  _lastRunDay = 'day1';
   _lastRunSteps = task.input_summary?.steps || task.input_data?.steps || [];
   _lastRunAllDays = !!(task.input_summary?.all_days || task.input_data?.all_days);
   const message = payload?.event?.message;
@@ -1005,12 +1076,19 @@ function receiveManagedTask(task, payload = null, attach = false, options = {}) 
 }
 
 function _subscribeManagedRunEvents() {
-  if (_taskEventsUnsubscribe) return;
-  _taskEventsUnsubscribe = subscribeTaskEvents(payload => {
-    const task = payload?.task;
-    if (!task || task.kind !== 'pipeline' || !_sameRunProject(task)) return;
-    receiveManagedTask(task, payload);
-  });
+  if (!_taskEventsUnsubscribe) {
+    _taskEventsUnsubscribe = subscribeTaskEvents(payload => {
+      const task = payload?.task;
+      if (!task || task.kind !== 'pipeline' || !_sameRunProject(task)) return;
+      receiveManagedTask(task, payload);
+    });
+  }
+  if (typeof subscribeTaskStreamStatus === 'function' && !_taskStreamStatusUnsubscribe) {
+    _taskStreamStatusUnsubscribe = subscribeTaskStreamStatus(status => {
+      _renderRunStreamStatus(status);
+      _setManagedTaskPolling(status);
+    });
+  }
 }
 
 async function _syncManagedTaskSnapshot(taskId) {
@@ -1111,8 +1189,6 @@ export async function _handleRunStatus(s, { restore = false } = {}) {
   const project = currentProject();
   const stillCurrent = () => project === currentProject() && (!taskId || taskId === _managedTaskId);
   const completedSteps = Array.isArray(s.steps) ? s.steps : _lastRunSteps;
-  const completedDay = s.day_label || _lastRunDay;
-  const completedAllDays = s.all_days ?? _lastRunAllDays;
   const prog = $('run-progress');
   // Terminal outcomes still refresh artifact lists and notify when Run is unmounted.
   const hasRunDom = !!prog;
@@ -1209,7 +1285,7 @@ export async function _handleRunStatus(s, { restore = false } = {}) {
         if (overwrite) overwrite.checked = false;
         const outputPath = state.config?.output_dir || '';
         renderCompletionActions($('run-completion-actions'), completedSteps,
-          () => _showRunCompletionTarget(completedSteps, completedDay, completedAllDays),
+          () => _showRunCompletionTarget(completedSteps),
           async () => {
             try {
               const result = await api('POST', '/api/fs/reveal', { path: outputPath });
@@ -1282,7 +1358,7 @@ function _completionTargetForSteps(steps) {
   return null;
 }
 
-async function _showRunCompletionTarget(steps, day = _lastRunDay, allDays = false, outputTarget = '') {
+async function _showRunCompletionTarget(steps, outputTarget = '') {
   const target = outputTarget ? {
     entity: outputTarget === 'plan' ? 'plan' : 'video',
     tab: outputTarget === 'voiceover' ? 'voiceover' : 'texts',
@@ -1290,7 +1366,8 @@ async function _showRunCompletionTarget(steps, day = _lastRunDay, allDays = fals
   if (!target) return;
   const sidebar = await import('./sidebar.js');
   if (target.entity === 'plan') {
-    const targetDay = allDays ? state.availablePlans?.[0]?.day_label || day : day;
+    const planId = $('run-plan')?.value?.trim() || '';
+    const targetDay = planId || (state.availablePlans?.[0]?.day_label || 'day1');
     await sidebar.selectPlan(targetDay);
     return;
   }
