@@ -27,7 +27,8 @@ import { buildSkippedDiagnostics, renderProcessingState, renderSkippedDiagnostic
 import { buildRunStageModel, nextIncompleteStage, renderStageBoard, renderCompletionActions } from './runner-stages.js';
 import { resolveRunPhase } from './runner-stage-model.js';
 import { RunTaskSession } from './runner-task-session.js';
-import { renderPlanEditorHtml, savePlan, deletePlan, nameToId, uniqueId } from './runner-episode-editor.js';
+import { renderPlanEditorHtml, bindPlanEditorToolbar, savePlan, deletePlan, nameToId, uniqueId } from './runner-episode-editor.js';
+import { videoThumbHtml, bindCoverThumbFallback } from './sidebar-video-display.js';
 
 let _lastRunPreview = null;
 let _customRun = false;
@@ -541,8 +542,14 @@ function _openPlanEditor(mode, episode) {
     file: v.file,
     display: v.display_name || v.file.split(/[\\/]/).pop() || v.file,
     title: v.title || '',
+    index: v.index || '',
+    duration_sec: v.duration_sec,
+    analyzed: !!v.text_json,
+    thumbHtml: videoThumbHtml(v),
   }));
   container.innerHTML = renderPlanEditorHtml(mode, episode, videos);
+  bindCoverThumbFallback(container);
+  bindPlanEditorToolbar(container);
   $('btn-plan-cancel').onclick = _closePlanEditor;
   $('btn-plan-save').onclick = async () => {
     const name = $('run-plan-name')?.value?.trim() || '';

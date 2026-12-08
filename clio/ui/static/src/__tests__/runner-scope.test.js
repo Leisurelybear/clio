@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { nameToId, uniqueId, renderPlanEditorHtml } from '../runner-episode-editor.js';
+import { nameToId, uniqueId, renderPlanEditorHtml, bindPlanEditorToolbar } from '../runner-episode-editor.js';
 
 import { vi, beforeEach } from 'vitest';
 
@@ -79,6 +79,54 @@ describe('renderPlanEditorHtml — video summaries', () => {
     expect(rows[0].querySelector('.run-plan-video-title')?.textContent).toBe('Eiffel <Tower> at dusk');
     expect(rows[0].querySelector('.run-plan-video-title script, .run-plan-video-title tower')).toBeNull();
     expect(rows[1].querySelector('.run-plan-video-title')).toBeNull();
+  });
+});
+
+describe('bindPlanEditorToolbar', () => {
+  function mount(members = []) {
+    const root = document.createElement('div');
+    root.innerHTML = renderPlanEditorHtml('edit', { id: 'p', name: 'P', members }, [
+      { file: '001_A.MP4', display: 'A.MP4', index: '001', title: 'Eiffel tower', analyzed: true },
+      { file: '002_B.MP4', display: 'B.MP4', index: '002', title: 'Louvre', analyzed: false },
+      { file: '003_C.MP4', display: 'C.MP4', index: '003', title: 'Seine cruise', analyzed: true },
+    ]);
+    document.body.appendChild(root);
+    bindPlanEditorToolbar(root);
+    return root;
+  }
+  const checked = root => [...root.querySelectorAll('.run-plan-video-cb:checked')].map(cb => cb.value);
+  const count = root => root.querySelector('#run-plan-count').textContent;
+  const click = (root, kind) => root.querySelector(`[data-bulk="${kind}"]`).click();
+
+  it('renders badges and marks pre-selected rows', () => {
+    const root = mount(['002_B.MP4']);
+    expect(root.querySelectorAll('.run-plan-badge.done')).toHaveLength(2);
+    expect(root.querySelectorAll('.run-plan-video-row.checked')).toHaveLength(1);
+    expect(count(root)).toContain('1');
+    expect(count(root)).toContain('3');
+  });
+
+  it('select all / none / invert update checkboxes and count', () => {
+    const root = mount(['001_A.MP4']);
+    click(root, 'all');
+    expect(checked(root)).toHaveLength(3);
+    click(root, 'none');
+    expect(checked(root)).toEqual([]);
+    click(root, 'none');
+    root.querySelector('[value="001_A.MP4"]').checked = true;
+    click(root, 'invert');
+    expect(checked(root)).toEqual(['002_B.MP4', '003_C.MP4']);
+  });
+
+  it('filters by summary and bulk actions only touch visible rows', () => {
+    const root = mount();
+    const filter = root.querySelector('#run-plan-filter');
+    filter.value = 'louvre';
+    filter.dispatchEvent(new Event('input'));
+    const visible = [...root.querySelectorAll('.run-plan-video-row')].filter(r => !r.hidden);
+    expect(visible).toHaveLength(1);
+    click(root, 'all');
+    expect(checked(root)).toEqual(['002_B.MP4']);
   });
 });
 
