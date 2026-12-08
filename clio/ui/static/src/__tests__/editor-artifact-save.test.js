@@ -179,7 +179,7 @@ describe('artifact saves', () => {
     expect(apiWithMeta).not.toHaveBeenCalled();
   });
 
-  it('keeps inferred narration as a placeholder instead of editing the plan', async () => {
+  it('prefills inferred narration as editable subtitle text without dirtying the plan', async () => {
     state.videos = [{ index: '001', script_json: 'a_script.json' }];
     const seg = { index: '001' };
     const subEl = { value: '', placeholder: '' };
@@ -187,9 +187,9 @@ describe('artifact saves', () => {
     apiWithMeta.mockResolvedValue({ data: { voiceover: 'AI 建议旁白' }, version: 'v1' });
 
     _prefillSubtitle(li, seg);
-    await vi.waitFor(() => expect(subEl.placeholder).toBe('AI 建议旁白'));
+    await vi.waitFor(() => expect(subEl.value).toBe('AI 建议旁白'));
 
-    expect(subEl.value).toBe('');
+    expect(subEl.placeholder).toBe('');
     expect(seg).toEqual({ index: '001' });
     expect(markDirty).not.toHaveBeenCalled();
   });

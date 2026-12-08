@@ -1,4 +1,4 @@
-/** Subtitle placeholder resolution for plan segment editing. */
+/** Prefill the editable final-subtitle field for plan segment editing. */
 
 import { apiWithMeta } from './api.js';
 import { state, setArtifactVersion } from './state.js';
@@ -7,8 +7,9 @@ import { findPlanVideo } from './plan-video.js';
 
 /**
  * Prefill a segment's subtitle textarea with the saved plan subtitle, or fall
- * back to the video's voiceover text as a starting point (read from it, never
- * written back). Editing only updates the plan's subtitle field.
+ * back to the video's voiceover text as an editable starting point (read from
+ * it, never written back automatically). Editing updates the plan's subtitle
+ * field through the normal input handler.
  * @param {HTMLElement} li
  * @param {object} seg
  */
@@ -28,7 +29,12 @@ export function prefillPlanSegmentSubtitle(li, seg) {
     .then(({ data, version }) => {
       setArtifactVersion('voiceover', v.script_json, version);
       const text = typeof data?.voiceover === 'string' ? data.voiceover : '';
-      subEl.placeholder = text || t('plan.subtitle.none');
+      if (subEl.value === '' && text) {
+        subEl.value = text;
+        subEl.placeholder = '';
+      } else if (!text) {
+        subEl.placeholder = t('plan.subtitle.none');
+      }
     })
     .catch(() => { subEl.placeholder = t('plan.subtitle.load_failed'); });
 }

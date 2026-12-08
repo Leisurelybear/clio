@@ -298,7 +298,7 @@ export function renderPlan() {
     ` : ''}
     <label>${t('run.episode_label')}
       <select id="plan-episode-scope">
-        <option value="">${t('run.episode_none')}</option>
+        <option value="">${t('plan.episode_none')}</option>
         ${(state.episodes || []).map(item => `<option value="${escapeHtml(item.id || '')}">${escapeHtml(item.name || item.id || '')}</option>`).join('')}
       </select>
     </label>
