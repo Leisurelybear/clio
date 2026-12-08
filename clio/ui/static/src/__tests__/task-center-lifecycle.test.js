@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../api.js', () => ({ api: vi.fn() }));
 
 import { api } from '../api.js';
-import { subscribeTask, _waitForTaskStream } from '../task-center.js';
+import { subscribeTask, startTaskStream, _waitForTaskStream } from '../task-center.js';
 
 let source;
 
@@ -49,5 +49,26 @@ describe('task lifecycle subscription', () => {
     });
     expect(listener).toHaveBeenCalledTimes(2);
     stop();
+  });
+
+  it('rebuilds a permanently closed stream with a freshly primed cursor', async () => {
+    api.mockResolvedValue({ latest_seq: 0 });
+    startTaskStream();
+    await _waitForTaskStream();
+    const first = source;
+    first.close = vi.fn();
+    vi.useFakeTimers();
+    try {
+      api.mockResolvedValue({ latest_seq: 42 });
+      first.readyState = 2;
+      first.onerror();
+      expect(first.close).toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(10000);
+      await _waitForTaskStream();
+      expect(source).not.toBe(first);
+      expect(source.url).toContain('after=42');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

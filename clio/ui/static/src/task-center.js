@@ -14,6 +14,7 @@ let _streamCursor = 0;
 let _streamStatus = 'idle';
 let _streamOfflineTimer = null;
 let _streamPollTimer = null;
+let _streamRestartTimer = null;
 let _detailRequest = 0;
 const _eventListeners = new Set();
 const _streamStatusListeners = new Set();
@@ -334,6 +335,18 @@ function _attachStreamHandler(stream) {
   };
   stream.onerror = () => {
     _setStreamStatus('reconnecting');
+    // A CLOSED EventSource (e.g. 401) never reconnects by itself; release it so
+    // startTaskStream() can rebuild it with a freshly primed cursor.
+    if (stream.readyState === 2 && _stream === stream) {
+      try { stream.close(); } catch { /* already closed */ }
+      _stream = null;
+      if (_streamRestartTimer === null) {
+        _streamRestartTimer = setTimeout(() => {
+          _streamRestartTimer = null;
+          startTaskStream();
+        }, 10000);
+      }
+    }
     if (_streamPollTimer === null) {
       _streamPollTimer = setInterval(() => { void loadTasks(); }, 5000);
     }
