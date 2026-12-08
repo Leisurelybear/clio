@@ -9,12 +9,14 @@ import { state } from '../state.js';
 import {
   fetchTask,
   filterTasks,
+  getTaskStreamStatus,
   loadTasks,
   renderTasks,
   selectTask,
   statusGroup,
   subscribeTask,
   subscribeTaskEvents,
+  subscribeTaskStreamStatus,
   waitForTask,
   _waitForTaskStream,
 } from '../task-center.js';
@@ -99,6 +101,30 @@ describe('task center actions and stream', () => {
     failing();
     stop2();
     stop();
+  });
+
+  it('exposes reconnect state and restores Task Center snapshots while SSE is unavailable', async () => {
+    const statuses = [];
+    api.mockImplementation(async (method, url) => {
+      if (url.startsWith('/api/tasks?')) {
+        return { tasks: [{ id: 'offline-task', status: 'running', kind: 'pipeline' }], latest_seq: 4 };
+      }
+      return {};
+    });
+    const stopStatus = subscribeTaskStreamStatus(status => statuses.push(status));
+    subscribeTaskEvents(() => {});
+    await _waitForTaskStream();
+
+    source.onerror();
+    expect(getTaskStreamStatus()).toBe('reconnecting');
+    expect(statuses).toContain('reconnecting');
+    await loadTasks();
+    expect(state.tasks[0].id).toBe('offline-task');
+
+    source.onopen();
+    expect(getTaskStreamStatus()).toBe('connected');
+    expect(statuses.at(-1)).toBe('connected');
+    stopStatus();
   });
 
   it('ignores a non-function listener', () => {

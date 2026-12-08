@@ -11,8 +11,12 @@ const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
 let _stream = null;
 let _streamStarting = null;
 let _streamCursor = 0;
+let _streamStatus = 'idle';
+let _streamOfflineTimer = null;
+let _streamPollTimer = null;
 let _detailRequest = 0;
 const _eventListeners = new Set();
+const _streamStatusListeners = new Set();
 const _taskEventSeq = new Map();
 // Render coalescing: a burst of stream events produces one animation-frame
 // render, and unchanged task rows keep their DOM nodes (and focus/scroll).
@@ -21,6 +25,19 @@ let _listEl = null;
 let _lastToolbarHtml = '';
 let _lastDetailHtml = '';
 const _rowNodes = new Map();
+
+function _setStreamStatus(status) {
+  if (_streamStatus === status) return;
+  _streamStatus = status;
+  _streamStatusListeners.forEach(listener => {
+    try { listener(status); } catch { /* one observer must not break stream handling */ }
+  });
+  if (state.currentEntity === 'tasks') _render();
+}
+
+function _streamStatusLabel(status) {
+  return t('task.stream.' + status);
+}
 
 export function statusLabel(status) {
   return STATUS_KEYS.includes(status) ? t(`task.status.${status}`) : (status || t('task.unknown'));
@@ -109,7 +126,7 @@ function _detailHtml(detail) {
 function _toolbarHtml(activeCount, projects) {
   const projectOptions = [`<option value="all">${t('task.filter.all_projects')}</option>`, ...projects.map(project => `<option value="${escapeHtml(project)}" ${state.taskFilters.project === project ? 'selected' : ''}>${escapeHtml(project)}</option>`)].join('');
   const kindOptions = [`<option value="all">${t('task.filter.all_kinds')}</option>`, ...KIND_KEYS.map(key => `<option value="${key}" ${state.taskFilters.kind === key ? 'selected' : ''}>${escapeHtml(kindLabel(key))}</option>`)].join('');
-  return `<div class="task-center-toolbar"><div class="task-center-title">${t('task.center_title')} ${activeCount ? `<span class="task-count-badge">${activeCount}</span>` : ''}</div>
+  return `<div class="task-center-toolbar"><div class="task-center-title">${t('task.center_title')} ${activeCount ? `<span class="task-count-badge">${activeCount}</span>` : ''} <span class="task-stream-status task-stream-${escapeHtml(_streamStatus)}" aria-live="polite">${escapeHtml(_streamStatusLabel(_streamStatus))}</span></div>
     <select class="task-filter-status"><option value="all">${t('task.filter.status_all')}</option><option value="active">${t('task.filter.status_active')}</option><option value="failed">${t('task.filter.status_failed')}</option><option value="done">${t('task.filter.status_done')}</option></select>
     <select class="task-filter-kind">${kindOptions}</select><select class="task-filter-project">${projectOptions}</select>
     <button type="button" class="btn-secondary task-refresh">${t('common.refresh')}</button></div>`;
@@ -304,6 +321,28 @@ export async function _waitForTaskStream() {
 }
 
 function _attachStreamHandler(stream) {
+  stream.onopen = () => {
+    if (_streamOfflineTimer !== null) {
+      clearTimeout(_streamOfflineTimer);
+      _streamOfflineTimer = null;
+    }
+    if (_streamPollTimer !== null) {
+      clearInterval(_streamPollTimer);
+      _streamPollTimer = null;
+    }
+    _setStreamStatus('connected');
+  };
+  stream.onerror = () => {
+    _setStreamStatus('reconnecting');
+    if (_streamPollTimer === null) {
+      _streamPollTimer = setInterval(() => { void loadTasks(); }, 5000);
+    }
+    if (_streamOfflineTimer !== null) clearTimeout(_streamOfflineTimer);
+    _streamOfflineTimer = setTimeout(() => {
+      _streamOfflineTimer = null;
+      if (_streamStatus === 'reconnecting') _setStreamStatus('offline');
+    }, 15000);
+  };
   stream.onmessage = event => {
     try {
       const payload = JSON.parse(event.data);
@@ -335,6 +374,7 @@ function _attachStreamHandler(stream) {
 
 export function startTaskStream() {
   if (_stream || _streamStarting) return;
+  _setStreamStatus('connecting');
   _streamStarting = _primeStreamCursor().then(() => {
     if (_stream) { _streamStarting = null; return; }
     // EventSource sends the HttpOnly auth cookie automatically; never put the
@@ -343,7 +383,7 @@ export function startTaskStream() {
     try {
       _stream = new EventSource(url);
       _attachStreamHandler(_stream);
-    } catch { /* no streaming support */ }
+    } catch { _setStreamStatus('offline'); }
     _streamStarting = null;
   });
 }
@@ -354,6 +394,17 @@ export function subscribeTaskEvents(listener) {
   _eventListeners.add(listener);
   startTaskStream();
   return () => _eventListeners.delete(listener);
+}
+
+export function subscribeTaskStreamStatus(listener) {
+  if (typeof listener !== 'function') return () => {};
+  _streamStatusListeners.add(listener);
+  listener(_streamStatus);
+  return () => _streamStatusListeners.delete(listener);
+}
+
+export function getTaskStreamStatus() {
+  return _streamStatus;
 }
 
 /** Subscribe to one task with a snapshot-first, sequence-deduplicated lifecycle. */

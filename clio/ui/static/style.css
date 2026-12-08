@@ -3777,6 +3777,10 @@ select.form-input { cursor: pointer; }
   box-shadow: 0 0 0 2px var(--border-focus);
 }
 
+.task-stream-status { font-size: var(--text-xs); font-weight: 400; color: var(--text-secondary); }
+.task-stream-offline, .task-stream-reconnecting { color: var(--warning, #d6a84f); }
+#run-stream-status[data-status='offline'], #run-stream-status[data-status='reconnecting'] { color: var(--warning, #d6a84f); }
+
 /* Inline plan editor card */
 .run-plan-row {
   display: flex;
