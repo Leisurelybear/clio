@@ -111,12 +111,14 @@ from clio.ui.routes.notifications import (
 from clio.ui.routes.plan import (
     handle_delete_plan,
     handle_get_cut_orphaned_backups,
+    handle_get_episodes,
     handle_get_plan,
     handle_get_plan_preview_media,
     handle_get_plans,
     handle_post_cut,
     handle_post_cut_restore_backups,
     handle_post_plan_readiness,
+    handle_put_episodes,
     handle_put_plan,
 )
 from clio.ui.routes.processing_state_routes import handle_get_processing_state

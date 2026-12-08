@@ -37,6 +37,15 @@ def test_route_authentication_exception_is_preserved():
     assert policy.auth_required is False
 
 
+def test_every_route_handler_resolves_on_server_module():
+    """Production resolver looks up names on clio.ui.server; a missing import 404s."""
+    import clio.ui.server as server
+
+    missing = sorted({route.handler for route in ROUTES if not callable(getattr(server, route.handler, None))})
+
+    assert missing == []
+
+
 def test_post_parameter_overrides_reference_known_routes():
     route_handlers = {route.handler for route in ROUTES}
 
