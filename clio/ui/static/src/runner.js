@@ -27,7 +27,7 @@ import { buildSkippedDiagnostics, renderProcessingState, renderSkippedDiagnostic
 import { buildRunStageModel, nextIncompleteStage, renderStageBoard, renderCompletionActions } from './runner-stages.js';
 import { resolveRunPhase } from './runner-stage-model.js';
 import { RunTaskSession } from './runner-task-session.js';
-import { renderPlanEditorHtml, bindPlanEditorToolbar, savePlan, deletePlan, nameToId, uniqueId } from './runner-episode-editor.js';
+import { renderPlanEditorHtml, bindPlanEditorToolbar, bindPlanEditorSelection, savePlan, deletePlan, nameToId, uniqueId } from './runner-episode-editor.js';
 import { videoThumbHtml, bindCoverThumbFallback } from './sidebar-video-display.js';
 
 let _lastRunPreview = null;
@@ -535,6 +535,8 @@ function _syncPlanButtons() {
   if (delBtn) delBtn.disabled = !hasEpisode || _runActive;
 }
 
+let _planEditorSelection = null;
+
 function _openPlanEditor(mode, episode) {
   const container = $('run-plan-editor-container');
   if (!container) return;
@@ -549,7 +551,9 @@ function _openPlanEditor(mode, episode) {
   }));
   container.innerHTML = renderPlanEditorHtml(mode, episode, videos);
   bindCoverThumbFallback(container);
-  bindPlanEditorToolbar(container);
+  const toolbar = bindPlanEditorToolbar(container);
+  _planEditorSelection?.destroy();
+  _planEditorSelection = bindPlanEditorSelection(container, { refresh: toolbar.refresh });
   $('btn-plan-cancel').onclick = _closePlanEditor;
   $('btn-plan-save').onclick = async () => {
     const name = $('run-plan-name')?.value?.trim() || '';
@@ -572,6 +576,8 @@ function _openPlanEditor(mode, episode) {
 }
 
 function _closePlanEditor() {
+  _planEditorSelection?.destroy();
+  _planEditorSelection = null;
   const container = $('run-plan-editor-container');
   if (container) container.innerHTML = '';
 }

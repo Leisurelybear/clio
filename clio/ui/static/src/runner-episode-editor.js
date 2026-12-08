@@ -3,6 +3,7 @@ import { escapeHtml } from './utils.js';
 import { t } from './i18n.js';
 import { confirmDialog } from './confirm.js';
 import { addToast } from './toast.js';
+import { initVideoDragSelect } from './video-drag-select.js';
 
 /**
  * Derive a valid episode ID from a display name.
@@ -131,6 +132,60 @@ export function bindPlanEditorToolbar(root) {
   });
   refresh();
   return { refresh };
+}
+
+/**
+ * Wire shift-click range selection and rubber-band drag selection.
+ * Both paths only act on rows visible under the current filter and call
+ * `refresh()` afterwards so the count and row highlight stay in sync.
+ *
+ * @param {HTMLElement} root  element containing the rendered editor
+ * @param {{ refresh?: () => void }} [options]
+ * @returns {{ destroy: () => void }}
+ */
+export function bindPlanEditorSelection(root, { refresh = () => {} } = {}) {
+  const visibleCbs = () => [...root.querySelectorAll('.run-plan-video-row')]
+    .filter(row => !row.hidden)
+    .map(row => row.querySelector('.run-plan-video-cb'))
+    .filter(Boolean);
+  let anchor = null;
+
+  const onClick = (e) => {
+    const cb = e.target;
+    if (!cb?.classList?.contains('run-plan-video-cb')) return;
+    const cbs = visibleCbs();
+    const idx = cbs.indexOf(cb);
+    if (e.shiftKey && anchor && cbs.includes(anchor) && idx >= 0) {
+      const from = cbs.indexOf(anchor);
+      const [lo, hi] = from < idx ? [from, idx] : [idx, from];
+      for (let i = lo; i <= hi; i++) cbs[i].checked = cb.checked;
+      refresh();
+    }
+    anchor = cb;
+  };
+  root.addEventListener('click', onClick);
+
+  const list = root.querySelector('#run-plan-video-list');
+  const drag = list ? initVideoDragSelect({
+    list,
+    enabled: () => true,
+    selected: () => visibleCbs().filter(cb => cb.checked).map(cb => cb.value),
+    commit: (files) => {
+      const picked = new Set(files);
+      for (const cb of visibleCbs()) cb.checked = picked.has(cb.value);
+      refresh();
+    },
+    itemSelector: '.run-plan-video-row:not([hidden])',
+    checkboxSelector: '.run-plan-video-cb',
+    fileOf: cb => cb?.value || '',
+  }) : null;
+
+  return {
+    destroy() {
+      root.removeEventListener('click', onClick);
+      drag?.destroy();
+    },
+  };
 }
 
 /**

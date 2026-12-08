@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
-import { nameToId, uniqueId, renderPlanEditorHtml, bindPlanEditorToolbar } from '../runner-episode-editor.js';
+import { nameToId, uniqueId, renderPlanEditorHtml, bindPlanEditorToolbar, bindPlanEditorSelection } from '../runner-episode-editor.js';
 
-import { vi, beforeEach } from 'vitest';
+import { vi, beforeEach, afterEach } from 'vitest';
 
 vi.mock('../api.js', () => ({
   api: vi.fn(() => Promise.resolve({})),
@@ -127,6 +127,48 @@ describe('bindPlanEditorToolbar', () => {
     expect(visible).toHaveLength(1);
     click(root, 'all');
     expect(checked(root)).toEqual(['002_B.MP4']);
+  });
+});
+
+describe('bindPlanEditorSelection', () => {
+  let sel;
+  function mount() {
+    document.body.innerHTML = '';
+    const root = document.createElement('div');
+    root.innerHTML = renderPlanEditorHtml('new', null, ['001', '002', '003', '004'].map(i => (
+      { file: `${i}_V.MP4`, display: `${i}.MP4`, index: i, title: `t${i}` }
+    )));
+    document.body.appendChild(root);
+    const toolbar = bindPlanEditorToolbar(root);
+    sel = bindPlanEditorSelection(root, { refresh: toolbar.refresh });
+    return root;
+  }
+  const cb = (root, i) => root.querySelector(`[value="${i}_V.MP4"]`);
+  const checked = root => [...root.querySelectorAll('.run-plan-video-cb:checked')].map(c => c.value);
+  const shiftClick = (el) => el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, shiftKey: true }));
+  const mouse = (type, target, y) => target.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: 10, clientY: y }));
+
+  afterEach(() => { sel?.destroy(); sel = null; });
+
+  it('shift-click selects the range between anchor and target', () => {
+    const root = mount();
+    cb(root, '001').click();
+    shiftClick(cb(root, '003'));
+    expect(checked(root)).toEqual(['001_V.MP4', '002_V.MP4', '003_V.MP4']);
+    expect(root.querySelector('#run-plan-count').textContent).toContain('3');
+  });
+
+  it('drag rectangle selects covered rows', () => {
+    const root = mount();
+    [...root.querySelectorAll('.run-plan-video-row')].forEach((row, i) => {
+      row.getBoundingClientRect = () => ({ left: 0, top: i * 40, right: 200, bottom: i * 40 + 40, width: 200, height: 40 });
+    });
+    const list = root.querySelector('#run-plan-video-list');
+    mouse('mousedown', list, 45);
+    mouse('mousemove', window, 115);
+    mouse('mouseup', window, 115);
+    expect(checked(root)).toEqual(['002_V.MP4', '003_V.MP4']);
+    expect(root.querySelectorAll('.run-plan-video-row.checked')).toHaveLength(2);
   });
 });
 
