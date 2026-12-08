@@ -34,6 +34,7 @@ from clio.tasks.cut import (
     resolve_cut_output_dir,
     restore_orphaned_cut_backups,
 )
+from clio.tasks.plan import discover_day_labels
 from clio.ui.services.file_service import (
     ArtifactConflictError,
     _is_safe_basename,
@@ -129,14 +130,15 @@ def _plans_dir(handler: HandlerProtocol, qs: dict[str, Any]) -> Path:
 
 def handle_get_plans(handler: HandlerProtocol, qs: dict[str, Any]) -> None:
     """Handle GET /api/plans."""
-    plans_dir = _plans_dir(handler, qs)
+    config = handler._get_config(handler._resolve_project_dir(qs))
+    plans_dir = config.plans_dir
     plans = []
     if plans_dir.is_dir():
         for p in sorted(plans_dir.glob("*_plan.json")):
             day_label = p.stem.replace("_plan", "")
             if day_label:
                 plans.append({"day_label": day_label, "path": str(p)})
-    handler._send_json({"plans": plans})
+    handler._send_json({"plans": plans, "available_days": discover_day_labels(config)})
 
 
 def handle_get_episodes(handler: HandlerProtocol, qs: dict[str, Any]) -> None:

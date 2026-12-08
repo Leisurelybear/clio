@@ -452,3 +452,10 @@ The uncommitted episode files in the working tree remain separate work in progre
 - [ ] Build the classification workspace, story templates, locked clips, partial regeneration, and complete JianYing delivery bundle around the runtime foundation.
 - [x] Define the first production-selection backend contract: normalized style/duration/filter preferences and deterministic locked-clip-preserving filtering helper (2026-12-04).
 - [x] Unify Run processing scope across capture day, custom episode, explicit selection, and all-days modes; expose the same episode scope in Plan editing (2026-12-04).
+
+### Run scope selection clarity (2026-12-04)
+
+- `[~]` Replace the editable capture-day field with values discovered from analysis metadata; distinguish these generated labels from custom episode collections and explain per-media cache reuse when switching scope.
+- `[ ]` Add focused route/UI regressions and verify stale session scopes and post-analysis day-list refresh.
+
+Plan: [`run scope selection and cache reuse`](docs/superpowers/plans/2026-12-04-run-scope-selection-plan.md).

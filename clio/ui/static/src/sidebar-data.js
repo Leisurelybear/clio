@@ -263,9 +263,11 @@ export async function loadPlans() {
     const r = await api('GET', '/api/plans', undefined, { signal: ac.signal });
     if (!isLatest('plans', ac) || project !== state.currentProjectDir) return;
     state.availablePlans = r.plans || [];
+    state.availableDays = Array.isArray(r.available_days) ? r.available_days : [];
   } catch (e) {
     if (isAbortError(e) || !isLatest('plans', ac) || project !== state.currentProjectDir) return;
     state.availablePlans = [];
+    state.availableDays = [];
   } finally {
     endLatest('plans', ac);
   }

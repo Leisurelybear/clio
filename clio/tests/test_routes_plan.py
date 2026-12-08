@@ -41,9 +41,10 @@ class TestHandleGetPlans:
         _mock_plans_cfg(handler, plans_dir, tmp_path)
         handler._send_json = MagicMock()
 
-        handle_get_plans(handler, {})
+        with patch("clio.ui.routes.plan.discover_day_labels", return_value=[]):
+            handle_get_plans(handler, {})
 
-        handler._send_json.assert_called_once_with({"plans": []})
+        handler._send_json.assert_called_once_with({"plans": [], "available_days": []})
 
     def test_lists_plans(self, tmp_path: Path):
         handler = MagicMock()
@@ -54,13 +55,15 @@ class TestHandleGetPlans:
         _mock_plans_cfg(handler, plans_dir, tmp_path)
         handler._send_json = MagicMock()
 
-        handle_get_plans(handler, {})
+        with patch("clio.ui.routes.plan.discover_day_labels", return_value=["day1", "day2"]):
+            handle_get_plans(handler, {})
 
         handler._send_json.assert_called_once()
         args = handler._send_json.call_args
         payload = args[0][0]
         assert len(payload["plans"]) == 2
         assert payload["plans"][0]["day_label"] == "day1"
+        assert payload["available_days"] == ["day1", "day2"]
 
     def test_custom_plans_subdir(self, tmp_path: Path):
         handler = MagicMock()
@@ -70,12 +73,26 @@ class TestHandleGetPlans:
         _mock_plans_cfg(handler, custom, tmp_path)
         handler._send_json = MagicMock()
 
-        handle_get_plans(handler, {})
+        with patch("clio.ui.routes.plan.discover_day_labels", return_value=["day3"]):
+            handle_get_plans(handler, {})
 
         payload = handler._send_json.call_args[0][0]
         assert len(payload["plans"]) == 1
         assert payload["plans"][0]["day_label"] == "day1"
         assert "my_plans" in payload["plans"][0]["path"]
+        assert payload["available_days"] == ["day3"]
+
+    def test_returns_analyzed_days_before_any_plan_exists(self, tmp_path: Path):
+        handler = MagicMock()
+        plans_dir = tmp_path / "output" / "plans"
+        _mock_plans_cfg(handler, plans_dir, tmp_path)
+        handler._send_json = MagicMock()
+
+        with patch("clio.ui.routes.plan.discover_day_labels", return_value=["day1", "day4"]):
+            handle_get_plans(handler, {})
+
+        payload = handler._send_json.call_args[0][0]
+        assert payload == {"plans": [], "available_days": ["day1", "day4"]}
 
 
 class TestHandleGetPlan:

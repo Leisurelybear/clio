@@ -16,6 +16,7 @@ const state = {
   currentVideo: null,
   currentDay: 'day1',
   availablePlans: [],
+  availableDays: [],
   episodes: [],
   currentTab: 'texts',
   texts: null,
