@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import mimetypes
+import os
 import secrets
 import shutil
 import socket
@@ -65,6 +66,22 @@ STATIC_CACHE_CONTROL = "public, max-age=3600"
 
 _STATE_CREATE_LOCK = threading.Lock()
 _TASK_MANAGER_CREATE_LOCK = threading.Lock()
+
+
+def _default_task_store_path() -> Path:
+    """Return the per-user task database path, never relative to the checkout.
+
+    Task history is application state shared across projects. Use the platform's
+    standard user data directory so launching Clio from a source tree or an
+    arbitrary working directory cannot create SQLite files there.
+    """
+    if sys.platform == "win32":
+        root = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    elif sys.platform == "darwin":
+        root = Path.home() / "Library" / "Application Support"
+    else:
+        root = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    return root / "Clio" / "task-center.sqlite3"
 
 
 @dataclass
@@ -754,9 +771,7 @@ def build_handler_class(
     if task_manager is not None:
         task_handler_registrar(task_manager)
     handler_cls._task_manager = task_manager
-    handler_cls._task_store_path = (
-        config_path.parent if config_path is not None else output_dir
-    ) / "task-center.sqlite3"
+    handler_cls._task_store_path = _default_task_store_path()
     handler_cls._task_retention_days = max(0, int(config.server.task_retention_days))
     handler_cls._task_max_terminal_tasks = max(0, int(config.server.task_max_terminal_tasks))
     handler_cls._task_cleanup_interval_sec = max(0, int(config.server.task_cleanup_interval_min)) * 60.0
