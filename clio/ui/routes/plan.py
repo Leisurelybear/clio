@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -53,6 +54,8 @@ from clio.utils import (
 
 if TYPE_CHECKING:
     from clio.ui.handler_protocol import HandlerProtocol
+
+logger = logging.getLogger(__name__)
 
 
 def _managed_task_manager(handler: Any) -> TaskManager | None:
@@ -138,7 +141,12 @@ def handle_get_plans(handler: HandlerProtocol, qs: dict[str, Any]) -> None:
             day_label = p.stem.replace("_plan", "")
             if day_label:
                 plans.append({"day_label": day_label, "path": str(p)})
-    handler._send_json({"plans": plans, "available_days": discover_day_labels(config)})
+    try:
+        available_days = discover_day_labels(config)
+    except Exception as exc:  # noqa: BLE001 - day discovery must not hide the plan list
+        logger.warning("day label discovery failed: %s: %s", type(exc).__name__, exc)
+        available_days = []
+    handler._send_json({"plans": plans, "available_days": available_days})
 
 
 def handle_get_episodes(handler: HandlerProtocol, qs: dict[str, Any]) -> None:
