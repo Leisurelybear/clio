@@ -148,6 +148,36 @@ describe('initVideoDragSelect', () => {
     expect(document.querySelector('[data-file="a.mp4"]').checked).toBe(false);
   });
 
+  it('supports custom row/checkbox selectors and file keys', () => {
+    destroy?.destroy();
+    document.body.innerHTML = `
+      <div class="plan-list">
+        <label class="plan-row"><input type="checkbox" class="plan-cb" value="x.mp4"><span>x</span></label>
+        <label class="plan-row"><input type="checkbox" class="plan-cb" value="y.mp4"><span>y</span></label>
+      </div>
+    `;
+    Array.from(document.querySelectorAll('.plan-row')).forEach((row, index) => {
+      row.getBoundingClientRect = () => rect(index * 40);
+    });
+    const list = document.querySelector('.plan-list');
+    const custom = vi.fn();
+    destroy = initVideoDragSelect({
+      list,
+      enabled: () => true,
+      selected: () => [],
+      commit: custom,
+      itemSelector: '.plan-row',
+      checkboxSelector: '.plan-cb',
+      fileOf: (cb) => cb?.value || '',
+    });
+
+    dispatch('mousedown', list, 10, 5);
+    dispatch('mousemove', window, 10, 75);
+    dispatch('mouseup', window, 10, 75);
+
+    expect(custom).toHaveBeenCalledWith(['x.mp4', 'y.mp4']);
+  });
+
   it('ignores mousedown on interactive controls', () => {
     const checkbox = document.querySelector('.video-checkbox');
     dispatch('mousedown', checkbox, 10, 5);

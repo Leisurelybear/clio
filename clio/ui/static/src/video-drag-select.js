@@ -80,20 +80,31 @@ function _isInteractive(target) {
  * @param {() => string[]} options.selected current selection snapshot
  * @param {(files: string[]) => void} options.commit applied after a completed drag
  * @param {HTMLElement} [options.list] defaults to `#video-list`
+ * @param {string} [options.itemSelector] row selector, defaults to `.video-item`
+ * @param {string} [options.checkboxSelector] row checkbox selector, defaults to `.video-checkbox`
+ * @param {(cb: HTMLInputElement|null) => string} [options.fileOf] selection key of a row checkbox
  * @returns {{ destroy: () => void } | null}
  */
-export function initVideoDragSelect({ enabled, selected, commit, list } = {}) {
+export function initVideoDragSelect({
+  enabled,
+  selected,
+  commit,
+  list,
+  itemSelector = '.video-item',
+  checkboxSelector = '.video-checkbox',
+  fileOf = (cb) => cb?.dataset?.file || '',
+} = {}) {
   const el = list || document.getElementById('video-list');
   if (!el || el.dataset.dragSelectBound === '1') return null;
   el.dataset.dragSelectBound = '1';
 
   let drag = null;
 
-  const collectItems = () => Array.from(el.querySelectorAll('.video-item')).map((li) => {
-    const cb = li.querySelector('.video-checkbox');
+  const collectItems = () => Array.from(el.querySelectorAll(itemSelector)).map((li) => {
+    const cb = li.querySelector(checkboxSelector);
     return {
       el: li,
-      file: cb?.dataset?.file || '',
+      file: fileOf(cb) || '',
       selectable: !!cb && !cb.disabled && !li.classList.contains('missing'),
       rect: li.getBoundingClientRect(),
     };
@@ -129,7 +140,7 @@ export function initVideoDragSelect({ enabled, selected, commit, list } = {}) {
     for (const item of drag.items) {
       if (!item.file) continue;
       item.el.classList.toggle('drag-hit', hit.has(item.file));
-      const cb = item.el.querySelector('.video-checkbox');
+      const cb = item.el.querySelector(checkboxSelector);
       if (cb) cb.checked = hit.has(item.file);
     }
     drag.pending = files;
@@ -141,7 +152,7 @@ export function initVideoDragSelect({ enabled, selected, commit, list } = {}) {
     const original = new Set(drag.original || []);
     for (const item of drag.items || []) {
       item.el.classList.remove('drag-hit');
-      const cb = item.el.querySelector('.video-checkbox');
+      const cb = item.el.querySelector(checkboxSelector);
       if (cb) cb.checked = original.has(item.file);
     }
     drag.box?.remove();
