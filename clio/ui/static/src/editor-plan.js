@@ -471,6 +471,12 @@ export function renderPlan() {
       inp.oninput = (e) => {
         _planHistory.commitFieldEdit(p);
         p.sequence[i] = patchSegment(p.sequence[i], { [e.target.dataset.k]: e.target.value });
+        if (e.target.dataset.k === 'subtitle') {
+          // Remember an explicit clear so the voiceover prefill never refills it.
+          const next = { ...p.sequence[i] };
+          if (e.target.value === '') next.subtitle_cleared = true; else delete next.subtitle_cleared;
+          p.sequence[i] = next;
+        }
         // Keep collapsed header title/timeline in sync without full re-render on every keystroke
         if (e.target.dataset.k === 'title') {
           const titleEl = li.querySelector('.plan-seg-title-text');

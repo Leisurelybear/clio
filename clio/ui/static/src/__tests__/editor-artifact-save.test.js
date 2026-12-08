@@ -179,10 +179,21 @@ describe('artifact saves', () => {
     expect(apiWithMeta).not.toHaveBeenCalled();
   });
 
-  it('prefills inferred narration as editable subtitle text without dirtying the plan', async () => {
+  it('skips the prefill for a subtitle the user explicitly cleared', () => {
+    state.videos = [{ index: '001', script_json: 'a_script.json' }];
+    const subEl = { value: '', placeholder: '', dispatchEvent: vi.fn() };
+    const li = { querySelector: vi.fn(() => subEl) };
+
+    _prefillSubtitle(li, { index: '001', subtitle: '', subtitle_cleared: true });
+
+    expect(subEl.value).toBe('');
+    expect(apiWithMeta).not.toHaveBeenCalled();
+  });
+
+  it('prefills inferred narration and writes it back through the input handler', async () => {
     state.videos = [{ index: '001', script_json: 'a_script.json' }];
     const seg = { index: '001' };
-    const subEl = { value: '', placeholder: '' };
+    const subEl = { value: '', placeholder: '', dispatchEvent: vi.fn() };
     const li = { querySelector: vi.fn(() => subEl) };
     apiWithMeta.mockResolvedValue({ data: { voiceover: 'AI 建议旁白' }, version: 'v1' });
 
@@ -190,8 +201,8 @@ describe('artifact saves', () => {
     await vi.waitFor(() => expect(subEl.value).toBe('AI 建议旁白'));
 
     expect(subEl.placeholder).toBe('');
-    expect(seg).toEqual({ index: '001' });
-    expect(markDirty).not.toHaveBeenCalled();
+    expect(subEl.dispatchEvent).toHaveBeenCalledOnce();
+    expect(subEl.dispatchEvent.mock.calls[0][0].type).toBe('input');
   });
 });
 
