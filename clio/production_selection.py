@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -42,14 +43,18 @@ class ProductionSelectionRequest:
             target = float(data.get("target_duration_sec", 180.0))
         except (TypeError, ValueError):
             target = 180.0
-        if target <= 0:
+        if not math.isfinite(target) or target <= 0:
             target = 180.0
         score = data.get("min_score")
         try:
             min_score = max(1, min(5, int(score))) if score is not None else None
         except (TypeError, ValueError):
             min_score = None
-        qualities = tuple(value for value in _clean_values(data.get("exclude_quality")) if value in SUPPORTED_QUALITIES)
+        qualities = tuple(
+            value
+            for value in (v.lower() for v in _clean_values(data.get("exclude_quality")))
+            if value in SUPPORTED_QUALITIES
+        )
         known = {
             "style",
             "target_duration_sec",
@@ -93,7 +98,7 @@ def _clip_index(clip: dict[str, Any]) -> str:
 
 
 def _clip_categories(clip: dict[str, Any]) -> set[str]:
-    raw = clip.get("categories", clip.get("tags", []))
+    raw = clip.get("categories") or clip.get("tags") or []
     return (
         {item.strip().lower() for item in raw if isinstance(item, str) and item.strip()}
         if isinstance(raw, list)
