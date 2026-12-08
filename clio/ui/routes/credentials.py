@@ -130,12 +130,31 @@ def handle_delete_credential(handler: HandlerProtocol, qs: dict[str, Any], crede
         with STORE_LOCK:
             service = _service(handler)
             ref = unquote(credential_id)
+            if (qs.get("scope") or [""])[0] == "all":
+                return _delete_all(handler, service, ref)
             source = (qs.get("source") or [""])[0]
             service.write(ref, None, source)
             _invalidate(handler, service, ref)
             handler._send_json({"ok": True, "credential": service.status(ref)})
     except (OSError, UnicodeError, KeyError, ValueError, yaml.YAMLError, RoundTripYAMLError) as exc:
         _error(handler, exc)
+
+
+def _delete_all(handler: HandlerProtocol, service: CredentialService, ref: str) -> None:
+    """Purge every writable store and drop metadata; refuse while a consumer remains."""
+    service.metadata(ref)  # KeyError -> 404
+    if service.consumers.get(ref):
+        return handler._send_json({"ok": False, "error": "credential is still in use"}, 409)
+    remaining = service.purge(ref)
+    metadata = service.raw.get("credentials")
+    if isinstance(metadata, dict) and ref in metadata:
+        del metadata[ref]
+        if not metadata:
+            service.raw.pop("credentials", None)
+        assert handler.config_path is not None
+        write_text_atomic(handler.config_path, dump_yaml_document(service.raw))
+    _invalidate(handler, service, ref)
+    handler._send_json({"ok": True, "id": ref, "removed": True, "remaining_sources": remaining})
 
 
 def handle_post_credential_migrate(handler: HandlerProtocol, qs: dict[str, Any], obj: dict, credential_id: str) -> None:

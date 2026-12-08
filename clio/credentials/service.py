@@ -84,6 +84,42 @@ class CredentialService:
                     raise ValueError("shared credential reference has conflicting inline values")
                 self.legacy[ref] = inline
         self.consumers.setdefault("dashscope_api_key", []).append("asr.aliyun")
+        self._discover_dotenv_orphans()
+
+    def _discover_dotenv_orphans(self) -> None:
+        """Surface dotenv API keys left behind by deleted providers so they can be purged."""
+        if self.dotenv is None:
+            return
+        try:
+            names = self.dotenv.names()
+        except (OSError, UnicodeError, ValueError):
+            return
+        known_envs = {meta.env_name for meta in self.registry.values()}
+        for env in names:
+            ref = env.lower()
+            if not env.endswith("_API_KEY") or env in known_envs or ref in self.registry:
+                continue
+            try:
+                self._discover(ref, env)
+            except ValueError:
+                continue
+
+    def is_orphaned(self, ref: str) -> bool:
+        """True when no provider/ASR consumer references this non-builtin credential."""
+        builtin = {env.lower() for env in BUILTIN_ENVS}
+        return ref in self.registry and not self.consumers.get(ref) and ref not in builtin
+
+    def purge(self, ref: str) -> list[str]:
+        """Delete the secret from every writable store; return sources that still hold a value."""
+        for source in ("keyring", "dotenv"):
+            try:
+                if self.read_source(ref, source) is not None:
+                    self.write(ref, None, source)
+            except ValueError:
+                # Unavailable backend (no keyring / no dotenv slot) has nothing to delete.
+                continue
+        self.legacy.pop(ref, None)
+        return list(self._values(ref))
 
     def _discover(self, ref: str, env: str) -> None:
         if ref not in self.registry:
@@ -141,6 +177,7 @@ class CredentialService:
             "shadowed_sources": [item for item in values if item != source],
             "masked_preview": f"••••{value[-4:]}" if len(value) > 4 else "••••" if value else "",
             "consumers": self.consumers.get(ref, []),
+            "orphaned": self.is_orphaned(ref),
             "migration_needed": ref not in (self.raw.get("credentials") or {}) or bool(self.legacy.get(ref)),
         }
 

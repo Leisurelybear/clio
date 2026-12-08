@@ -1253,8 +1253,33 @@ def handle_delete_provider(handler: HandlerProtocol, qs: dict[str, Any], name: s
     providers = raw.setdefault("ai", {}).setdefault("providers", {})
     if name not in providers:
         return handler._send_json({"ok": False, "error": f"provider not found: {name}"}, 404)
+    purge_requested = (qs.get("purge_credential") or [""])[0] == "true"
+    service: CredentialService | None = None
+    ref: str | None = None
+    if purge_requested:
+        try:
+            service = CredentialService(raw, handler.config_path.parent if handler.config_path else None)
+        except (KeyError, TypeError, ValueError):
+            return handler._send_json({"ok": False, "error": "invalid credential metadata or reference"}, 400)
+        ref = service.provider_refs.get(name)
+        others = [c for c in service.consumers.get(ref or "", []) if c != f"ai.providers.{name}"]
+        if others:
+            ref = None  # Shared credential: keep it for the remaining consumers.
     del providers[name]
+    if ref:
+        metadata = raw.get("credentials")
+        if isinstance(metadata, dict):
+            # Keep the (possibly empty) section: sync_yaml_document leaves unsent
+            # top-level keys untouched, so popping it would retain stale metadata.
+            metadata.pop(ref, None)
     ok, error = _write_global_config_raw(handler, raw)
     if not ok:
         return handler._send_json({"ok": False, "error": error}, 400)
-    return handler._send_json({"ok": True, "name": name})
+    remaining: list[str] = []
+    if ref and service is not None:
+        remaining = service.purge(ref)
+    handler.__class__._config_cache.invalidate_all()
+    _clear_provider_cache({name})
+    return handler._send_json(
+        {"ok": True, "name": name, "credential_purged": bool(ref), "remaining_sources": remaining}
+    )

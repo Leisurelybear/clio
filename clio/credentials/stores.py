@@ -94,6 +94,14 @@ class DotenvStore:
             write_secret_atomic(path, updated)
             sync_dotenv(parse_dotenv(updated), override=True, previous=parse_dotenv(content))
 
+    def names(self) -> list[str]:
+        """Return assigned variable names in sorted order (values are never exposed)."""
+        from clio.config.loader import parse_dotenv
+
+        path = self._path()
+        content = path.read_text(encoding="utf-8") if path.is_file() else ""
+        return sorted(name for name, value in parse_dotenv(content).items() if value)
+
     def set(self, account: str, value: str) -> None:
         self._update(account, value)
 
